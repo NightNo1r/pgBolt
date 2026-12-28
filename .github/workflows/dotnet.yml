@@ -8,32 +8,89 @@ on:
     branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
+  workflow_dispatch:
+    inputs:
+      run_load_smoke:
+        description: "Run Category=Load smoke tests"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   build:
-
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v4
-    - name: Setup .NET
-      uses: actions/setup-dotnet@v4
-      with:
-        dotnet-version: 10.0.x
-    - name: Restore dependencies
-      run: dotnet restore
-    - name: Build
-      run: dotnet build --no-restore
-    - name: Test
-      run: dotnet test --no-build --verbosity normal
-    - name: Build Release
-      run: dotnet build PgBolt.slnx -c Release --no-restore
-    - name: Pack libraries
-      shell: bash
-      run: |
-        for name in Abstractions Postgres Server Dashboard OpenTelemetry Testing.Fakes; do
-          dotnet pack "src/PgBolt.$name/PgBolt.$name.csproj" -c Release --no-build -o artifacts/packages
-        done
+      - uses: actions/checkout@v4
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Restore dependencies
+        run: dotnet restore
+      - name: Build
+        run: dotnet build --no-restore
+      - name: Test
+        run: dotnet test --no-build --filter "Category!=Load" --verbosity normal
+      - name: Build Release
+        run: dotnet build PgBolt.slnx -c Release --no-restore
+      - name: Pack libraries
+        shell: bash
+        run: |
+          for name in Abstractions Postgres Server Dashboard OpenTelemetry Testing.Fakes; do
+            dotnet pack "src/PgBolt.$name/PgBolt.$name.csproj" -c Release --no-build -o artifacts/packages
+          done
+
+  postgres-matrix:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        pg_image:
+          - postgres:15-alpine
+          - postgres:16-alpine
+          - postgres:17-alpine
+    env:
+      PGBOLT_TEST_PG_IMAGE: ${{ matrix.pg_image }}
+
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Test PgBolt.Postgres against ${{ matrix.pg_image }}
+        run: dotnet test tests/PgBolt.Postgres.Tests/PgBolt.Postgres.Tests.csproj -c Release --filter "Category!=Load"
+
+  native-aot:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Publish NativeAOT smoke test
+        shell: bash
+        run: |
+          if [ -f tests/E2E/PgBolt.AotSmoke/PgBolt.AotSmoke.csproj ]; then
+            dotnet publish tests/E2E/PgBolt.AotSmoke/PgBolt.AotSmoke.csproj -c Release
+          else
+            echo "::warning::tests/E2E/PgBolt.AotSmoke/PgBolt.AotSmoke.csproj not found yet; skipping NativeAOT publish."
+          fi
+
+  load-smoke:
+    if: github.event_name == 'workflow_dispatch' && inputs.run_load_smoke
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Run load smoke tests
+        run: dotnet test PgBolt.slnx -c Release --filter "Category=Load" --verbosity normal

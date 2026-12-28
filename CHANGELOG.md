@@ -2,6 +2,50 @@
 
 ## Unreleased
 
+### Added
+
+- **Packaging & NuGet polish**
+  - Added a 128×128 geometric package icon (`assets/pgbolt-icon.png`), `<PackageReleaseNotes>`, and `EnablePackageValidation` for packable libraries.
+  - Moved the `aot` NuGet tag into `src/Directory.Build.targets` gated on `IsAotCompatible == 'true'` so `PgBolt.Dashboard` omits it while all five AOT-compatible libraries include it.
+- **Turnkey SRE monitoring & runbooks**
+  - Added importable Grafana dashboard [monitoring/grafana/pgbolt-dashboard.json](monitoring/grafana/pgbolt-dashboard.json) using exact `PgBoltDiagnostics.Instruments` names and `db_client_connections_usage`.
+  - Added Prometheus alert rules [monitoring/prometheus/pgbolt-alerts.yaml](monitoring/prometheus/pgbolt-alerts.yaml) covering partition horizon, today-missing partitions, heartbeat loss, completion sink backlog, resolver lag, queue ready age, failure/storage error rates, ignored cancellations, queue table bloat, and Npgsql connection pool saturation.
+  - Added [docs/runbooks.md](docs/runbooks.md) with triage SQL, immediate mitigation, and root-cause fixes for every alert.
+- **Production schema migrations (`V003`–`V005`)**
+  - `V003__read_jobs.sql`: adds `read_jobs(uuid[])` for UUID-targeted planning during dequeue.
+  - `V004__production_features.sql`: adds `queue.cancel_reason`, `queue.unique_cooldown`, `jobs.headers`, `jobs.trace_state`, `jobs.baggage`, `recurring_jobs.paused_at`/`paused_by`, `batches.cancel_reason`/`deadline_at`, `unique_cooldowns` table, HOT fillfactors, and `read_jobs_v2(uuid[])` (preserving `read_jobs` for rolling deploys).
+  - `V005__online_indexes.sql`: online `CONCURRENTLY` index evolution for workflow await lookups (`queue_await_jobs`, `batches_await_jobs`, `batches_deadline`, and partitioned `jobs_parent`).
+- **Production client, runtime & contract features**
+  - Custom metadata headers (`EnqueueOptions.Headers` / `JobContext.Headers`), `JobContext.Queue`, and `IEnqueueFilter` pipeline.
+  - Deduplication enhancements: `UniqueConflictPolicy` (`Skip` / `Replace`) and `UniqueCooldown`.
+  - W3C `tracestate` and `baggage` propagation across enqueue and execution alongside `traceparent`.
+  - Cancel reasons on `CancelAsync` / `CancelBatchAsync`, dead-letter inspection & bulk replay (`ListFailedAsync`, `RequeueManyAsync`), and batch management (`ListBatchJobsAsync`, `AddToBatchAsync`).
+  - Rolling-deploy safety with `[JobAlias("old.name")]` and `IJobArgsUpcaster` payload migration before deserialization.
+  - `IJobArgsRedactor` for PII/secret redaction in job arguments and exception output.
+  - `IPgBoltWakeupNotifier` for post-commit in-process wakeup in transactional outbox flows.
+  - Health checks: `AddPgBoltDatabaseHealthCheck` (client-only) and `AddPgBoltHealthChecks` (server + database).
+  - `PgBolt.OpenTelemetry`: `PgBoltOpenTelemetryOptions.CardinalityLimit` support via `AddPgBoltInstrumentation(o => o.CardinalityLimit = ...)` and explicit histogram bucket view for `pgbolt.client.enqueue.duration`.
+  - Additional telemetry instruments: `pgbolt.storage.retries`, `pgbolt.client.errors`, `pgbolt.client.enqueue.duration`, `pgbolt.job.ignored_cancellations`, `pgbolt.resolver.lag`, `pgbolt.recurring.events`, `pgbolt.lease.heartbeat_lost`, `pgbolt.partitions.horizon_days`, `pgbolt.partitions.today_missing`, `pgbolt.retention.attached_partitions`, `pgbolt.retention.attached_event_partitions`, `pgbolt.retention.pinned_partitions`, and `pgbolt.completion_sink.pending`.
+- **Dashboard improvements**
+  - Streaming HTML rendering, English default (`DashboardLanguage.English`), RBAC policies (`ActionsPolicy`, `QueueSettingsPolicy`, `EnqueuePolicy`), `HideJobArgs`, `HideExceptionStackTraces`, `ArgsRedactor`, `OperatorNameResolver`, `ContentSecurityPolicy`, `PrivateAssetCache`, `TrustForwardedPrefix`, `MaxEnqueueBodyBytes`, `MaxConcurrentQueries`, and optional `ReadDataSource`.
+  - Partition-pruned search, V004 UI support (cancel reasons, headers, recurring pause audit), and continuation conditions 6–9.
+- **Testing & CI**
+  - Added `PgBolt.Testing.Fakes` package with in-memory `FakeJobClient`, `FakeRecurringJobManager`, `FakeWorkflow`, and synchronous `InMemoryJobHarness`.
+  - Updated `.github/workflows/dotnet.yml` to exclude `Category=Load` from PR runs, add a PostgreSQL 15/16/17 compatibility matrix, add a NativeAOT smoke publish job, and add an optional `workflow_dispatch` load smoke test.
+  - Updated `.github/workflows/publish.yml` to run `dotnet test --filter "Category!=Load"` before packing and publishing packages.
+- **Documentation**
+  - Updated [docs/observability.md](docs/observability.md) (fixed W3C `tracestate`/`baggage` and `CardinalityLimit` docs, added all instruments, Npgsql pool metrics, and links to `monitoring/` and `docs/runbooks.md`).
+  - Updated [docs/production-guide.md](docs/production-guide.md) (clarified stateless polling architecture, added multi-host HA, least-privilege roles, EF Core/Dapper transactional outbox, Kubernetes liveness vs readiness, and non-AOT dashboard deployment guidance).
+  - Updated [docs/nuget.md](docs/nuget.md), [README.md](README.md), and [README.ru.md](README.ru.md).
+
+### Changed
+
+- When a `jobs` row is missing, both standard and limited dequeue roll back the entire batch. The PostgreSQL error includes the missing job ID.
+  With `AutoMigrate` disabled, apply migration `V002` before upgrading using `PgBoltMigrations.GetScript(schema, fromVersion: 1)`.
+- Stateless polling (with in-process wakeup via `InProcessWakeupSignal` for co-located producers) keeps zero persistent connections pinned per pod for full PgBouncer transaction-pooling compatibility.
+
+## 0.1.0
+
 ### Breaking changes
 
 - Observability (part 7a) adds `queue_stats.oldest_ready_seconds` to the initial migration `V001`. Schemas from earlier builds cannot be upgraded.

@@ -34,6 +34,9 @@ jobs:
       - name: Build solution
         run: dotnet build PgBolt.slnx -c Release -p:Version="$PACKAGE_VERSION"
 
+      - name: Run tests
+        run: dotnet test PgBolt.slnx -c Release --no-build --filter "Category!=Load"
+
       - name: Pack libraries
         shell: bash
         run: |
@@ -41,6 +44,10 @@ jobs:
             dotnet pack "src/PgBolt.$name/PgBolt.$name.csproj" -c Release --no-build \
               -p:Version="$PACKAGE_VERSION" -o artifacts/packages
           done
+          if [ -f src/PgBolt.Cli/PgBolt.Cli.csproj ]; then
+            dotnet pack src/PgBolt.Cli/PgBolt.Cli.csproj -c Release --no-build \
+              -p:Version="$PACKAGE_VERSION" -o artifacts/packages
+          fi
 
       - name: Sign in to NuGet
         id: login
@@ -57,3 +64,7 @@ jobs:
             dotnet nuget push "artifacts/packages/PgBolt.$name.$PACKAGE_VERSION.nupkg" \
               --source https://api.nuget.org/v3/index.json --api-key "$NUGET_API_KEY" --skip-duplicate
           done
+          if [ -f "artifacts/packages/PgBolt.Cli.$PACKAGE_VERSION.nupkg" ]; then
+            dotnet nuget push "artifacts/packages/PgBolt.Cli.$PACKAGE_VERSION.nupkg" \
+              --source https://api.nuget.org/v3/index.json --api-key "$NUGET_API_KEY" --skip-duplicate
+          fi
