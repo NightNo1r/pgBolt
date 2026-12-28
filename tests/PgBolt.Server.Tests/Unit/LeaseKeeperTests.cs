@@ -806,4 +806,24 @@ public sealed class LeaseKeeperTests : IDisposable
         Assert.Equal(0, HeartbeatErrors);
         Assert.Empty(_logger.Entries);
     }
+
+    [Fact]
+    public async Task Full_alive_heartbeat_renews_all_without_dropping()
+    {
+        var keeper = Create();
+        var a = keeper.Register(Leased.Job(), "q", FromNow(L));
+        var b = keeper.Register(Leased.Job(), "q", FromNow(L));
+        _time.Advance(TimeSpan.FromSeconds(5));
+        var expectedUntil = FromNow(L);
+        Respond(Rows((a, false), (b, true)));
+
+        await keeper.HeartbeatOnceAsync(Ct);
+
+        Assert.Equal(expectedUntil, a.ValidUntil);
+        Assert.Equal(expectedUntil, b.ValidUntil);
+        Assert.Equal(CancelReason.None, a.FirstReason);
+        Assert.Equal(CancelReason.CancelRequested, b.FirstReason);
+        Assert.Equal(2, _table.Count);
+        Assert.Empty(_dropped.GetMeasurementSnapshot());
+    }
 }

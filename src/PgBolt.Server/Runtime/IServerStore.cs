@@ -24,6 +24,8 @@ internal interface IServerStore
     Task RemoveServerAsync(Guid serverId, CancellationToken ct);
     Task<PromoteResult> PromoteDueAsync(int batchSize, CancellationToken ct);
     Task<int> SweepExpiredLeasesAsync(int batchSize, CancellationToken ct);
+    Task<int> SweepExpiredLeasesAsync(int batchSize, TimeSpan retryDelay, CancellationToken ct) =>
+        SweepExpiredLeasesAsync(batchSize, ct);
     Task<IReadOnlyList<string>> PublishJobTypesAsync(IReadOnlyList<JobTypeRecord> types, string publishedBy, CancellationToken ct);
     Task<IReadOnlyList<string>> GetJobTypeNamesByQueuesAsync(IReadOnlyList<string> queues, CancellationToken ct);
     Task<IReadOnlyList<QueueDefaultConflict>> SyncQueueDefaultsAsync(IReadOnlyList<QueueDefault> defaults, string publishedBy, CancellationToken ct);

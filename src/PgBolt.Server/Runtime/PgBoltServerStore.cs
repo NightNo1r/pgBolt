@@ -47,6 +47,9 @@ internal sealed class PgBoltServerStore(PgBoltStore store) : IServerStore
     public Task<int> SweepExpiredLeasesAsync(int batchSize, CancellationToken ct) =>
         _store.SweepExpiredLeasesAsync(batchSize, ct);
 
+    public Task<int> SweepExpiredLeasesAsync(int batchSize, TimeSpan retryDelay, CancellationToken ct) =>
+        _store.SweepExpiredLeasesAsync(batchSize, retryDelay, ct);
+
     public Task<IReadOnlyList<string>> PublishJobTypesAsync(IReadOnlyList<JobTypeRecord> types, string publishedBy, CancellationToken ct) =>
         _store.PublishJobTypesAsync(types, publishedBy, ct);
 

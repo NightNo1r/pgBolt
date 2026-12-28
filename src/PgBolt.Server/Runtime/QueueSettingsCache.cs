@@ -26,9 +26,11 @@ internal sealed partial class QueueSettingsCache(IServerStore store, PgBoltProce
     : IQueueSettingsRefresher
 {
     private const double Jitter = 0.1;
+    private static readonly TimeSpan ErrorLogPeriod = TimeSpan.FromMinutes(1);
 
     private readonly AsyncAutoResetEvent _signal = new();
     private readonly CancellationTokenSource _stop = new();
+    private readonly LogThrottle _errorLog = new(clock, ErrorLogPeriod);
     private QueueSettingsSnapshot _current = QueueSettingsSnapshot.Empty;
     private Task _loop = Task.CompletedTask;
     private volatile bool _running;
@@ -44,9 +46,40 @@ internal sealed partial class QueueSettingsCache(IServerStore store, PgBoltProce
     public async Task LoadAsync(CancellationToken ct)
     {
         var rows = await store.GetActiveQueueSettingsAsync(ct);
+        if (Matches(Volatile.Read(ref _current), rows))
+        {
+            return;
+        }
         var limits = rows.Where(r => r.Limit is not null).ToFrozenDictionary(r => r.Queue, r => r.Limit!.Value, StringComparer.Ordinal);
         var weights = rows.Where(r => r.Weight is not null).ToFrozenDictionary(r => r.Queue, r => r.Weight!.Value, StringComparer.Ordinal);
         Volatile.Write(ref _current, new QueueSettingsSnapshot(limits, weights));
+    }
+
+    private static bool Matches(QueueSettingsSnapshot current, IReadOnlyList<ActiveQueueSetting> rows)
+    {
+        var limitCount = 0;
+        var weightCount = 0;
+        for (var i = 0; i < rows.Count; i++)
+        {
+            var r = rows[i];
+            if (r.Limit is { } limit)
+            {
+                limitCount++;
+                if (!current.Limits.TryGetValue(r.Queue, out var existing) || existing != limit)
+                {
+                    return false;
+                }
+            }
+            if (r.Weight is { } weight)
+            {
+                weightCount++;
+                if (!current.Weights.TryGetValue(r.Queue, out var existing) || existing != weight)
+                {
+                    return false;
+                }
+            }
+        }
+        return limitCount == current.Limits.Count && weightCount == current.Weights.Count;
     }
 
     public void Start()
@@ -75,22 +108,29 @@ internal sealed partial class QueueSettingsCache(IServerStore store, PgBoltProce
     private async Task LoopAsync()
     {
         var token = _stop.Token;
+        var consecutiveFailures = 0;
         while (!token.IsCancellationRequested)
         {
-            var interval = options.QueueSettingsRefreshInterval * (1 + Jitter * (2 * NextRandom() - 1));
+            var baseInterval = ProcessingMaintenance.ComputeBackoffDelay(options.QueueSettingsRefreshInterval, consecutiveFailures);
+            var interval = baseInterval * (1 + Jitter * (2 * NextRandom() - 1));
             var wait = _signal.WaitAsync(interval, clock.Time, token);
             Interlocked.Increment(ref _waits);
             try
             {
                 await wait;
                 await LoadAsync(token);
+                consecutiveFailures = 0;
             }
             catch (Exception e)
             {
                 if (!token.IsCancellationRequested)
                 {
+                    consecutiveFailures++;
                     metrics.StorageError(StorageOperations.Settings);
-                    Log.QueueSettingsRefreshFailed(logger, e);
+                    if (_errorLog.TryEnter())
+                    {
+                        Log.QueueSettingsRefreshFailed(logger, e);
+                    }
                 }
             }
         }

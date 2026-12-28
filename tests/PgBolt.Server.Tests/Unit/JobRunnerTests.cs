@@ -89,6 +89,116 @@ public sealed class ThrowingFilter : IJobFilter
         throw new InvalidOperationException("filter failed");
 }
 
+public sealed class AsyncThrowingFilter : IJobFilter
+{
+    public async ValueTask InvokeAsync(JobExecutingContext context, JobExecutionDelegate next)
+    {
+        await Task.Yield();
+        await next();
+        throw new InvalidOperationException("async filter failed");
+    }
+}
+
+public sealed class YieldingFilter : IJobFilter
+{
+    public async ValueTask InvokeAsync(JobExecutingContext context, JobExecutionDelegate next)
+    {
+        await Task.Yield();
+        await next();
+        await Task.Yield();
+    }
+}
+
+public sealed class ThirdFilter(RunnerProbe probe) : IJobFilter
+{
+    public async ValueTask InvokeAsync(JobExecutingContext context, JobExecutionDelegate next)
+    {
+        probe.Trace.Enqueue("third>");
+        await next();
+        probe.Trace.Enqueue("<third");
+    }
+}
+
+public sealed class CapturingArgsFilter(ConcurrentDictionary<Guid, byte[]> seen) : IJobFilter
+{
+    public async ValueTask InvokeAsync(JobExecutingContext context, JobExecutionDelegate next)
+    {
+        await Task.Yield();
+        seen[context.Job.JobId.Value] = context.ArgsUtf8.ToArray();
+        await next();
+    }
+}
+
+public sealed class RetryOnceFilter(RunnerProbe probe) : IJobFilter
+{
+    public async ValueTask InvokeAsync(JobExecutingContext context, JobExecutionDelegate next)
+    {
+        try
+        {
+            await next();
+        }
+        catch (InvalidOperationException)
+        {
+            probe.Trace.Enqueue("retry");
+            await next();
+        }
+    }
+}
+
+public sealed class AbandoningFilterState
+{
+    public int AbandonNext;
+    public int GateFirst = 1;
+    public TaskCompletionSource InnerGate { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource InnerStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource InnerCompleted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public Exception? InnerError;
+}
+
+public sealed class AbandoningOuterFilter(AbandoningFilterState state) : IJobFilter
+{
+    public ValueTask InvokeAsync(JobExecutingContext context, JobExecutionDelegate next)
+    {
+        if (Interlocked.Exchange(ref state.AbandonNext, 0) == 1)
+        {
+            _ = next();
+            throw new TimeoutException("outer timed out");
+        }
+
+        return next();
+    }
+}
+
+public sealed class GatedInnerFilter(AbandoningFilterState state, ConcurrentDictionary<Guid, byte[]> seen) : IJobFilter
+{
+    public async ValueTask InvokeAsync(JobExecutingContext context, JobExecutionDelegate next)
+    {
+        try
+        {
+            if (Interlocked.Exchange(ref state.GateFirst, 0) == 1)
+            {
+                state.InnerStarted.TrySetResult();
+                await state.InnerGate.Task;
+            }
+
+            seen[context.Job.JobId.Value] = context.ArgsUtf8.ToArray();
+            await next();
+        }
+        catch (Exception e)
+        {
+            state.InnerError = e;
+            throw;
+        }
+        finally
+        {
+            if (state.InnerGate.Task.IsCompleted)
+            {
+                state.InnerCompleted.TrySetResult();
+            }
+        }
+    }
+}
+
 public sealed class JobRunnerTests : IAsyncDisposable
 {
     private static readonly JobDescriptor Plain = new("runner.job", "q", 3, 0, null);
@@ -111,8 +221,17 @@ public sealed class JobRunnerTests : IAsyncDisposable
         _services.AddSingleton(_probe);
         _services.AddScoped<OuterFilter>();
         _services.AddScoped<InnerFilter>();
+        _services.AddScoped<ThirdFilter>();
+        _services.AddScoped<YieldingFilter>();
         _services.AddScoped<ShortCircuitFilter>();
         _services.AddScoped<ThrowingFilter>();
+        _services.AddScoped<AsyncThrowingFilter>();
+        _services.AddScoped<CapturingArgsFilter>();
+        _services.AddScoped<RetryOnceFilter>();
+        _services.AddScoped<AbandoningOuterFilter>();
+        _services.AddScoped<GatedInnerFilter>();
+        _services.AddSingleton<AbandoningFilterState>();
+        _services.AddSingleton(new ConcurrentDictionary<Guid, byte[]>());
         var jobs = new JobsBuilder(_services, _registry);
         jobs.AddExecutor<RunnerArgs, ProbeJob>(Plain, RunnerJson.Default.RunnerArgs);
         jobs.AddExecutor<TimedArgs, ProbeJob>(Timed, RunnerJson.Default.TimedArgs);
@@ -477,5 +596,163 @@ public sealed class JobRunnerTests : IAsyncDisposable
         Assert.Equal(execution.Token, context.CancellationToken);
         Assert.Same(Assert.Single(_probe.Contexts), context.Job);
         Assert.True(Assert.Single(_probe.ResolvedFromJobScope));   // context.Services — scope задачи
+    }
+
+    [Fact]
+    public void Filter_pipeline_has_filters_reflects_configuration()
+    {
+        Assert.False(new FilterPipeline([]).HasFilters);
+        Assert.True(new FilterPipeline([typeof(OuterFilter)]).HasFilters);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task Filter_pipeline_preserves_order_for_one_two_and_three_filters(int count)
+    {
+        Type[] all = [typeof(OuterFilter), typeof(InnerFilter), typeof(ThirdFilter)];
+        var filters = all[..count];
+        string[] expected = count switch
+        {
+            1 => ["outer>", "job", "<outer"],
+            2 => ["outer>", "inner>", "job", "<inner", "<outer"],
+            _ => ["outer>", "inner>", "third>", "job", "<third", "<inner", "<outer"],
+        };
+
+        var outcome = await Runner(filters).RunAsync(Exec(), CancellationToken.None);
+
+        Assert.IsType<JobOutcome.Ack>(outcome);
+        Assert.Equal(expected, _probe.Trace);
+    }
+
+    [Fact]
+    public async Task Filter_pipeline_pooling_is_isolated_under_concurrency_and_exceptions()
+    {
+        var runner = Runner(typeof(YieldingFilter), typeof(CapturingArgsFilter), typeof(ThirdFilter));
+        var seen = _provider!.GetRequiredService<ConcurrentDictionary<Guid, byte[]>>();
+
+        var expectedPayloads = new Dictionary<Guid, byte[]>(64);
+        var tasks = Enumerable.Range(0, 64).Select(i =>
+        {
+            var id = Guid.CreateVersion7();
+            var utf8 = Encoding.UTF8.GetBytes($$"""{"N":{{i}}}""");
+            expectedPayloads[id] = utf8;
+            var job = new PgBolt.Postgres.Storage.LeasedJob(
+                id, Guid.CreateVersion7(), "runner.job", utf8,
+                1, 3, null, null, null, null);
+            return runner.RunAsync(new Execution(job, "q", 0, ExecutionState.Running), CancellationToken.None);
+        }).ToArray();
+
+        var outcomes = await Task.WhenAll(tasks);
+
+        Assert.All(outcomes, o => Assert.IsType<JobOutcome.Ack>(o));
+        Assert.Equal(64, seen.Count);
+        foreach (var (id, expected) in expectedPayloads)
+        {
+            Assert.Equal(expected, seen[id]);
+        }
+
+        var failingRunner = Runner(typeof(AsyncThrowingFilter), typeof(InnerFilter));
+        var failed = await failingRunner.RunAsync(Exec(), CancellationToken.None);
+        Assert.Equal("async filter failed", Assert.IsType<JobOutcome.Retry>(failed).Message);
+
+        var recovered = await runner.RunAsync(Exec(args: """{"N":999}"""), CancellationToken.None);
+        Assert.IsType<JobOutcome.Ack>(recovered);
+    }
+
+    [Fact]
+    public async Task Leased_job_from_utf8_bytes_runs_without_string_roundtrip()
+    {
+        var utf8 = Encoding.UTF8.GetBytes("""{"N":77}""");
+        var job = new PgBolt.Postgres.Storage.LeasedJob(
+            Guid.CreateVersion7(), Guid.CreateVersion7(), "runner.job", utf8,
+            1, 3, null, null, null, null);
+
+        var noFilterOutcome = await Runner().RunAsync(new Execution(job, "q", 0, ExecutionState.Running), CancellationToken.None);
+        Assert.IsType<JobOutcome.Ack>(noFilterOutcome);
+
+        var withFilterOutcome = await Runner(typeof(OuterFilter))
+            .RunAsync(new Execution(job, "q", 0, ExecutionState.Running), CancellationToken.None);
+        Assert.IsType<JobOutcome.Ack>(withFilterOutcome);
+        Assert.Equal(utf8, Assert.Single(_probe.FilterContexts).ArgsUtf8.ToArray());
+    }
+
+    [Fact]
+    public async Task Timeout_timer_disposed_after_completion_does_not_cancel_execution()
+    {
+        var execution = Exec(type: "runner.timed");
+
+        var outcome = await Runner().RunAsync(execution, CancellationToken.None);
+        _time.Advance(TimeSpan.FromSeconds(10));
+
+        Assert.IsType<JobOutcome.Ack>(outcome);
+        Assert.False(execution.Token.IsCancellationRequested);
+        Assert.Equal(CancelReason.None, execution.FirstReason);
+    }
+
+    [Fact]
+    public async Task Retry_filter_calling_next_twice_succeeds()
+    {
+        var calls = 0;
+        _probe.Behavior = (_, _) =>
+            Interlocked.Increment(ref calls) == 1
+                ? Task.FromException(new InvalidOperationException("transient"))
+                : Task.CompletedTask;
+
+        var outcome = await Runner(typeof(RetryOnceFilter), typeof(InnerFilter)).RunAsync(Exec(), CancellationToken.None);
+
+        Assert.IsType<JobOutcome.Ack>(outcome);
+        Assert.Equal(2, calls);
+        Assert.Equal(["inner>", "job", "retry", "inner>", "job", "<inner"], _probe.Trace);
+    }
+
+    [Fact]
+    public async Task Filter_throwing_before_awaiting_async_next_does_not_corrupt_subsequent_jobs()
+    {
+        var runner = Runner(typeof(AbandoningOuterFilter), typeof(GatedInnerFilter));
+        var state = _provider!.GetRequiredService<AbandoningFilterState>();
+        var seen = _provider!.GetRequiredService<ConcurrentDictionary<Guid, byte[]>>();
+        state.AbandonNext = 1;
+
+        var firstJobId = Guid.CreateVersion7();
+        var firstArgs = Encoding.UTF8.GetBytes("""{"N":1}""");
+        var firstExec = new Execution(
+            new PgBolt.Postgres.Storage.LeasedJob(firstJobId, Guid.CreateVersion7(), "runner.job", firstArgs, 1, 3, null, null, null, null),
+            "q", 0, ExecutionState.Running);
+
+        var firstOutcome = await runner.RunAsync(firstExec, CancellationToken.None);
+        Assert.Equal("outer timed out", Assert.IsType<JobOutcome.Retry>(firstOutcome).Message);
+        await state.InnerStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        var secondJobId = Guid.CreateVersion7();
+        var secondArgs = Encoding.UTF8.GetBytes("""{"N":2}""");
+        var secondExec = new Execution(
+            new PgBolt.Postgres.Storage.LeasedJob(secondJobId, Guid.CreateVersion7(), "runner.job", secondArgs, 1, 3, null, null, null, null),
+            "q", 0, ExecutionState.Running);
+
+        var secondOutcome = await runner.RunAsync(secondExec, CancellationToken.None);
+        Assert.IsType<JobOutcome.Ack>(secondOutcome);
+
+        state.InnerGate.SetResult();
+        await state.InnerCompleted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        // The abandoned inner filter keeps its own isolated cursor/context (not reset or reused by job 2),
+        // so when its unawaited next() calls the executor it hits job 1's disposed scope, never NRE or job 2's state.
+        Assert.IsType<ObjectDisposedException>(state.InnerError);
+        Assert.Equal(firstArgs, seen[firstJobId]);
+        Assert.Equal(secondArgs, seen[secondJobId]);
+    }
+
+    [Fact]
+    public async Task Execution_cancelled_with_shutdown_before_run_async_releases_as_not_ran()
+    {
+        var execution = Exec();
+        execution.Cancel(CancelReason.Shutdown);
+
+        var outcome = await Runner().RunAsync(execution, CancellationToken.None);
+
+        Assert.Equal(JobOutcome.Release.RanFalse, outcome);
+        Assert.Empty(_probe.Contexts);
     }
 }

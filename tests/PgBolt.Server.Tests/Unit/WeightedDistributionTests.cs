@@ -322,15 +322,15 @@ public sealed class WeightedDistributionTests
     {
         public double[] Pass { get; private set; } = [];
 
-        public void BeginPlan(int queueCount, Func<int, bool> candidate)
+        public void BeginPlan(ReadOnlySpan<bool> candidate)
         {
-            inner.BeginPlan(queueCount, candidate);
+            inner.BeginPlan(candidate);
             Pass = [.. inner.Pass];
         }
 
-        public (int Queue, int N)? Next(int queueCount, Func<int, bool> candidate, Func<int, int> available,
-                                        Func<int, int> freeReserved, int freeShared) =>
-            inner.Next(queueCount, candidate, available, freeReserved, freeShared);
+        public (int Queue, int N)? Next(ReadOnlySpan<bool> candidate, ReadOnlySpan<int> available,
+                                        ReadOnlySpan<int> freeReserved, int freeShared) =>
+            inner.Next(candidate, available, freeReserved, freeShared);
 
         public void OnTaken(int queue, bool fromReserved) => inner.OnTaken(queue, fromReserved);
     }

@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Time.Testing;
 using PgBolt.Postgres.Storage;
 using PgBolt.Server.Runtime;
 using PgBolt.Server.Tests.Fakes;
@@ -196,5 +197,32 @@ public sealed class ExecutionTests
         var e = Create(validUntil: 0);
         Parallel.For(1, 10_001, i => e.ExtendValidUntil(i));
         Assert.Equal(10_000, e.ValidUntil);
+    }
+
+    [Fact]
+    public void Attach_clock_records_cancelled_at_before_and_after_cancel()
+    {
+        var time = new FakeTimeProvider();
+        var clock = new MonoClock(time);
+        var before = Create();
+        before.AttachClock(clock);
+        Assert.Equal(0, before.CancelledAt);
+
+        time.Advance(TimeSpan.FromSeconds(5));
+        before.Cancel(CancelReason.Timeout);
+        Assert.Equal(clock.Now, before.CancelledAt);
+
+        var after = Create();
+        after.Cancel(CancelReason.Shutdown);
+        Assert.Equal(0, after.CancelledAt);
+
+        time.Advance(TimeSpan.FromSeconds(3));
+        after.AttachClock(clock);
+        Assert.Equal(clock.Now, after.CancelledAt);
+
+        var earlier = after.CancelledAt;
+        time.Advance(TimeSpan.FromSeconds(2));
+        after.AttachClock(clock);
+        Assert.Equal(earlier, after.CancelledAt);
     }
 }

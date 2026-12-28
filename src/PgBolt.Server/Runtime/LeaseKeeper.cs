@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging;
+using PgBolt.Postgres.Client;
 using PgBolt.Postgres.Storage;
 
 namespace PgBolt.Server.Runtime;
@@ -20,19 +21,24 @@ internal sealed partial class LeaseKeeper
     private readonly ILogger _logger;
     private readonly Action _onRecovered;
     private readonly PgBoltMetrics _metrics;
+    private readonly ICancelSignal? _cancelSignal;
     private readonly TimeSpan _lease;
     private readonly TimeSpan _interval;
+    private readonly long _leaseTicks;
+    private readonly long _intervalTicks;
+    private readonly long _lostAfterTicks;
     private readonly CancellationTokenSource _stop = new();
     private readonly Lock _timerLock = new();
-    private ITimer? _deadlineTimer;          // под _timerLock
-    private long _armedFor = long.MaxValue;  // под _timerLock: рубеж, на который взведён таймер
+    private ITimer? _deadlineTimer;          // guarded by _timerLock
+    private long _armedFor = long.MaxValue;  // guarded by _timerLock
     private long _lastSuccess;
+    private int _lastSnapshotCount;
     private Task _loop = Task.CompletedTask;
     private int _started;
     private int _heartbeatWaits;
 
     public LeaseKeeper(ServerRegistration registration, IServerStore store, ExecutionTable table, PgBoltServerOptions options,
-                       MonoClock clock, ILogger logger, Action onRecovered, PgBoltMetrics metrics)
+                       MonoClock clock, ILogger logger, Action onRecovered, PgBoltMetrics metrics, ICancelSignal? cancelSignal = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         _registration = registration ?? throw new ArgumentNullException(nameof(registration));
@@ -43,8 +49,12 @@ internal sealed partial class LeaseKeeper
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _onRecovered = onRecovered ?? throw new ArgumentNullException(nameof(onRecovered));
         _metrics = metrics ?? throw new ArgumentNullException(nameof(metrics));
+        _cancelSignal = cancelSignal;
         _lease = options.LeaseDuration;
         _interval = options.HeartbeatInterval;
+        _leaseTicks = clock.Ticks(_lease);
+        _intervalTicks = clock.Ticks(_interval);
+        _lostAfterTicks = clock.Ticks(_lease - _interval);
         _lastSuccess = clock.Now;
     }
 
@@ -58,7 +68,7 @@ internal sealed partial class LeaseKeeper
     /// True when now ≥ lastSuccess + LeaseDuration − HeartbeatInterval. Before the first success, measures from
     /// <see cref="Start"/>.
     /// </summary>
-    public bool HeartbeatLost => _clock.Now >= _clock.Add(Volatile.Read(ref _lastSuccess), _lease - _interval);
+    public bool HeartbeatLost => _clock.Now >= Volatile.Read(ref _lastSuccess) + _lostAfterTicks;
 
     /// <summary>Registers a claimed job as <see cref="ExecutionState.Running"/> before starting JobRunner.</summary>
     /// <param name="job">Job returned by the fetch.</param>
@@ -67,6 +77,17 @@ internal sealed partial class LeaseKeeper
     public Execution Register(LeasedJob job, string queue, long validUntil)
     {
         var execution = new Execution(job, queue, validUntil, ExecutionState.Running);
+        if (_cancelSignal is not null)
+        {
+            var subscription = _cancelSignal.Subscribe(job.Id, reason =>
+            {
+                if (execution.Cancel(CancelReason.CancelRequested, reason))
+                {
+                    Log.JobCancellationRequested(_logger, execution.Job.Id);
+                }
+            });
+            execution.AttachCancelSubscription(subscription);
+        }
         _table.Add(execution);
         ArmAtMost(DeadlineOf(execution));
         return execution;
@@ -79,7 +100,7 @@ internal sealed partial class LeaseKeeper
     {
         var execution = new Execution(job, queue, validUntil, ExecutionState.OutcomePending)
         {
-            Outcome = new JobOutcome.Release(false),
+            Outcome = JobOutcome.Release.RanFalse,
         };
         _table.Add(execution);
         return execution;
@@ -96,6 +117,7 @@ internal sealed partial class LeaseKeeper
     /// <returns>False if the entry is no longer Running. No rollback or metric is needed.</returns>
     public bool Unregister(Execution execution, string? dropReason = null)
     {
+        execution.DisposeCancelSubscription();
         if (!execution.TryTransition(ExecutionState.Running, ExecutionState.Removed))
             return false;
         _table.Remove(execution);
@@ -124,6 +146,10 @@ internal sealed partial class LeaseKeeper
             return;
         await _stop.CancelAsync();
         await _loop;
+        foreach (var execution in _table.Entries())
+        {
+            execution.DisposeCancelSubscription();
+        }
         lock (_timerLock)
         {
             _deadlineTimer?.Dispose();
@@ -142,12 +168,16 @@ internal sealed partial class LeaseKeeper
     internal void CheckDeadlines()
     {
         var now = _clock.Now;
-        foreach (var execution in _table.Snapshot())
+        foreach (var execution in _table.Entries())
         {
             if (!IsWatched(execution) || now < DeadlineOf(execution))
+            {
                 continue;
+            }
             if (execution.Cancel(CancelReason.HeartbeatLost))
+            {
                 Log.LeaseRenewalNotConfirmed(_logger, execution.Job.Id, execution.Lease.LeaseId);
+            }
         }
         RearmDeadlineTimer();
     }
@@ -178,24 +208,28 @@ internal sealed partial class LeaseKeeper
 
     private async Task HeartbeatCoreAsync(long sentAt, CancellationToken ct)
     {
-        var snapshot = _table.Snapshot();
+        var snapshot = _table.Snapshot(_lastSnapshotCount);
+        _lastSnapshotCount = snapshot.Count;
         var leases = new LeaseRef[snapshot.Count];
         for (var i = 0; i < leases.Length; i++)
+        {
             leases[i] = snapshot[i].Lease;
+        }
 
         HeartbeatResult result;
-        using (var timeout = new CancellationTokenSource(_interval / 2, _clock.Time))
-        using (var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token))
+        // LIFO: registration is disposed before CancellationTokenSource.
+        using (var cts = new CancellationTokenSource(_interval / 2, _clock.Time))
+        using (var link = ct.UnsafeRegister(static s => ((CancellationTokenSource)s!).Cancel(), cts))
         {
             try
             {
-                result = await _store.HeartbeatAsync(_serverId, leases, _lease, linked.Token);
+                result = await _store.HeartbeatAsync(_serverId, leases, _lease, cts.Token);
             }
             catch (Exception) when (ct.IsCancellationRequested)
             {
                 return;
             }
-            catch (Exception e) when (timeout.IsCancellationRequested)
+            catch (Exception e) when (cts.IsCancellationRequested)
             {
                 _metrics.StorageError(StorageOperations.Heartbeat);
                 Log.HeartbeatTimedOut(_logger, e, _serverId, _interval / 2, leases.Length);
@@ -213,38 +247,65 @@ internal sealed partial class LeaseKeeper
         var wasLost = HeartbeatLost;
         AdvanceLastSuccess(sentAt);
 
-        // now() БД не раньше sentAt, значит lease_until ≥ sentAt + LeaseDuration.
-        var renewedUntil = _clock.Add(sentAt, _lease);
-        var returned = new HashSet<Guid>(alive.Count);
-        foreach (var row in alive)
+        // Database now() is no earlier than sentAt, so lease_until >= sentAt + LeaseDuration.
+        var renewedUntil = sentAt + _leaseTicks;
+        if (alive.Count == snapshot.Count)
         {
-            returned.Add(row.LeaseId);
-            if (!_table.TryGet(row.LeaseId, out var execution))
-                continue;
-            execution.ExtendValidUntil(renewedUntil);
-            if (row.CancelRequested && execution.Cancel(CancelReason.CancelRequested))
-                Log.JobCancellationRequested(_logger, execution.Job.Id);
+            // Fast path: every sent lease was renewed, so no HashSet or lost-lease scan is needed.
+            foreach (var row in alive)
+            {
+                if (!_table.TryGet(row.LeaseId, out var execution))
+                {
+                    continue;
+                }
+                execution.ExtendValidUntil(renewedUntil);
+                if (row.CancelRequested && execution.Cancel(CancelReason.CancelRequested, row.CancelReason))
+                {
+                    Log.JobCancellationRequested(_logger, execution.Job.Id);
+                }
+            }
         }
-
-        // lease из снимка, которого нет в ответе, подтверждённо потерян. Зарегистрированные после снимка не проверяются.
-        foreach (var execution in snapshot)
+        else
         {
-            if (returned.Contains(execution.Lease.LeaseId))
-                continue;
-            if (execution.TryTransition(ExecutionState.Running, ExecutionState.Removed))
+            var returned = new HashSet<Guid>(alive.Count);
+            foreach (var row in alive)
             {
-                execution.Cancel(CancelReason.LeaseLost);
-                _table.Remove(execution);
-                _metrics.OutcomeDropped(execution.Queue, DropReasons.LeaseLost);
-                Log.LeaseLostExecutionCancelled(_logger, execution.Lease.LeaseId, execution.Job.Id);
+                returned.Add(row.LeaseId);
+                if (!_table.TryGet(row.LeaseId, out var execution))
+                {
+                    continue;
+                }
+                execution.ExtendValidUntil(renewedUntil);
+                if (row.CancelRequested && execution.Cancel(CancelReason.CancelRequested, row.CancelReason))
+                {
+                    Log.JobCancellationRequested(_logger, execution.Job.Id);
+                }
             }
-            else if (execution.TryTransition(ExecutionState.OutcomePending, ExecutionState.Removed))
+
+            // A lease from the snapshot missing from the response is confirmed lost; newer entries are untouched.
+            foreach (var execution in snapshot)
             {
-                _table.Remove(execution);
-                _metrics.OutcomeDropped(execution.Queue, DropReasons.LeaseLost);
-                Log.LeaseLostOutcomeDropped(_logger, execution.Lease.LeaseId, execution.Job.Id, execution.Outcome);
+                if (returned.Contains(execution.Lease.LeaseId))
+                {
+                    continue;
+                }
+                if (execution.TryTransition(ExecutionState.Running, ExecutionState.Removed))
+                {
+                    execution.DisposeCancelSubscription();
+                    execution.Cancel(CancelReason.LeaseLost);
+                    _table.Remove(execution);
+                    _metrics.OutcomeDropped(execution.Queue, DropReasons.LeaseLost);
+                    Log.LeaseLostExecutionCancelled(_logger, execution.Lease.LeaseId, execution.Job.Id);
+                }
+                else if (execution.TryTransition(ExecutionState.OutcomePending, ExecutionState.Removed))
+                {
+                    execution.DisposeCancelSubscription();
+                    _table.Remove(execution);
+                    _metrics.OutcomeDropped(execution.Queue, DropReasons.LeaseLost);
+                    Log.LeaseLostOutcomeDropped(_logger, execution.Lease.LeaseId, execution.Job.Id, execution.Outcome);
+                }
+                // OutcomeInFlight is untouched: the in-flight statement result is authoritative.
             }
-            // OutcomeInFlight не трогается: авторитетен результат statement'а.
         }
 
         RearmDeadlineTimer();
@@ -263,7 +324,9 @@ internal sealed partial class LeaseKeeper
         }
 
         if (!result.ServerPresent)
+        {
             await RegisterAgainAsync(ct);
+        }
     }
 
     /// <summary>
@@ -273,16 +336,17 @@ internal sealed partial class LeaseKeeper
     /// </summary>
     private async Task RegisterAgainAsync(CancellationToken ct)
     {
-        using var timeout = new CancellationTokenSource(_interval / 2, _clock.Time);
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
+        // LIFO: registration is disposed before CancellationTokenSource.
+        using var cts = new CancellationTokenSource(_interval / 2, _clock.Time);
+        using var link = ct.UnsafeRegister(static s => ((CancellationTokenSource)s!).Cancel(), cts);
         try
         {
-            await _store.RegisterServerAsync(_registration, linked.Token);
+            await _store.RegisterServerAsync(_registration, cts.Token);
             Log.ServerReRegistered(_logger, _serverId);
         }
         catch (Exception) when (ct.IsCancellationRequested)
         {
-            // Остановка: любое исключение отменённой регистрации (Npgsql при отмене может бросить и не OCE) — не ошибка.
+            // Shutdown: any exception from the cancelled registration is not an error.
         }
         catch (Exception e)
         {
@@ -311,7 +375,7 @@ internal sealed partial class LeaseKeeper
     private static bool IsWatched(Execution execution) =>
         execution.State == ExecutionState.Running && execution.FirstReason == CancelReason.None;
 
-    private long DeadlineOf(Execution execution) => _clock.Add(execution.ValidUntil, -_interval);
+    private long DeadlineOf(Execution execution) => execution.ValidUntil - _intervalTicks;
 
     /// <summary>
     /// Moves the timer to an earlier deadline on registration. Change may fire synchronously; Lock is reentrant.
@@ -335,9 +399,7 @@ internal sealed partial class LeaseKeeper
             if (_deadlineTimer is null)
                 return;
             var next = long.MaxValue;
-            // Перечисление без Snapshot(): без копии и без захвата всех полос словаря под _timerLock (бенчмарк
-            // ExecutionTableBenchmarks). Add в Register предшествует ArmAtMost под этим же lock'ом — новая запись либо
-            // видна здесь, либо её рубеж взведёт ArmAtMost после нас.
+            // Enumerate without Snapshot() to avoid copying and acquiring all dictionary locks under _timerLock.
             foreach (var execution in _table.Entries())
                 if (IsWatched(execution))
                     next = Math.Min(next, DeadlineOf(execution));

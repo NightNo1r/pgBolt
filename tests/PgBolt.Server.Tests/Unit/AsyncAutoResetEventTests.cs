@@ -86,29 +86,18 @@ public sealed class AsyncAutoResetEventTests
     }
 
     [Fact]
-    public async Task Set_delivered_after_timeout_fired_reports_true()   // сигнал, снятый Set'ом в момент таймаута, не теряется
+    public async Task Set_after_timeout_is_preserved_in_latch()   // таймаут завершился до Set — сигнал уходит в латч
     {
         var wake = new AsyncAutoResetEvent();
-        var context = new QueueSynchronizationContext();
-        var previous = SynchronizationContext.Current;
-        Task<bool> wait;
-        SynchronizationContext.SetSynchronizationContext(context);   // продолжение WaitAsync — в очередь контекста
-        try
-        {
-            wait = wake.WaitAsync(TimeSpan.FromMilliseconds(10), _time, Ct);
-        }
-        finally
-        {
-            SynchronizationContext.SetSynchronizationContext(previous);
-        }
+        var wait = wake.WaitAsync(TimeSpan.FromMilliseconds(10), _time, Ct);
 
-        _time.Advance(TimeSpan.FromMilliseconds(10));   // таймаут сработал, catch ещё не выполнен
-        Assert.False(wait.IsCompleted);
-        wake.Set();                                     // Set снимает ожидающего и завершает его
-        context.RunAll();
+        _time.Advance(TimeSpan.FromMilliseconds(10));
+        Assert.True(wait.IsCompleted);
+        wake.Set();
 
-        Assert.True(await wait);
-        Assert.False(await wake.WaitAsync(TimeSpan.Zero, _time, Ct));   // сигнал доставлен один раз, латч пуст
+        Assert.False(await wait);
+        Assert.True(await wake.WaitAsync(TimeSpan.Zero, _time, Ct));   // сигнал сохранён в латче
+        Assert.False(await wake.WaitAsync(TimeSpan.Zero, _time, Ct));  // латч пуст
     }
 
     [Fact]
@@ -135,7 +124,7 @@ public sealed class AsyncAutoResetEventTests
 
         await cts.CancelAsync();
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => wait);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => wait.AsTask());
         var next = wake.WaitAsync(Timeout.InfiniteTimeSpan, _time, Ct);
         wake.Set();
         Assert.True(await next);
@@ -162,7 +151,7 @@ public sealed class AsyncAutoResetEventTests
         {
             var wait = wake.WaitAsync(Timeout.InfiniteTimeSpan, TimeProvider.System, Ct);
             var sets = Task.WhenAll(Task.Run(wake.Set, Ct), Task.Run(wake.Set, Ct));
-            Assert.True(await wait.WaitAsync(TimeSpan.FromSeconds(10), Ct));
+            Assert.True(await wait.AsTask().WaitAsync(TimeSpan.FromSeconds(10), Ct));
             await sets;
             await wake.WaitAsync(TimeSpan.Zero, TimeProvider.System, Ct);   // второй Set мог уйти в латч — сбросить
         }
@@ -196,30 +185,73 @@ public sealed class AsyncAutoResetEventTests
     }
 
     [Fact]
-    public async Task Set_delivered_to_cancelled_waiter_is_passed_on()   // сигнал, снятый Set'ом в момент отмены, не теряется
+    public async Task Set_after_cancel_is_preserved_in_latch()   // отмена завершилась до Set — сигнал уходит в латч
+    {
+        var wake = new AsyncAutoResetEvent();
+        using var cts = new CancellationTokenSource();
+        var wait = wake.WaitAsync(Timeout.InfiniteTimeSpan, _time, cts.Token);
+
+        await cts.CancelAsync();
+        Assert.True(wait.IsCompleted);
+        wake.Set();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => wait.AsTask());
+        Assert.True(await wake.WaitAsync(TimeSpan.Zero, _time, Ct));   // сигнал сохранён в латче
+    }
+
+    [Fact]
+    public async Task Ping_pong_stress_never_loses_wakeup()
+    {
+        var ping = new AsyncAutoResetEvent();
+        var pong = new AsyncAutoResetEvent();
+        const int rounds = 5_000;
+
+        var responder = Task.Run(async () =>
+        {
+            for (var i = 0; i < rounds; i++)
+            {
+                Assert.True(await ping.WaitAsync(TimeSpan.FromSeconds(5), TimeProvider.System, Ct));
+                pong.Set();
+            }
+        }, Ct);
+
+        for (var i = 0; i < rounds; i++)
+        {
+            ping.Set();
+            Assert.True(await pong.WaitAsync(TimeSpan.FromSeconds(5), TimeProvider.System, Ct));
+        }
+
+        await responder;
+    }
+
+    [Fact]
+    public void Wait_with_synchronization_context_posts_continuation()
     {
         var wake = new AsyncAutoResetEvent();
         var context = new QueueSynchronizationContext();
         var previous = SynchronizationContext.Current;
-        using var cts = new CancellationTokenSource();
-        Task<bool> wait;
-        SynchronizationContext.SetSynchronizationContext(context);   // продолжение WaitAsync — в очередь контекста
+        var continued = false;
+        var result = false;
+        SynchronizationContext.SetSynchronizationContext(context);
         try
         {
-            wait = wake.WaitAsync(Timeout.InfiniteTimeSpan, _time, cts.Token);
+            var wait = wake.WaitAsync(Timeout.InfiniteTimeSpan, _time, Ct);
+            var awaiter = wait.GetAwaiter();
+            awaiter.OnCompleted(() =>
+            {
+                result = awaiter.GetResult();
+                continued = true;
+            });
+            wake.Set();
+            Assert.False(continued);
+            context.RunAll();
+            Assert.True(continued);
+            Assert.True(result);
         }
         finally
         {
             SynchronizationContext.SetSynchronizationContext(previous);
         }
-
-        await cts.CancelAsync();   // отмена сработала, catch ещё не выполнен
-        Assert.False(wait.IsCompleted);
-        wake.Set();                // Set снимает ожидающего и завершает его
-        context.RunAll();
-
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => wait);
-        Assert.True(await wake.WaitAsync(TimeSpan.Zero, _time, Ct));   // сигнал передан в латч
     }
 
     private sealed class QueueSynchronizationContext : SynchronizationContext
@@ -252,5 +284,106 @@ public sealed class AsyncAutoResetEventTests
     {
         var wake = new AsyncAutoResetEvent();
         Assert.True(wake.WaitAsync(TimeSpan.Zero, _time, Ct).IsCompletedSuccessfully);
+    }
+
+    [Fact]
+    public async Task Stale_timer_callback_does_not_timeout_next_wait()
+    {
+        var provider = new ManualTimerProvider();
+        var wake = new AsyncAutoResetEvent();
+
+        // Wait #1 arms for 10 ms and completes via Set before the queued callback executes.
+        var wait1 = wake.WaitAsync(TimeSpan.FromMilliseconds(10), provider, Ct);
+        var staleCallback = provider.LastTimer!.CaptureCallback();
+        wake.Set();
+        Assert.True(await wait1);
+
+        // Wait #2 arms for 30 s; stale callback fires at t = 10 ms.
+        var wait2 = wake.WaitAsync(TimeSpan.FromSeconds(30), provider, Ct);
+        provider.Advance(TimeSpan.FromMilliseconds(10));
+        staleCallback();
+
+        Assert.False(wait2.IsCompleted);
+        Assert.Equal(TimeSpan.FromSeconds(29.99), provider.LastTimer.LastDueTime);
+
+        // Actual deadline expires -> Wait #2 times out cleanly.
+        provider.Advance(TimeSpan.FromSeconds(29.99));
+        provider.LastTimer.Fire();
+        Assert.False(await wait2);
+    }
+
+    [Fact]
+    public async Task Stale_timer_callback_from_previous_provider_is_ignored()
+    {
+        var provider1 = new ManualTimerProvider();
+        var provider2 = new ManualTimerProvider();
+        var wake = new AsyncAutoResetEvent();
+
+        var wait1 = wake.WaitAsync(TimeSpan.FromMilliseconds(10), provider1, Ct);
+        var oldCallback = provider1.LastTimer!.CaptureCallback();
+        wake.Set();
+        Assert.True(await wait1);
+
+        var wait2 = wake.WaitAsync(TimeSpan.FromSeconds(30), provider2, Ct);
+        provider1.Advance(TimeSpan.FromSeconds(60));
+        oldCallback();
+
+        Assert.False(wait2.IsCompleted);
+
+        provider2.Advance(TimeSpan.FromSeconds(30));
+        provider2.LastTimer!.Fire();
+        Assert.False(await wait2);
+    }
+
+    [Fact]
+    public async Task Invalid_arguments_do_not_wedge_event()
+    {
+        var wake = new AsyncAutoResetEvent();
+
+        Assert.Throws<ArgumentNullException>(() => { _ = wake.WaitAsync(TimeSpan.FromSeconds(1), null!, Ct); });
+        Assert.Throws<ArgumentOutOfRangeException>(() => { _ = wake.WaitAsync(TimeSpan.FromMilliseconds(-2), _time, Ct); });
+        Assert.Throws<ArgumentOutOfRangeException>(() => { _ = wake.WaitAsync(TimeSpan.FromDays(60), _time, Ct); });
+
+        var wait = wake.WaitAsync(TimeSpan.FromSeconds(1), _time, Ct);
+        wake.Set();
+        Assert.True(await wait);
+    }
+
+    private sealed class ManualTimerProvider : TimeProvider
+    {
+        private long _timestamp;
+
+        public ManualTimer? LastTimer { get; private set; }
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp() => _timestamp;
+
+        public void Advance(TimeSpan delta) => _timestamp += delta.Ticks;
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            LastTimer = new ManualTimer(callback, state);
+            return LastTimer;
+        }
+    }
+
+    private sealed class ManualTimer(TimerCallback callback, object? state) : ITimer
+    {
+        public TimeSpan LastDueTime { get; private set; }
+
+        public bool Change(TimeSpan dueTime, TimeSpan period)
+        {
+            LastDueTime = dueTime;
+            return true;
+        }
+
+        public Action CaptureCallback() => () => callback(state);
+
+        public void Fire() => callback(state);
+
+        public void Dispose() { }
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 }

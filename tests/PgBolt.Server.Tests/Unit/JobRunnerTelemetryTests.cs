@@ -187,6 +187,23 @@ public sealed class JobRunnerTelemetryTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Ambient_activity_is_cleared_even_without_listener()
+    {
+        Activity? seen = new Activity("sentinel");
+        _probe.Behavior = (_, _) =>
+        {
+            seen = Activity.Current;
+            return Task.CompletedTask;
+        };
+        using var ambient = new Activity("host").Start();
+
+        await Runner().RunAsync(Exec(Job()), CancellationToken.None);
+
+        Assert.Null(seen);
+        Assert.Same(ambient, Activity.Current);
+    }
+
+    [Fact]
     public async Task Current_activity_inside_executor_is_consumer_span()
     {
         Listen();
@@ -337,6 +354,55 @@ public sealed class JobRunnerTelemetryTests : IAsyncDisposable
         KeyValuePair<string, object?>[] fields = [new("JobId", job.Id), new("JobType", "runner.job"), new("Queue", "q"), new("Attempt", 2)];
         Assert.Equal(fields, scope);
         Assert.Equal($"JobId:{job.Id} JobType:runner.job Queue:q Attempt:2", scope.ToString());
+    }
+
+    [Fact]
+    public void Job_log_scope_struct_supports_enumeration_indexing_and_reset()
+    {
+        var job = Job(attempt: 3);
+        var scope = new JobLogScope(job, "emails");
+
+        Assert.Equal(4, scope.Count);
+        Assert.Equal(new KeyValuePair<string, object?>("JobId", job.Id), scope[0]);
+        Assert.Equal(new KeyValuePair<string, object?>("JobType", "runner.job"), scope[1]);
+        Assert.Equal(new KeyValuePair<string, object?>("Queue", "emails"), scope[2]);
+        Assert.Equal(new KeyValuePair<string, object?>("Attempt", 3), scope[3]);
+        Assert.Throws<ArgumentOutOfRangeException>(() => scope[4]);
+        Assert.Throws<ArgumentOutOfRangeException>(() => scope[-1]);
+
+        var collected = new List<KeyValuePair<string, object?>>();
+        foreach (var entry in scope)
+        {
+            collected.Add(entry);
+        }
+        Assert.Equal(4, collected.Count);
+
+        var enumerator = scope.GetEnumerator();
+        Assert.True(enumerator.MoveNext());
+        Assert.Equal("JobId", enumerator.Current.Key);
+        enumerator.Reset();
+        Assert.True(enumerator.MoveNext());
+        Assert.Equal("JobId", enumerator.Current.Key);
+        enumerator.Dispose();
+
+        Assert.Equal($"JobId:{job.Id} JobType:runner.job Queue:emails Attempt:3", scope.ToString());
+    }
+
+    [Fact]
+    public async Task Propagation_only_activity_skips_tags_and_events()
+    {
+        Listen(l => l.Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.PropagationData);
+        _probe.Behavior = (_, _) => Task.FromException(new InvalidOperationException("boom"));
+        var job = Job() with { TraceParent = TraceParent, BatchId = Guid.CreateVersion7(), RecurringId = "r" };
+
+        await Runner().RunAsync(Exec(job), CancellationToken.None);
+
+        var span = Assert.Single(_capture!.Stopped);
+        Assert.False(span.IsAllDataRequested);
+        Assert.Equal(TraceParent, span.ParentId);
+        Assert.Empty(span.TagObjects);
+        Assert.Empty(span.Events);
+        Assert.Equal(ActivityStatusCode.Unset, span.Status);
     }
 
     [Fact]

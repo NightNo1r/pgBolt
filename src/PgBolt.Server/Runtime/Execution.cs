@@ -15,11 +15,20 @@ internal enum CancelReason { None, Shutdown, CancelRequested, HeartbeatLost, Lea
 internal sealed class Execution
 {
     private readonly CancellationTokenSource _cts = new();
+    private MonoClock? _clock;
+    private long _cancelledAt;
     private int _state;
     private int _firstReason;
     private long _validUntil;
+    private string? _cancelReasonMessage;
+    private IDisposable? _cancelSubscription;
 
     public Execution(LeasedJob job, string queue, long validUntil, ExecutionState initialState)
+        : this(job, queue, validUntil, initialState, clock: null)
+    {
+    }
+
+    public Execution(LeasedJob job, string queue, long validUntil, ExecutionState initialState, MonoClock? clock)
     {
         ArgumentNullException.ThrowIfNull(job);
         ArgumentNullException.ThrowIfNull(queue);
@@ -30,6 +39,7 @@ internal sealed class Execution
         Lease = new LeaseRef(job.Id, job.LeaseId);
         _validUntil = validUntil;
         _state = (int)initialState;
+        _clock = clock;
     }
 
     public LeasedJob Job { get; }
@@ -49,6 +59,12 @@ internal sealed class Execution
 
     public CancelReason FirstReason => (CancelReason)Volatile.Read(ref _firstReason);
 
+    /// <summary>Cancellation reason message (from local signal or heartbeat), if supplied.</summary>
+    public string? CancelReasonMessage => Volatile.Read(ref _cancelReasonMessage);
+
+    /// <summary>Timestamp of the first cancellation on the attached clock; zero if not cancelled or no clock is attached.</summary>
+    public long CancelledAt => Volatile.Read(ref _cancelledAt);
+
     /// <summary>Lower bound on lease_until on the monotonic clock (<see cref="MonoClock"/>).</summary>
     public long ValidUntil => Volatile.Read(ref _validUntil);
 
@@ -64,16 +80,53 @@ internal sealed class Execution
     public long OutcomeFirstAttemptAt { get; set; }
 
     /// <summary>
-    /// Records the first reason and always cancels <see cref="Token"/> idempotently. Token callbacks run asynchronously
-    /// through <see cref="CancellationTokenSource.CancelAsync"/>, keeping job continuations off the heartbeat and timer
-    /// threads.
+    /// Attaches a clock to record <see cref="CancelledAt"/> directly on the first cancellation without registering a
+    /// token callback. Full barriers ensure the timestamp is recorded even when cancellation races with attachment.
+    /// </summary>
+    public void AttachClock(MonoClock clock)
+    {
+        ArgumentNullException.ThrowIfNull(clock);
+        Interlocked.Exchange(ref _clock, clock);
+        if (Volatile.Read(ref _firstReason) != (int)CancelReason.None)
+        {
+            Interlocked.CompareExchange(ref _cancelledAt, clock.Now, 0);
+        }
+    }
+
+    /// <summary>Stores the subscription to the local cancellation signal; disposed once when the entry finishes or is removed.</summary>
+    public void AttachCancelSubscription(IDisposable subscription)
+    {
+        var previous = Interlocked.Exchange(ref _cancelSubscription, subscription);
+        previous?.Dispose();
+    }
+
+    public void DisposeCancelSubscription()
+    {
+        Interlocked.Exchange(ref _cancelSubscription, null)?.Dispose();
+    }
+
+    /// <summary>
+    /// Records the first reason and <see cref="CancelledAt"/>, and always cancels <see cref="Token"/> idempotently.
+    /// Token callbacks run asynchronously through <see cref="CancellationTokenSource.CancelAsync"/>, keeping job
+    /// continuations off the heartbeat and timer threads.
     /// </summary>
     /// <returns>True if this call recorded the first reason.</returns>
-    public bool Cancel(CancelReason reason)
+    public bool Cancel(CancelReason reason, string? message = null)
     {
         if (reason == CancelReason.None)
             throw new ArgumentOutOfRangeException(nameof(reason), reason, "None is not a cancellation reason.");
         var first = Interlocked.CompareExchange(ref _firstReason, (int)reason, (int)CancelReason.None) == (int)CancelReason.None;
+        if (first)
+        {
+            if (message is not null)
+            {
+                Interlocked.CompareExchange(ref _cancelReasonMessage, message, null);
+            }
+            if (Volatile.Read(ref _clock) is { } clock)
+            {
+                Interlocked.CompareExchange(ref _cancelledAt, clock.Now, 0);
+            }
+        }
         _ = _cts.CancelAsync();
         return first;
     }

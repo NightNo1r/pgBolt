@@ -20,6 +20,9 @@ public sealed class PgBoltProcessingOptions
     /// <summary>Delay between sweeper passes (±20%).</summary>
     public TimeSpan SweeperInterval { get; set; } = TimeSpan.FromSeconds(15);
 
+    /// <summary>Retry delay applied when the sweeper returns an expired job to the queue (zero retries immediately).</summary>
+    public TimeSpan SweeperRetryDelay { get; set; } = TimeSpan.Zero;
+
     /// <summary>Delay between attempts by this pod to claim storage maintenance work from maintenance_tasks (±20%).</summary>
     public TimeSpan MaintenancePollInterval { get; set; } = TimeSpan.FromMinutes(1);
 
@@ -89,6 +92,8 @@ public sealed class PgBoltProcessingOptions
     {
         Check(PromoterInterval, nameof(PromoterInterval));
         Check(SweeperInterval, nameof(SweeperInterval));
+        if (SweeperRetryDelay < TimeSpan.Zero || SweeperRetryDelay > PgBoltServerOptions.MaxInterval)
+            throw new InvalidOperationException($"PgBolt processing: {nameof(SweeperRetryDelay)} must be >= 0 and <= {PgBoltServerOptions.MaxInterval}.");
         Check(MaintenancePollInterval, nameof(MaintenancePollInterval));
         Check(PartitionsInterval, nameof(PartitionsInterval));
         Check(ServersCleanupInterval, nameof(ServersCleanupInterval));

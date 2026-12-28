@@ -4,6 +4,16 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace PgBolt.Server;
 
+/// <summary>Server behavior when a dequeued job has no registered executor.</summary>
+public enum UnknownJobBehavior
+{
+    /// <summary>Default behavior: retry according to <see cref="RetryPolicy"/> and eventually fail with NoExecutor.</summary>
+    RetryAndFail = 0,
+
+    /// <summary>Release the job back to the queue without consuming an attempt (safe during rolling deployments).</summary>
+    Release = 1,
+}
+
 /// <summary>Virtual server settings (§3.2). Registration calls <see cref="Validate"/>.</summary>
 public sealed class PgBoltServerOptions
 {
@@ -35,6 +45,18 @@ public sealed class PgBoltServerOptions
     public TimeSpan HeartbeatInterval { get; set; } = TimeSpan.FromSeconds(15);
 
     public TimeSpan ShutdownTimeout { get; set; } = TimeSpan.FromSeconds(25);
+
+    /// <summary>Graceful drain window during shutdown before sending cancellation (zero cancels immediately).</summary>
+    public TimeSpan DrainBeforeCancel { get; set; } = TimeSpan.Zero;
+
+    /// <summary>Behavior when dequeuing a job whose type has no registered executor.</summary>
+    public UnknownJobBehavior UnknownJobBehavior { get; set; } = UnknownJobBehavior.RetryAndFail;
+
+    /// <summary>Maximum concurrent single-job outcome sends (retry/fail/cancel/release).</summary>
+    public int MaxConcurrentOutcomeSends { get; set; } = Math.Max(16, Environment.ProcessorCount * 4);
+
+    /// <summary>Creates consumer spans as roots with an ActivityLink to traceparent instead of a parent-child relationship.</summary>
+    public bool UseActivityLinks { get; set; }
 
     /// <summary>Timeout for jobs without <c>[Job(TimeoutSeconds)]</c>. Null disables the default timeout.</summary>
     public TimeSpan? DefaultJobTimeout { get; set; }
@@ -110,6 +132,14 @@ public sealed class PgBoltServerOptions
             throw Invalid(serverName, nameof(ShutdownTimeout), "must be >= 0");
         if (ShutdownTimeout > MaxInterval)
             throw Invalid(serverName, nameof(ShutdownTimeout), $"must be <= {MaxInterval}");
+        if (DrainBeforeCancel < TimeSpan.Zero)
+            throw Invalid(serverName, nameof(DrainBeforeCancel), "must be >= 0");
+        if (DrainBeforeCancel > ShutdownTimeout)
+            throw Invalid(serverName, nameof(DrainBeforeCancel), "must be <= ShutdownTimeout");
+        if (!Enum.IsDefined(UnknownJobBehavior))
+            throw Invalid(serverName, nameof(UnknownJobBehavior), "must be a defined UnknownJobBehavior value");
+        if (MaxConcurrentOutcomeSends < 1)
+            throw Invalid(serverName, nameof(MaxConcurrentOutcomeSends), "must be >= 1");
         if (DefaultJobTimeout is { } timeout && timeout <= TimeSpan.Zero)
             throw Invalid(serverName, nameof(DefaultJobTimeout), "must be null or > 0");
         if (DefaultJobTimeout > MaxJobTimeout)

@@ -1,10 +1,13 @@
 using System.Diagnostics.CodeAnalysis;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using PgBolt.Postgres;
 using PgBolt.Postgres.Client;
 using PgBolt.Postgres.Diagnostics;
+using PgBolt.Postgres.Hosting;
 using PgBolt.Postgres.Storage;
 using PgBolt.Server;
 using PgBolt.Server.Runtime;
@@ -54,7 +57,13 @@ public static class PgBoltServerServiceCollectionExtensions
             services.TryAddSingleton(sp => new ClusterTableStats(sp.GetRequiredService<MonoClock>(), sp.GetRequiredService<PgBoltProcessingOptions>()));
             services.TryAddSingleton(sp => new PgBoltMetrics(sp.GetRequiredService<PgBoltInstrumentation>(), sp.GetRequiredService<ClusterQueueStats>(),
                 sp.GetRequiredService<ClusterTableStats>()));
-            services.AddHostedService(sp => new PgBoltProcessingService(sp));
+            services.TryAddSingleton(sp => new PgBoltProcessingService(sp));
+            services.AddHostedService(sp => sp.GetRequiredService<PgBoltProcessingService>());
+            services.TryAddSingleton(sp => new PgBoltWorkerHealthCheck(
+                sp.GetRequiredService<PgBoltProcessingService>(),
+                sp.GetRequiredService<PgBoltMetrics>(),
+                sp.GetRequiredService<ClusterQueueStats>(),
+                sp.GetRequiredService<PgBoltProcessingOptions>()));
         }
         return services;
     }
@@ -87,6 +96,25 @@ public static class PgBoltServerServiceCollectionExtensions
         configure(options);
         options.Validate();
         return services;
+    }
+
+    /// <summary>Registers PgBolt health checks for both the database and worker runtime.</summary>
+    public static IHealthChecksBuilder AddPgBoltHealthChecks(
+        this IHealthChecksBuilder builder,
+        string dbName = "pgbolt-db",
+        string workerName = "pgbolt-worker",
+        HealthStatus? failureStatus = null,
+        IEnumerable<string>? tags = null,
+        TimeSpan? timeout = null)
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        builder.AddPgBoltDatabaseHealthCheck(dbName, failureStatus, tags, timeout);
+        return builder.Add(new HealthCheckRegistration(
+            workerName,
+            static sp => sp.GetRequiredService<PgBoltWorkerHealthCheck>(),
+            failureStatus,
+            tags,
+            timeout));
     }
 
     private static bool IsValidName(string name)

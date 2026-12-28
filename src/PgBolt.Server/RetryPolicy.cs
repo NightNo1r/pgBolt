@@ -1,12 +1,31 @@
 namespace PgBolt.Server;
 
+/// <summary>Job attempt context passed to retry policy evaluation.</summary>
+public readonly record struct JobRetryContext(string JobType, string Queue, int Attempt, int MaxAttempts, Exception Exception);
+
 /// <summary>Determines how long to wait after a job fails before trying again (§3.4).</summary>
 public abstract class RetryPolicy
 {
+    /// <summary>Predicate for permanent (non-retryable) exceptions; applied even when the job defines <c>retry_delays</c>.</summary>
+    public Predicate<Exception>? IsPermanentException { get; init; }
+
+    /// <summary>When true, returning null from the policy cancels further retries even when the job defines <c>retry_delays</c>.</summary>
+    public bool RespectPermanentExceptionsOnJobDelays { get; init; }
+
     /// <param name="attempt">One-based number of the completed attempt, as in <c>JobContext.Attempt</c>.</param>
     /// <param name="error">Exception from the completed attempt.</param>
     /// <returns>Delay before the next attempt, or null to stop retrying.</returns>
     public abstract TimeSpan? GetDelay(int attempt, Exception error);
+
+    /// <summary>Returns the delay before the next attempt using full job context.</summary>
+    public virtual TimeSpan? GetDelay(JobRetryContext context) => GetDelay(context.Attempt, context.Exception);
+
+    /// <summary>Wraps this policy with a permanent-exception filter that overrides job-level <c>retry_delays</c>.</summary>
+    public RetryPolicy WithPermanentFilter(Predicate<Exception> isPermanent)
+    {
+        ArgumentNullException.ThrowIfNull(isPermanent);
+        return new PermanentFilterRetryPolicy(this, isPermanent);
+    }
 
     /// <summary>Default policy: <c>Exponential(15 seconds, 1 hour, 0.2)</c>.</summary>
     public static RetryPolicy Default { get; } = Exponential(TimeSpan.FromSeconds(15), TimeSpan.FromHours(1), 0.2);
@@ -36,6 +55,13 @@ public abstract class RetryPolicy
     {
         ArgumentNullException.ThrowIfNull(getDelay);
         return new CustomRetryPolicy(getDelay);
+    }
+
+    /// <summary>Delegate-based policy receiving full job context. If the delegate throws, the result is treated as null.</summary>
+    public static RetryPolicy Custom(Func<JobRetryContext, TimeSpan?> getDelay, bool respectPermanentOnJobDelays = true)
+    {
+        ArgumentNullException.ThrowIfNull(getDelay);
+        return new ContextRetryPolicy(getDelay) { RespectPermanentExceptionsOnJobDelays = respectPermanentOnJobDelays };
     }
 
     private sealed class ExponentialRetryPolicy(TimeSpan baseDelay, TimeSpan maxDelay, double jitter, Func<double> random)
@@ -68,5 +94,29 @@ public abstract class RetryPolicy
     private sealed class CustomRetryPolicy(Func<int, Exception, TimeSpan?> getDelay) : RetryPolicy
     {
         public override TimeSpan? GetDelay(int attempt, Exception error) => getDelay(attempt, error);
+    }
+
+    private sealed class ContextRetryPolicy(Func<JobRetryContext, TimeSpan?> getDelay) : RetryPolicy
+    {
+        public override TimeSpan? GetDelay(int attempt, Exception error) =>
+            getDelay(new JobRetryContext(string.Empty, string.Empty, attempt, 0, error));
+
+        public override TimeSpan? GetDelay(JobRetryContext context) => getDelay(context);
+    }
+
+    private sealed class PermanentFilterRetryPolicy : RetryPolicy
+    {
+        private readonly RetryPolicy _inner;
+
+        public PermanentFilterRetryPolicy(RetryPolicy inner, Predicate<Exception> isPermanent)
+        {
+            _inner = inner;
+            IsPermanentException = ex => (inner.IsPermanentException?.Invoke(ex) ?? false) || isPermanent(ex);
+            RespectPermanentExceptionsOnJobDelays = inner.RespectPermanentExceptionsOnJobDelays;
+        }
+
+        public override TimeSpan? GetDelay(int attempt, Exception error) => _inner.GetDelay(attempt, error);
+
+        public override TimeSpan? GetDelay(JobRetryContext context) => _inner.GetDelay(context);
     }
 }

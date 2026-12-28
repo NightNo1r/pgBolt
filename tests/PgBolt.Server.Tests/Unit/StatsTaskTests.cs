@@ -353,10 +353,21 @@ public sealed class StatsTaskTests : IDisposable
                 : Task.FromResult<DateTime?>(null);
         }
 
-        await SevenPassesAsync(Create());
+        var maintenance = Create();
+        maintenance.Start();
+        TimeSpan[] advances = [TimeSpan.Zero, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(40)];
+        for (var pass = 1; pass <= advances.Length; pass++)
+        {
+            if (advances[pass - 1] > TimeSpan.Zero)
+                _time.Advance(advances[pass - 1]);
+            var expected = pass;
+            await Eventually.True(() => StatsClaims == expected && maintenance.IdleWaits == OtherLoops + expected,
+                $"stats pass #{expected} is over");
+        }
+        await maintenance.StopAsync();
 
-        Assert.Equal(2, ErrorsWith("stats iteration failed"));   // 0 с и 60 с
-        Assert.Equal(2, ErrorsWith("stats"));                    // RunTaskAsync не пишет: проход успешен или не начат
-        Assert.Equal(completeFails ? 7 : 0, Completes.Length);
+        Assert.Equal(2, ErrorsWith("stats iteration failed"));   // 0 s and 70 s (backoff 10→20→40 s)
+        Assert.Equal(2, ErrorsWith("stats"));                    // RunTaskAsync does not log: pass succeeded or never started
+        Assert.Equal(completeFails ? 4 : 0, Completes.Length);
     }
 }

@@ -28,6 +28,9 @@ public sealed class QueueOptions
     /// </summary>
     public int? Weight { get; set; }
 
+    /// <summary>Rate limit for starting jobs from this queue on this server (jobs per second). Null means unlimited.</summary>
+    public double? MaxJobsPerSecond { get; set; }
+
     /// <summary>Minimum adaptive polling interval.</summary>
     public TimeSpan MinPollInterval { get; set; } = TimeSpan.FromMilliseconds(50);
 
@@ -45,6 +48,15 @@ public sealed class QueueOptions
             throw PgBoltServerOptions.Invalid(serverName, $"{field}.{nameof(ClusterMaxConcurrency)}", "must be null or >= 1");
         if (Weight is < 1 or > QueueSettingsManager.MaxWeight)
             throw PgBoltServerOptions.Invalid(serverName, $"{field}.{nameof(Weight)}", $"must be null or in [1, {QueueSettingsManager.MaxWeight}]");
+        if (MaxJobsPerSecond is { } rate)
+        {
+            var minRate = 1.0 / PgBoltServerOptions.MaxInterval.TotalSeconds;
+            if (!(double.IsFinite(rate) && rate >= minRate))
+            {
+                throw PgBoltServerOptions.Invalid(serverName, $"{field}.{nameof(MaxJobsPerSecond)}",
+                    $"must be null or finite and >= {minRate}");
+            }
+        }
         if (MinPollInterval <= TimeSpan.Zero)
             throw PgBoltServerOptions.Invalid(serverName, $"{field}.{nameof(MinPollInterval)}", "must be > 0");
         if (MaxPollInterval < MinPollInterval)

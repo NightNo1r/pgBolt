@@ -15,8 +15,11 @@ internal interface IFetchStrategy
 /// </summary>
 internal sealed class DequeueFetchStrategy(IServerStore store, Guid serverId, TimeSpan lease, Func<QueueSettingsSnapshot> settings) : IFetchStrategy
 {
-    public async Task<LimitedDequeueResult> FetchAsync(string queue, int max, CancellationToken ct) =>
+    public Task<LimitedDequeueResult> FetchAsync(string queue, int max, CancellationToken ct) =>
         settings().Limits.ContainsKey(queue)
-            ? await store.DequeueLimitedAsync(queue, max, serverId, lease, ct)
-            : new LimitedDequeueResult(await store.DequeueAsync(queue, max, serverId, lease, ct), LimitReached: false);
+            ? store.DequeueLimitedAsync(queue, max, serverId, lease, ct)
+            : FetchUnlimitedAsync(queue, max, ct);
+
+    private async Task<LimitedDequeueResult> FetchUnlimitedAsync(string queue, int max, CancellationToken ct) =>
+        new(await store.DequeueAsync(queue, max, serverId, lease, ct), LimitReached: false);
 }

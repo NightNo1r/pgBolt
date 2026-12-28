@@ -983,4 +983,26 @@ public sealed class CompletionSinkTests : IDisposable
         Assert.DoesNotContain(_logs.Entries, e => e.EventId.Name == "OutcomeNotSentStopCancelled");
         hung.SetResult(FailOutcome.Failed);
     }
+
+    [Fact]
+    public async Task Full_ack_counts_single_and_mixed_queues()
+    {
+        _options.AckBatchSize = 2;
+        var sink = Sink();
+
+        // Single-queue full ack fast path
+        sink.Complete(Running("a"), new JobOutcome.Ack());
+        sink.Complete(Running("a"), new JobOutcome.Ack());
+        await Eventually.True(() => _table.Count == 0, "single-queue batch acked");
+
+        // Mixed-queue full ack path
+        sink.Complete(Running("a"), new JobOutcome.Ack());
+        sink.Complete(Running("b"), new JobOutcome.Ack());
+        await sink.StopAsync(Ct);
+
+        var rows = _stats.Take();
+        Assert.Equal(
+            [new OutcomeStatsRow(Bucket(), _serverId, "a", 3, 0, 0), new OutcomeStatsRow(Bucket(), _serverId, "b", 1, 0, 0)],
+            rows);
+    }
 }

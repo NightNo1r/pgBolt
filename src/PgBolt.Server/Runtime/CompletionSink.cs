@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
 using Microsoft.Extensions.Logging;
 using PgBolt.Postgres.Storage;
 
@@ -6,16 +6,17 @@ namespace PgBolt.Server.Runtime;
 
 /// <summary>
 /// Sends acknowledgments in batches on reaching the batch size, on a timer, or when a cluster limit leaves the server
-/// idle. Other outcomes are sent individually and concurrently. Each attempt starts with a CAS from OutcomePending to
-/// OutcomeInFlight. Errors return the entry to OutcomePending for retry with backoff from 100 ms to 5 s, within a
-/// LeaseDuration budget from the first attempt. An entry leaves the table only when sending finishes through success,
-/// LeaseLost, budget expiry or shutdown cancellation. On success or LeaseLost, onLeaseFreed receives the execution's
-/// queue. The outcome statement has returned and the next dequeue can see the freed cluster slot.
+/// idle. Other outcomes are sent individually with bounded concurrency. Each attempt starts with a CAS from
+/// OutcomePending to OutcomeInFlight. Errors return the entry to OutcomePending for retry with backoff from 100 ms to
+/// 5 s, within a LeaseDuration budget from the first attempt. An entry leaves the table only when sending finishes
+/// through success, LeaseLost, budget expiry or shutdown cancellation. On success or LeaseLost, onLeaseFreed receives
+/// the execution's queue. The outcome statement has returned and the next dequeue can see the freed cluster slot.
 /// </summary>
 internal sealed partial class CompletionSink
 {
     private static readonly TimeSpan MinBackoff = TimeSpan.FromMilliseconds(100);
     private static readonly TimeSpan MaxBackoff = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan RetryLogPeriod = TimeSpan.FromSeconds(10);
 
     private readonly Guid _serverId;
     private readonly IServerStore _store;
@@ -27,11 +28,17 @@ internal sealed partial class CompletionSink
     private readonly PgBoltMetrics _metrics;
     private readonly Action<string>? _onLeaseFreed;
     private readonly Func<string, bool>? _waitingForLease;
+    private readonly LogThrottle _retryLogs;
     private readonly Lock _lock = new();
-    private readonly ConcurrentDictionary<Task, byte> _sends = new();
     private readonly CancellationTokenSource _abort = new();
+    private readonly Queue<Execution> _singleQueue = new();
     private List<Execution> _ackBuffer = [];
+    private List<Execution>? _spareAckBuffer;
     private ITimer? _ackTimer;
+    private int _activeSends;
+    private int _activeSingleSends;
+    private int _inFlightAckCount;
+    private TaskCompletionSource? _drained;
     private bool _stopped;
     private int _backoffWaits;
 
@@ -49,10 +56,23 @@ internal sealed partial class CompletionSink
         _metrics = metrics;
         _onLeaseFreed = onLeaseFreed;
         _waitingForLease = waitingForLease;
+        _retryLogs = new LogThrottle(clock, RetryLogPeriod);
     }
 
     /// <summary>For tests, counts backoff waits that have started with their timer armed.</summary>
     internal int BackoffWaits => Volatile.Read(ref _backoffWaits);
+
+    /// <summary>Number of pending and in-flight outcomes (ack buffer, queued singles, and active sends).</summary>
+    internal int PendingCount
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _ackBuffer.Count + _inFlightAckCount + _singleQueue.Count + _activeSingleSends;
+            }
+        }
+    }
 
     public void Start()
     {
@@ -93,7 +113,6 @@ internal sealed partial class CompletionSink
         {
             if (_stopped)
             {
-                // Как в Complete: после финального сброса отправку никто не ждал бы. Lease истечёт, задачу заберёт sweeper.
                 if (execution.TryTransition(ExecutionState.OutcomePending, ExecutionState.Removed))
                     Drop(execution, DropReasons.Stopped);
                 Log.OutcomeDiscardedSinkStopped(_logger, execution.Outcome?.GetType().Name, execution.Job.Id);
@@ -105,33 +124,37 @@ internal sealed partial class CompletionSink
 
     public async Task StopAsync(CancellationToken ct)
     {
-        using var abort = ct.Register(static s => ((CancellationTokenSource)s!).Cancel(), _abort);
+        using var abort = ct.UnsafeRegister(static s => ((CancellationTokenSource)s!).Cancel(), _abort);
         while (true)
         {
-            Task[] pending;
+            Task wait;
+            int active;
             lock (_lock)
             {
                 FlushAckLocked();
-                pending = [.. _sends.Keys];
-                if (pending.Length == 0)
+                active = _activeSends;
+                if (active == 0)
                 {
                     _stopped = true;
                     _ackTimer?.Dispose();
                     return;
                 }
+                _drained ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                wait = _drained.Task;
             }
             try
             {
-                await Task.WhenAll(pending).WaitAsync(ct);
+                await wait.WaitAsync(ct);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                // Отправки прерываются через _abort и сами снимают свои записи; дольше не ждём.
+                // In-flight sends are cancelled via _abort and remove their own entries; do not wait longer.
                 await _abort.CancelAsync();
-                Log.SinkStopCancelled(_logger, pending.Length);
+                Log.SinkStopCancelled(_logger, active);
                 lock (_lock)
                 {
                     DiscardAckBufferLocked();
+                    DiscardSingleQueueLocked();
                     _stopped = true;
                     _ackTimer?.Dispose();
                 }
@@ -145,7 +168,7 @@ internal sealed partial class CompletionSink
         if (execution.Outcome is JobOutcome.Ack)
         {
             _ackBuffer.Add(execution);
-            // У исчерпанного лимита ожидание таймера оставило бы простаивать уже закончившую работу очередь.
+            // At an exhausted cluster limit, waiting for the ack timer would leave an otherwise idle queue stalled.
             if (_ackBuffer.Count >= _options.AckBatchSize || _waitingForLease?.Invoke(execution.Queue) == true)
             {
                 FlushAckLocked();
@@ -156,8 +179,18 @@ internal sealed partial class CompletionSink
             }
             return;
         }
-        StartSend(() => SendSingleAsync(execution));
-        // Последний локальный слот могла освободить отмена или ошибка, а в буфере ещё есть успехи этой очереди.
+        if (_activeSingleSends < _options.MaxConcurrentOutcomeSends)
+        {
+            _activeSingleSends++;
+            _activeSends++;
+            ThreadPool.UnsafeQueueUserWorkItem(static s => _ = s.Sink.SendSingleAsync(s.Execution),
+                (Sink: this, Execution: execution), preferLocal: false);
+        }
+        else
+        {
+            _singleQueue.Enqueue(execution);
+        }
+        // A cancel or failure may have freed the last local slot while successes for this queue remain buffered.
         FlushIdleAcksLocked(execution.Queue);
     }
 
@@ -177,7 +210,7 @@ internal sealed partial class CompletionSink
             return;
         }
 
-        // Коммит пачки освободит место, только если она содержит задачу этой очереди.
+        // Committing the batch frees cluster capacity only if it contains at least one job from this queue.
         foreach (var job in _ackBuffer)
         {
             if (job.Queue == queue)
@@ -199,9 +232,14 @@ internal sealed partial class CompletionSink
         if (_ackBuffer.Count == 0)
             return;
         var batch = _ackBuffer;
-        _ackBuffer = new List<Execution>(Math.Min(_options.AckBatchSize, 1024));
+        var count = batch.Count;
+        _ackBuffer = _spareAckBuffer ?? new List<Execution>(Math.Min(_options.AckBatchSize, 1024));
+        _spareAckBuffer = null;
         _ackTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
-        StartSend(() => SendAckBatchAsync(batch));
+        _inFlightAckCount += count;
+        ThreadPool.UnsafeQueueUserWorkItem(static s => _ = s.Sink.SendAckBatchAsync(s.Batch, s.Count),
+            (Sink: this, Batch: batch, Count: count), preferLocal: false);
+        _activeSends++;
     }
 
     /// <summary>
@@ -213,7 +251,7 @@ internal sealed partial class CompletionSink
         foreach (var execution in _ackBuffer)
         {
             if (!execution.TryTransition(ExecutionState.OutcomePending, ExecutionState.Removed))
-                continue;                                  // уже снята heartbeat'ом (lease потерян)
+                continue;
             Drop(execution, DropReasons.Stopped);
             Log.AckDiscardedStopCancelled(_logger, nameof(JobOutcome.Ack), execution.Job.Id);
         }
@@ -221,121 +259,219 @@ internal sealed partial class CompletionSink
         _ackTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
     }
 
-    private void StartSend(Func<Task> send)
+    private void DiscardSingleQueueLocked()
     {
-        var task = Task.Run(send);
-        _sends.TryAdd(task, 0);
-        _ = task.ContinueWith(static (t, s) => ((ConcurrentDictionary<Task, byte>)s!).TryRemove(t, out _), _sends,
-            CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-    }
-
-    private async Task SendAckBatchAsync(List<Execution> batch)
-    {
-        var backoff = MinBackoff;
-        var ambiguous = false;
-        var pending = batch;
-        while (true)
+        while (_singleQueue.TryDequeue(out var execution))
         {
-            var inFlight = BeginAttempt(pending);
-            if (inFlight.Count == 0)
-                return;
-            IReadOnlyList<Guid> ackedIds;
-            try
+            if (!execution.TryTransition(ExecutionState.OutcomePending, ExecutionState.Removed))
             {
-                var leases = new LeaseRef[inFlight.Count];
-                for (var i = 0; i < leases.Length; i++)
-                    leases[i] = inFlight[i].Lease;
-                using var budget = new CancellationTokenSource(RemainingBudget(inFlight), _clock.Time);
-                using var attempt = CancellationTokenSource.CreateLinkedTokenSource(_abort.Token, budget.Token);
-                ackedIds = await _store.AckAsync(_serverId, leases, attempt.Token).WaitAsync(attempt.Token);
-            }
-            catch (Exception error)
-            {
-                if (!_abort.IsCancellationRequested)
-                    _metrics.StorageError(StorageOperations.Ack);
-                ambiguous = true;
-                pending = await AfterFailureAsync(inFlight, error, backoff);
-                if (pending.Count == 0)
-                    return;
-                backoff = Next(backoff);
                 continue;
             }
+            Drop(execution, DropReasons.Stopped);
+            Log.AckDiscardedStopCancelled(_logger, execution.Outcome?.GetType().Name ?? "unknown", execution.Job.Id);
+        }
+    }
 
-            // Ответ БД получен: дальше сбой не относится к хранилищу и не должен повторять отправку.
-            var ids = ackedIds.ToHashSet();
-            CountAcked(inFlight, ids);
-            var acked = ackedIds.Count;
-            var lost = acked < inFlight.Count;
-            if (lost && !ambiguous)
+    private void SendDone(int ackBatchCount = 0)
+    {
+        TaskCompletionSource? drained = null;
+        lock (_lock)
+        {
+            _inFlightAckCount -= ackBatchCount;
+            if (--_activeSends == 0)
             {
-                // Пакет собран из выполнений разных очередей: потерянные учитываются по очереди каждого.
-                foreach (var (queue, count) in inFlight.Where(e => !ids.Contains(e.Job.Id)).CountBy(e => e.Queue))
-                    _metrics.OutcomeDropped(queue, DropReasons.LeaseLost, count);
+                drained = _drained;
+                _drained = null;
             }
-            foreach (var execution in inFlight)
-                Finish(execution);
-            // Лог последним: записи уже сняты с таблицы, а сбой логгера не должен вырваться из задачи отправки.
-            try
+        }
+        drained?.TrySetResult();
+    }
+
+    private void SingleSendDone()
+    {
+        TaskCompletionSource? drained = null;
+        lock (_lock)
+        {
+            if (_stopped || _abort.IsCancellationRequested)
             {
-                if (lost && ambiguous)
-                    Log.AckPartialAfterRetry(_logger, acked, inFlight.Count);
-                else if (lost)
-                    Log.AckPartialLeaseLost(_logger, acked, inFlight.Count);
+                DiscardSingleQueueLocked();
             }
-            catch
+            else if (_singleQueue.TryDequeue(out var next))
             {
-                // Ответ БД уже учтён, записи сняты; иначе исключение логгера вышло бы из задачи отправки,
-                // и Task.WhenAll в StopAsync пробросил бы его.
+                ThreadPool.UnsafeQueueUserWorkItem(static s => _ = s.Sink.SendSingleAsync(s.Execution),
+                    (Sink: this, Execution: next), preferLocal: false);
+                return;
             }
-            return;
+
+            _activeSingleSends--;
+            if (--_activeSends == 0)
+            {
+                drained = _drained;
+                _drained = null;
+            }
+        }
+        drained?.TrySetResult();
+    }
+
+    private async Task SendAckBatchAsync(List<Execution> batch, int initialCount)
+    {
+        try
+        {
+            var backoff = MinBackoff;
+            var ambiguous = false;
+            var pending = batch;
+            while (true)
+            {
+                var inFlight = BeginAttempt(pending);
+                if (inFlight.Count == 0)
+                {
+                    return;
+                }
+                IReadOnlyList<Guid> ackedIds;
+                try
+                {
+                    var leases = new LeaseRef[inFlight.Count];
+                    for (var i = 0; i < leases.Length; i++)
+                    {
+                        leases[i] = inFlight[i].Lease;
+                    }
+                    // LIFO: registration is disposed before CancellationTokenSource.
+                    using var attempt = new CancellationTokenSource(RemainingBudget(inFlight), _clock.Time);
+                    using var abortLink = _abort.Token.UnsafeRegister(static s => ((CancellationTokenSource)s!).Cancel(), attempt);
+                    ackedIds = await _store.AckAsync(_serverId, leases, attempt.Token).WaitAsync(attempt.Token);
+                }
+                catch (Exception error)
+                {
+                    if (!_abort.IsCancellationRequested)
+                    {
+                        _metrics.StorageError(StorageOperations.Ack);
+                    }
+                    ambiguous = true;
+                    pending = await AfterFailureAsync(inFlight, error, backoff);
+                    if (pending.Count == 0)
+                    {
+                        return;
+                    }
+                    backoff = Next(backoff);
+                    continue;
+                }
+
+                // DB response received: subsequent failures are not storage errors and must not trigger retries.
+                var acked = ackedIds.Count;
+                var lost = acked < inFlight.Count;
+                if (!lost)
+                {
+                    CountAllAcked(inFlight);
+                }
+                else
+                {
+                    var ids = ackedIds.ToHashSet();
+                    CountAcked(inFlight, ids);
+                    if (!ambiguous)
+                    {
+                        foreach (var (queue, count) in inFlight.Where(e => !ids.Contains(e.Job.Id)).CountBy(e => e.Queue))
+                        {
+                            _metrics.OutcomeDropped(queue, DropReasons.LeaseLost, count);
+                        }
+                    }
+                }
+                foreach (var execution in inFlight)
+                {
+                    Finish(execution);
+                }
+                // Log last: entries are already removed and logger failures must not escape the send task.
+                try
+                {
+                    if (lost && ambiguous)
+                    {
+                        Log.AckPartialAfterRetry(_logger, acked, inFlight.Count);
+                    }
+                    else if (lost)
+                    {
+                        Log.AckPartialLeaseLost(_logger, acked, inFlight.Count);
+                    }
+                }
+                catch
+                {
+                    // DB response already accounted for; do not fail StopAsync via a logger exception.
+                }
+                return;
+            }
+        }
+        finally
+        {
+            batch.Clear();
+            lock (_lock)
+            {
+                _spareAckBuffer ??= batch;
+            }
+            SendDone(initialCount);
         }
     }
 
     private async Task SendSingleAsync(Execution execution)
     {
-        var backoff = MinBackoff;
-        var ambiguous = false;
-        List<Execution> single = [execution];
-        while (true)
+        try
         {
-            if (BeginAttempt(single).Count == 0)
-                return;
-            bool applied;
-            try
+            var backoff = MinBackoff;
+            var ambiguous = false;
+            while (true)
             {
-                using var budget = new CancellationTokenSource(RemainingBudget(single), _clock.Time);
-                using var attempt = CancellationTokenSource.CreateLinkedTokenSource(_abort.Token, budget.Token);
-                applied = await SendOutcomeAsync(execution, attempt.Token);
-            }
-            catch (Exception error)
-            {
-                if (!_abort.IsCancellationRequested)
-                    _metrics.StorageError(StorageOperations.Outcome);
-                ambiguous = true;
-                if ((await AfterFailureAsync(single, error, backoff)).Count == 0)
+                if (!BeginSingleAttempt(execution))
+                {
                     return;
-                backoff = Next(backoff);
-                continue;
-            }
+                }
+                bool applied;
+                try
+                {
+                    // LIFO: registration is disposed before CancellationTokenSource.
+                    using var attempt = new CancellationTokenSource(RemainingSingleBudget(execution), _clock.Time);
+                    using var abortLink = _abort.Token.UnsafeRegister(static s => ((CancellationTokenSource)s!).Cancel(), attempt);
+                    applied = await SendOutcomeAsync(execution, attempt.Token);
+                }
+                catch (Exception error)
+                {
+                    if (!_abort.IsCancellationRequested)
+                    {
+                        _metrics.StorageError(StorageOperations.Outcome);
+                    }
+                    ambiguous = true;
+                    if (!await AfterSingleFailureAsync(execution, error, backoff))
+                    {
+                        return;
+                    }
+                    backoff = Next(backoff);
+                    continue;
+                }
 
-            // Ответ БД получен: дальше сбой не относится к хранилищу и не должен повторять отправку.
-            if (!applied && !ambiguous)
-                _metrics.OutcomeDropped(execution.Queue, DropReasons.LeaseLost);
-            Finish(execution);
-            // Лог последним: запись уже снята с таблицы, а сбой логгера не должен вырваться из задачи отправки.
-            try
-            {
-                if (!applied && ambiguous)
-                    Log.OutcomeLeaseNotFoundAfterRetry(_logger, execution.Outcome!.GetType().Name, execution.Job.Id);
-                else if (!applied)
-                    Log.OutcomeDiscardedLeaseLost(_logger, execution.Outcome!.GetType().Name, execution.Job.Id);
+                // DB response received: subsequent failures are not storage errors and must not trigger retries.
+                if (!applied && !ambiguous)
+                {
+                    _metrics.OutcomeDropped(execution.Queue, DropReasons.LeaseLost);
+                }
+                Finish(execution);
+                // Log last: entry is already removed and logger failures must not escape the send task.
+                try
+                {
+                    if (!applied && ambiguous)
+                    {
+                        Log.OutcomeLeaseNotFoundAfterRetry(_logger, execution.Outcome!.GetType().Name, execution.Job.Id);
+                    }
+                    else if (!applied)
+                    {
+                        Log.OutcomeDiscardedLeaseLost(_logger, execution.Outcome!.GetType().Name, execution.Job.Id);
+                    }
+                }
+                catch
+                {
+                    // DB response already accounted for; do not fail StopAsync via a logger exception.
+                }
+                return;
             }
-            catch
-            {
-                // Ответ БД уже учтён, записи сняты; иначе исключение логгера вышло бы из задачи отправки,
-                // и Task.WhenAll в StopAsync пробросил бы его.
-            }
-            return;
+        }
+        finally
+        {
+            SingleSendDone();
         }
     }
 
@@ -361,6 +497,40 @@ internal sealed partial class CompletionSink
         }
     }
 
+    /// <summary>Fast path when all leases in the batch were acknowledged: avoids HashSet and LINQ, and dictionary for a single queue.</summary>
+    private void CountAllAcked(List<Execution> inFlight)
+    {
+        if (inFlight.Count == 0)
+        {
+            return;
+        }
+        var firstQueue = inFlight[0].Queue;
+        var singleQueue = true;
+        for (var i = 1; i < inFlight.Count; i++)
+        {
+            if (!string.Equals(inFlight[i].Queue, firstQueue, StringComparison.Ordinal))
+            {
+                singleQueue = false;
+                break;
+            }
+        }
+        if (singleQueue)
+        {
+            _stats.Record(_serverId, firstQueue, succeeded: inFlight.Count);
+            return;
+        }
+        var byQueue = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var e in inFlight)
+        {
+            ref var count = ref CollectionsMarshal.GetValueRefOrAddDefault(byQueue, e.Queue, out _);
+            count++;
+        }
+        foreach (var (queue, count) in byQueue)
+        {
+            _stats.Record(_serverId, queue, succeeded: count);
+        }
+    }
+
     /// <summary>Counts only job_id values confirmed in the ack response, grouped by execution queue.</summary>
     private void CountAcked(List<Execution> inFlight, HashSet<Guid> acked)
     {
@@ -380,6 +550,20 @@ internal sealed partial class CompletionSink
         return answer;
     }
 
+    private bool BeginSingleAttempt(Execution execution)
+    {
+        if (execution.OutcomeFirstAttemptAt == 0)
+        {
+            execution.OutcomeFirstAttemptAt = _clock.Now;
+        }
+        if (execution.TryTransition(ExecutionState.OutcomePending, ExecutionState.OutcomeInFlight))
+        {
+            return true;
+        }
+        Log.OutcomeNotSentExecutionState(_logger, execution.Job.Id, execution.State);
+        return false;
+    }
+
     /// <summary>
     /// Moves each entry from OutcomePending to OutcomeInFlight. Skips entries already removed by the heartbeat.
     /// </summary>
@@ -397,6 +581,12 @@ internal sealed partial class CompletionSink
                 Log.OutcomeNotSentExecutionState(_logger, execution.Job.Id, execution.State);
         }
         return inFlight;
+    }
+
+    private TimeSpan RemainingSingleBudget(Execution execution)
+    {
+        var left = _options.LeaseDuration - _clock.Elapsed(execution.OutcomeFirstAttemptAt);
+        return left > TimeSpan.Zero ? left : TimeSpan.Zero;
     }
 
     /// <summary>
@@ -426,9 +616,38 @@ internal sealed partial class CompletionSink
         }
         catch (Exception e)
         {
-            // Исход уже применён: сбой уведомления не должен превращаться в повтор отправки.
+            // Outcome already applied: notification failure must not trigger a resend.
             Log.LeaseFreedNotificationFailed(_logger, e, execution.Queue);
         }
+    }
+
+    private async Task<bool> AfterSingleFailureAsync(Execution execution, Exception error, TimeSpan backoff)
+    {
+        execution.TryTransition(ExecutionState.OutcomeInFlight, ExecutionState.OutcomePending);
+        var elapsed = _clock.Elapsed(execution.OutcomeFirstAttemptAt);
+        if (_abort.IsCancellationRequested || elapsed >= _options.LeaseDuration)
+        {
+            Abandon(execution, error);
+            return false;
+        }
+        var budgetLeft = _options.LeaseDuration - elapsed;
+        var delay = backoff < budgetLeft ? backoff : budgetLeft;
+        if (_retryLogs.TryEnter())
+        {
+            Log.OutcomeSendFailedRetrying(_logger, error, 1, delay);
+        }
+        try
+        {
+            var wait = Task.Delay(delay, _clock.Time, _abort.Token);
+            Interlocked.Increment(ref _backoffWaits);
+            await wait;
+        }
+        catch (OperationCanceledException)
+        {
+            Abandon(execution, error);
+            return false;
+        }
+        return true;
     }
 
     /// <returns>Entries to retry after backoff. An empty collection means sending is complete.</returns>
@@ -452,7 +671,10 @@ internal sealed partial class CompletionSink
             return retry;
 
         var delay = backoff < budgetLeft ? backoff : budgetLeft;
-        Log.OutcomeSendFailedRetrying(_logger, error, retry.Count, delay);
+        if (_retryLogs.TryEnter())
+        {
+            Log.OutcomeSendFailedRetrying(_logger, error, retry.Count, delay);
+        }
         try
         {
             var wait = Task.Delay(delay, _clock.Time, _abort.Token);
