@@ -1,0 +1,1463 @@
+using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
+
+namespace PgBolt.Testing.Fakes;
+
+/// <summary>Thread-safe, in-memory <see cref="IJobClient"/> for unit-testing without PostgreSQL.</summary>
+public sealed class FakeJobClient : IJobClient
+{
+    private const string DefaultQueue = "default";
+    private const int DefaultMaxAttempts = 10;
+    private const string ReservedKeyPrefix = "pgbolt:";
+
+    internal static readonly JsonElement EmptyJsonObject = CreateEmptyJsonObject();
+
+    private readonly Lock _gate = new();
+    private readonly TimeProvider _time;
+    private readonly JsonSerializerOptions? _jsonOptions;
+
+    private readonly Dictionary<JobId, JobEntry> _jobs = [];
+    private readonly List<JobId> _jobOrder = [];
+    private readonly Dictionary<BatchId, BatchEntry> _batches = [];
+    private readonly List<BatchId> _batchOrder = [];
+    private readonly Dictionary<string, JobId> _activeUniqueKeys = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, DateTimeOffset> _uniqueCooldowns = new(StringComparer.Ordinal);
+
+    public FakeJobClient(TimeProvider? time = null, JsonSerializerOptions? jsonOptions = null)
+    {
+        _time = time ?? TimeProvider.System;
+        _jsonOptions = jsonOptions;
+    }
+
+    /// <summary>Snapshots of all recorded jobs in insertion order.</summary>
+    public IReadOnlyList<FakeJobRecord> Jobs
+    {
+        get
+        {
+            lock (_gate)
+            {
+                var result = new FakeJobRecord[_jobOrder.Count];
+                for (var i = 0; i < _jobOrder.Count; i++)
+                {
+                    result[i] = _jobs[_jobOrder[i]].ToRecord();
+                }
+
+                return result;
+            }
+        }
+    }
+
+    /// <summary>Snapshots of all recorded batches in insertion order.</summary>
+    public IReadOnlyList<FakeBatchRecord> Batches
+    {
+        get
+        {
+            lock (_gate)
+            {
+                var result = new FakeBatchRecord[_batchOrder.Count];
+                for (var i = 0; i < _batchOrder.Count; i++)
+                {
+                    result[i] = _batches[_batchOrder[i]].ToRecord();
+                }
+
+                return result;
+            }
+        }
+    }
+
+    /// <summary>Returns arguments of all enqueued jobs matching <typeparamref name="TArgs"/>.</summary>
+    public IReadOnlyList<TArgs> GetEnqueued<TArgs>()
+    {
+        var expectedName = JobMetadata<TArgs>.TryGet(out var descriptor, out _)
+            ? descriptor.Name
+            : typeof(TArgs).Name;
+        var typeInfo = ResolveTypeInfo<TArgs>();
+        lock (_gate)
+        {
+            var result = new List<TArgs>();
+            foreach (var id in _jobOrder)
+            {
+                var entry = _jobs[id];
+                if (entry.TypedArgs is TArgs typed)
+                {
+                    result.Add(typed);
+                    continue;
+                }
+
+                if (entry.TypedArgs is null
+                    && string.Equals(entry.Name, expectedName, StringComparison.Ordinal)
+                    && typeInfo is not null
+                    && entry.Args.ValueKind != JsonValueKind.Undefined)
+                {
+                    if (entry.Args.Deserialize(typeInfo) is TArgs deserialized)
+                    {
+                        result.Add(deserialized);
+                    }
+                }
+            }
+
+            return result;
+        }
+    }
+
+    public ValueTask<EnqueueResult> EnqueueAsync<TArgs>(
+        TArgs args,
+        EnqueueOptions? options = null,
+        CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        var (name, queue, maxAttempts, priority, defaultDelays, jsonArgs) = DescribeAndSerialize(args);
+        var resolved = ResolveOptions(queue, maxAttempts, priority, defaultDelays, options, nameof(options));
+        var result = EnqueueCore(name, jsonArgs, args, resolved, options?.UniqueKey, batch: null);
+        return ValueTask.FromResult(result);
+    }
+
+    public ValueTask<IReadOnlyList<EnqueueResult>> EnqueueManyAsync<TArgs>(
+        IReadOnlyList<TArgs> args,
+        EnqueueOptions? options = null,
+        Func<TArgs, string?>? uniqueKeySelector = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(args);
+        ct.ThrowIfCancellationRequested();
+
+        if (args.Count == 0)
+        {
+            return ValueTask.FromResult<IReadOnlyList<EnqueueResult>>([]);
+        }
+
+        // Validate options up front; EnqueueOptions.UniqueKey is rejected in favor of uniqueKeySelector.
+        ValidateOptions(options, nameof(options));
+        if (options?.UniqueKey is not null)
+        {
+            throw new ArgumentException("EnqueueManyAsync does not support EnqueueOptions.UniqueKey; use uniqueKeySelector instead.", nameof(options));
+        }
+
+        // Prepare payloads and invoke user selector before taking the lock so exceptions leave state untouched.
+        var prepared = new (string Name, JsonElement JsonArgs, TArgs Item, ResolvedEnqueue Resolved, string? UniqueKey)[args.Count];
+        for (var i = 0; i < args.Count; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var item = args[i];
+            var (name, queue, maxAttempts, priority, defaultDelays, jsonArgs) = DescribeAndSerialize(item);
+            var resolved = ResolveOptions(queue, maxAttempts, priority, defaultDelays, options, nameof(options));
+            var uniqueKey = uniqueKeySelector?.Invoke(item);
+            ValidateUniqueKey(uniqueKey, nameof(uniqueKeySelector));
+            prepared[i] = (name, jsonArgs, item, resolved, uniqueKey);
+        }
+
+        var results = new EnqueueResult[args.Count];
+        lock (_gate)
+        {
+            for (var i = 0; i < prepared.Length; i++)
+            {
+                var p = prepared[i];
+                results[i] = EnqueueCoreUnlocked(p.Name, p.JsonArgs, p.Item, p.Resolved, p.UniqueKey, batch: null);
+            }
+        }
+
+        return ValueTask.FromResult<IReadOnlyList<EnqueueResult>>(results);
+    }
+
+    public ValueTask<EnqueueResult> EnqueueAsync(
+        string jobName,
+        JsonElement args,
+        EnqueueOptions? options = null,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(jobName);
+        ct.ThrowIfCancellationRequested();
+
+        var resolved = ResolveOptions(DefaultQueue, DefaultMaxAttempts, defaultPriority: 0, defaultDelays: null, options, nameof(options));
+        var clonedArgs = CloneElement(args);
+        var result = EnqueueCore(jobName, clonedArgs, typedArgs: null, resolved, options?.UniqueKey, batch: null);
+        return ValueTask.FromResult(result);
+    }
+
+    public ValueTask<CancelResult> CancelAsync(JobId id, string? reason = null, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            if (!_jobs.TryGetValue(id, out var job))
+            {
+                return ValueTask.FromResult(CancelResult.NotFound);
+            }
+
+            if (IsTerminal(job.State))
+            {
+                return ValueTask.FromResult(CancelResult.AlreadyFinished);
+            }
+
+            var now = _time.GetUtcNow();
+            if (job.State == JobState.Processing)
+            {
+                job.CancellationRequested = true;
+                job.CancelReason = reason;
+                return ValueTask.FromResult(CancelResult.CancellationRequested);
+            }
+
+            CancelJobUnlocked(job, reason, now);
+            return ValueTask.FromResult(CancelResult.Cancelled);
+        }
+    }
+
+    public ValueTask<bool> TriggerAsync(JobId id, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            if (!_jobs.TryGetValue(id, out var job))
+            {
+                return ValueTask.FromResult(false);
+            }
+
+            if (job.State is not (JobState.Scheduled or JobState.Enqueued))
+            {
+                return ValueTask.FromResult(false);
+            }
+
+            var now = _time.GetUtcNow();
+            job.State = JobState.Enqueued;
+            job.RunAt = now;
+            job.Events.Add(new JobEventInfo(JobEventKind.Triggered, now, null, job.Attempt, null, null));
+            return ValueTask.FromResult(true);
+        }
+    }
+
+    public ValueTask<RequeueResult> RequeueAsync(JobId id, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            if (!_jobs.TryGetValue(id, out var job))
+            {
+                return ValueTask.FromResult(RequeueResult.NotFound);
+            }
+
+            var result = TryRequeueUnlocked(job, _time.GetUtcNow());
+            return ValueTask.FromResult(result);
+        }
+    }
+
+    public ValueTask<JobInfo?> GetAsync(JobId id, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            return ValueTask.FromResult(_jobs.TryGetValue(id, out var job) ? job.ToRecord().ToJobInfo() : null);
+        }
+    }
+
+    public ValueTask<IReadOnlyList<JobInfo>> ListFailedAsync(FailedJobFilter? filter = null, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        var effective = filter ?? new FailedJobFilter();
+        lock (_gate)
+        {
+            var matched = SelectFailedUnlocked(effective);
+            var result = new JobInfo[matched.Count];
+            for (var i = 0; i < matched.Count; i++)
+            {
+                result[i] = matched[i].ToRecord().ToJobInfo();
+            }
+
+            return ValueTask.FromResult<IReadOnlyList<JobInfo>>(result);
+        }
+    }
+
+    public ValueTask<BulkRequeueResult> RequeueManyAsync(FailedJobFilter filter, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(filter);
+        ct.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            var now = _time.GetUtcNow();
+            var matched = SelectFailedUnlocked(filter);
+            var requeued = 0;
+            var skipped = 0;
+
+            foreach (var job in matched)
+            {
+                if (TryRequeueUnlocked(job, now) == RequeueResult.Requeued)
+                {
+                    requeued++;
+                }
+                else
+                {
+                    skipped++;
+                }
+            }
+
+            return ValueTask.FromResult(new BulkRequeueResult(requeued, skipped));
+        }
+    }
+
+    public IWorkflow Workflow(WorkflowOptions? options = null) => new FakeWorkflow(this, options);
+
+    public ValueTask<BatchCancelResult> CancelBatchAsync(BatchId id, CancellationToken ct = default) =>
+        CancelBatchAsync(id, reason: null, ct);
+
+    public ValueTask<BatchCancelResult> CancelBatchAsync(BatchId id, string? reason, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            if (!_batches.TryGetValue(id, out var batch))
+            {
+                return ValueTask.FromResult(BatchCancelResult.NotFound);
+            }
+
+            if (IsBatchTerminal(batch.State))
+            {
+                return ValueTask.FromResult(BatchCancelResult.AlreadyFinished);
+            }
+
+            if (batch.CancellationRequested)
+            {
+                return ValueTask.FromResult(BatchCancelResult.CancellationRequested);
+            }
+
+            CancelBatchUnlocked(batch, reason, _time.GetUtcNow());
+            return ValueTask.FromResult(BatchCancelResult.CancellationRequested);
+        }
+    }
+
+    public ValueTask<BatchInfo?> GetBatchAsync(BatchId id, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            return ValueTask.FromResult(_batches.TryGetValue(id, out var batch) ? batch.ToRecord().ToBatchInfo() : null);
+        }
+    }
+
+    public ValueTask<IReadOnlyList<JobInfo>> ListBatchJobsAsync(
+        BatchId id,
+        int limit = 100,
+        JobId? after = null,
+        CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        var take = Math.Max(0, limit);
+        lock (_gate)
+        {
+            var matched = new List<JobEntry>();
+            foreach (var job in _jobs.Values)
+            {
+                if (job.BatchId != id)
+                {
+                    continue;
+                }
+
+                if (after is { } cursor && job.Id.CompareTo(cursor) <= 0)
+                {
+                    continue;
+                }
+
+                matched.Add(job);
+            }
+
+            matched.Sort(static (left, right) => left.Id.CompareTo(right.Id));
+            var count = Math.Min(take, matched.Count);
+            var result = new JobInfo[count];
+            for (var i = 0; i < count; i++)
+            {
+                result[i] = matched[i].ToRecord().ToJobInfo();
+            }
+
+            return ValueTask.FromResult<IReadOnlyList<JobInfo>>(result);
+        }
+    }
+
+    public ValueTask<EnqueueResult> AddToBatchAsync<TArgs>(
+        BatchId batchId,
+        TArgs args,
+        EnqueueOptions? options = null,
+        CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        var (name, queue, maxAttempts, priority, defaultDelays, jsonArgs) = DescribeAndSerialize(args);
+        var resolved = ResolveOptions(queue, maxAttempts, priority, defaultDelays, options, nameof(options));
+
+        lock (_gate)
+        {
+            if (!_batches.TryGetValue(batchId, out var batch))
+            {
+                throw new ParentNotFoundException(batchId.Value);
+            }
+
+            var result = EnqueueCoreUnlocked(name, jsonArgs, args, resolved, options?.UniqueKey, batch);
+            return ValueTask.FromResult(result);
+        }
+    }
+
+    /// <summary>Transitions a non-terminal job to <see cref="JobState.Processing"/> for cancellation/replace tests.</summary>
+    public bool MarkProcessing(JobId id)
+    {
+        lock (_gate)
+        {
+            if (!_jobs.TryGetValue(id, out var job))
+            {
+                return false;
+            }
+
+            if (job.State is not (JobState.Scheduled or JobState.Enqueued))
+            {
+                return false;
+            }
+
+            job.State = JobState.Processing;
+            job.StartedAt = _time.GetUtcNow();
+            job.Attempt++;
+            return true;
+        }
+    }
+
+    /// <summary>Marks a job as <see cref="JobState.Succeeded"/>, updating unique cooldowns, batches, and continuations.</summary>
+    public bool MarkSucceeded(JobId id)
+    {
+        lock (_gate)
+        {
+            if (!_jobs.TryGetValue(id, out var job) || IsTerminal(job.State))
+            {
+                return false;
+            }
+
+            var now = _time.GetUtcNow();
+            job.State = JobState.Succeeded;
+            job.FinishedAt = now;
+            if (job.Attempt == 0)
+            {
+                job.Attempt = 1;
+            }
+
+            ReleaseUniqueKeyUnlocked(job, now);
+            PropagateJobOutcomeUnlocked(job, now);
+            return true;
+        }
+    }
+
+    /// <summary>Marks a job as <see cref="JobState.Failed"/>, updating unique cooldowns, batches, and continuations.</summary>
+    public bool MarkFailed(JobId id, string? error = null)
+    {
+        lock (_gate)
+        {
+            if (!_jobs.TryGetValue(id, out var job) || IsTerminal(job.State))
+            {
+                return false;
+            }
+
+            var now = _time.GetUtcNow();
+            job.State = JobState.Failed;
+            job.FinishedAt = now;
+            job.LastError = error;
+            if (job.Attempt == 0)
+            {
+                job.Attempt = 1;
+            }
+
+            job.Events.Add(new JobEventInfo(JobEventKind.Failed, now, null, job.Attempt, error, error));
+            ReleaseUniqueKeyUnlocked(job, now);
+            PropagateJobOutcomeUnlocked(job, now);
+            return true;
+        }
+    }
+
+    /// <summary>Clears all jobs, batches, unique keys, and cooldowns.</summary>
+    public void Clear()
+    {
+        lock (_gate)
+        {
+            _jobs.Clear();
+            _jobOrder.Clear();
+            _batches.Clear();
+            _batchOrder.Clear();
+            _activeUniqueKeys.Clear();
+            _uniqueCooldowns.Clear();
+        }
+    }
+
+    internal WorkflowResult CommitWorkflow(FakeWorkflowPlan plan)
+    {
+        lock (_gate)
+        {
+            var now = _time.GetUtcNow();
+
+            // Validate external After(...) parents before mutating any state.
+            foreach (var parentId in plan.ExternalJobParents)
+            {
+                if (!_jobs.ContainsKey(parentId))
+                {
+                    throw new ParentNotFoundException(parentId.Value);
+                }
+            }
+
+            foreach (var parentBatchId in plan.ExternalBatchParents)
+            {
+                if (!_batches.ContainsKey(parentBatchId))
+                {
+                    throw new ParentNotFoundException(parentBatchId.Value);
+                }
+            }
+
+            // Validate unique keys against active keys, active cooldowns, and sibling workflow steps.
+            var graphKeys = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var jobStep in plan.Jobs)
+            {
+                if (jobStep.UniqueKey is not { } key)
+                {
+                    continue;
+                }
+
+                if (IsCooldownActiveUnlocked(key, now))
+                {
+                    throw new UniqueKeyConflictException(key, existingId: null);
+                }
+
+                if (_activeUniqueKeys.TryGetValue(key, out var existingId))
+                {
+                    throw new UniqueKeyConflictException(key, existingId);
+                }
+
+                if (!graphKeys.Add(key))
+                {
+                    throw new UniqueKeyConflictException(key, existingId: null);
+                }
+            }
+
+            var jobIds = new JobId[plan.Jobs.Count];
+            var batchIds = new BatchId[plan.Batches.Count];
+
+            for (var i = 0; i < plan.Batches.Count; i++)
+            {
+                var spec = plan.Batches[i];
+                var batch = new BatchEntry(
+                    spec.Id,
+                    spec.InitialState,
+                    spec.Total,
+                    spec.OuterBatchId,
+                    spec.ParentId,
+                    spec.ParentBatchId,
+                    spec.Condition,
+                    now,
+                    spec.Timeout);
+                _batches.Add(batch.Id, batch);
+                _batchOrder.Add(batch.Id);
+                batchIds[i] = batch.Id;
+            }
+
+            for (var i = 0; i < plan.Jobs.Count; i++)
+            {
+                var spec = plan.Jobs[i];
+                var runAt = spec.InitialState == JobState.Awaiting
+                    ? (DateTimeOffset?)null
+                    : spec.RunAt ?? (spec.Delay.HasValue ? now + spec.Delay.Value : now);
+                var state = spec.InitialState == JobState.Awaiting
+                    ? JobState.Awaiting
+                    : runAt > now ? JobState.Scheduled : JobState.Enqueued;
+
+                var entry = new JobEntry(
+                    spec.Id,
+                    spec.Name,
+                    spec.Queue,
+                    spec.Priority,
+                    state,
+                    spec.MaxAttempts,
+                    spec.RetryDelays,
+                    now,
+                    runAt,
+                    spec.UniqueKey,
+                    uniqueCooldown: null,
+                    spec.Args,
+                    spec.TypedArgs,
+                    spec.Headers,
+                    spec.ParentId,
+                    spec.ParentBatchId,
+                    spec.BatchId,
+                    spec.Continuation);
+
+                _jobs.Add(entry.Id, entry);
+                _jobOrder.Add(entry.Id);
+                if (spec.UniqueKey is { } key)
+                {
+                    _activeUniqueKeys[key] = entry.Id;
+                }
+
+                jobIds[i] = entry.Id;
+            }
+
+            // Recompute exact batch totals (including continuations created inside batch scopes).
+            foreach (var batchId in batchIds)
+            {
+                RecomputeBatchUnlocked(_batches[batchId], now);
+            }
+
+            // Re-evaluate already-terminal external parents so continuations activate or cancel immediately.
+            foreach (var parentId in plan.ExternalJobParents)
+            {
+                var parent = _jobs[parentId];
+                if (IsTerminal(parent.State))
+                {
+                    ResolveContinuationsForJobUnlocked(parent, now);
+                }
+            }
+
+            foreach (var parentBatchId in plan.ExternalBatchParents)
+            {
+                var parentBatch = _batches[parentBatchId];
+                if (IsBatchTerminal(parentBatch.State))
+                {
+                    ResolveContinuationsForBatchUnlocked(parentBatch, now);
+                }
+            }
+
+            return new WorkflowResult(jobIds, batchIds);
+        }
+    }
+
+    internal (string Name, string Queue, int MaxAttempts, short Priority, IReadOnlyList<TimeSpan>? DefaultDelays, JsonElement JsonArgs)
+        DescribeAndSerialize<TArgs>(TArgs args)
+    {
+        if (JobMetadata<TArgs>.TryGet(out var descriptor, out var typeInfo))
+        {
+            var defaultDelays = ToTimeSpanList(descriptor.RetryDelaysSeconds);
+            var jsonArgs = SerializeWithTypeInfo(args, typeInfo);
+            return (descriptor.Name, descriptor.Queue, descriptor.MaxAttempts, descriptor.Priority, defaultDelays, jsonArgs);
+        }
+
+        var fallbackTypeInfo = ResolveTypeInfo<TArgs>();
+        var fallbackArgs = SerializeWithTypeInfo(args, fallbackTypeInfo);
+        return (typeof(TArgs).Name, DefaultQueue, DefaultMaxAttempts, 0, null, fallbackArgs);
+    }
+
+    private EnqueueResult EnqueueCore(
+        string name,
+        JsonElement jsonArgs,
+        object? typedArgs,
+        ResolvedEnqueue resolved,
+        string? uniqueKey,
+        BatchEntry? batch)
+    {
+        lock (_gate)
+        {
+            return EnqueueCoreUnlocked(name, jsonArgs, typedArgs, resolved, uniqueKey, batch);
+        }
+    }
+
+    private EnqueueResult EnqueueCoreUnlocked(
+        string name,
+        JsonElement jsonArgs,
+        object? typedArgs,
+        ResolvedEnqueue resolved,
+        string? uniqueKey,
+        BatchEntry? batch)
+    {
+        var now = _time.GetUtcNow();
+        var runAt = resolved.RunAt ?? (resolved.Delay.HasValue ? now + resolved.Delay.Value : now);
+        var state = batch?.State == BatchState.Awaiting
+            ? JobState.Awaiting
+            : runAt > now ? JobState.Scheduled : JobState.Enqueued;
+
+        if (uniqueKey is not null)
+        {
+            if (IsCooldownActiveUnlocked(uniqueKey, now))
+            {
+                return new EnqueueResult(Id: null, Created: false);
+            }
+
+            if (_activeUniqueKeys.TryGetValue(uniqueKey, out var existingId) && _jobs.TryGetValue(existingId, out var existing))
+            {
+                if (resolved.UniqueConflict == UniqueConflictPolicy.Replace && existing.State is JobState.Scheduled or JobState.Enqueued)
+                {
+                    existing.Name = name;
+                    existing.Queue = resolved.Queue;
+                    existing.Priority = resolved.Priority;
+                    existing.MaxAttempts = resolved.MaxAttempts;
+                    existing.RetryDelays = resolved.RetryDelays;
+                    existing.RunAt = runAt;
+                    existing.State = runAt > now ? JobState.Scheduled : JobState.Enqueued;
+                    existing.Args = jsonArgs;
+                    existing.TypedArgs = typedArgs;
+                    existing.Headers = resolved.Headers;
+                    existing.UniqueCooldown = resolved.UniqueCooldown;
+                }
+
+                return new EnqueueResult(existingId, Created: false);
+            }
+        }
+
+        var jobId = JobId.New();
+        var entry = new JobEntry(
+            jobId,
+            name,
+            resolved.Queue,
+            resolved.Priority,
+            state,
+            resolved.MaxAttempts,
+            resolved.RetryDelays,
+            now,
+            state == JobState.Awaiting ? null : runAt,
+            uniqueKey,
+            resolved.UniqueCooldown,
+            jsonArgs,
+            typedArgs,
+            resolved.Headers,
+            parentId: null,
+            parentBatchId: null,
+            batch?.Id,
+            continuation: null);
+
+        _jobs.Add(jobId, entry);
+        _jobOrder.Add(jobId);
+
+        if (uniqueKey is not null)
+        {
+            _activeUniqueKeys[uniqueKey] = jobId;
+        }
+
+        if (batch is not null)
+        {
+            batch.Total++;
+            if (IsBatchTerminal(batch.State))
+            {
+                ReopenBatchChainUnlocked(batch);
+            }
+
+            RecomputeBatchChainUnlocked(batch, now);
+        }
+
+        return new EnqueueResult(jobId, Created: true);
+    }
+
+    private RequeueResult TryRequeueUnlocked(JobEntry job, DateTimeOffset now)
+    {
+        if (job.State is not (JobState.Failed or JobState.Cancelled))
+        {
+            return RequeueResult.NotTerminal;
+        }
+
+        if (job.UniqueKey is { } key && _activeUniqueKeys.TryGetValue(key, out var holder) && holder != job.Id)
+        {
+            return RequeueResult.Conflict;
+        }
+
+        job.State = JobState.Enqueued;
+        job.RunAt = now;
+        job.StartedAt = null;
+        job.FinishedAt = null;
+        job.CancellationRequested = false;
+        job.CancelReason = null;
+        job.LastError = null;
+        job.Events.Add(new JobEventInfo(JobEventKind.Requeued, now, null, job.Attempt, null, null));
+
+        if (job.UniqueKey is { } uniqueKey)
+        {
+            _uniqueCooldowns.Remove(uniqueKey);
+            _activeUniqueKeys[uniqueKey] = job.Id;
+        }
+
+        if (job.BatchId is { } batchId && _batches.TryGetValue(batchId, out var batch))
+        {
+            ReopenBatchChainUnlocked(batch);
+            RecomputeBatchChainUnlocked(batch, now);
+        }
+
+        return RequeueResult.Requeued;
+    }
+
+    private List<JobEntry> SelectFailedUnlocked(FailedJobFilter filter)
+    {
+        var take = Math.Max(0, filter.Limit);
+        var matched = new List<JobEntry>();
+
+        foreach (var job in _jobs.Values)
+        {
+            if (job.State != JobState.Failed)
+            {
+                continue;
+            }
+
+            if (filter.Queue is { } queue && !string.Equals(job.Queue, queue, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (filter.Type is { } type && !string.Equals(job.Name, type, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (filter.FromUtc is { } from && (job.FinishedAt is null || job.FinishedAt < from))
+            {
+                continue;
+            }
+
+            if (filter.ToUtc is { } to && (job.FinishedAt is null || job.FinishedAt > to))
+            {
+                continue;
+            }
+
+            if (filter.After is { } after && job.Id.CompareTo(after) <= 0)
+            {
+                continue;
+            }
+
+            matched.Add(job);
+        }
+
+        matched.Sort(static (left, right) => left.Id.CompareTo(right.Id));
+        if (matched.Count > take)
+        {
+            matched.RemoveRange(take, matched.Count - take);
+        }
+
+        return matched;
+    }
+
+    private void CancelJobUnlocked(JobEntry job, string? reason, DateTimeOffset now)
+    {
+        job.State = JobState.Cancelled;
+        job.FinishedAt = now;
+        job.CancellationRequested = true;
+        job.CancelReason = reason;
+        job.Events.Add(new JobEventInfo(JobEventKind.Cancelled, now, null, job.Attempt, reason, null));
+        ReleaseUniqueKeyUnlocked(job, now);
+        PropagateJobOutcomeUnlocked(job, now);
+    }
+
+    private void CancelBatchUnlocked(BatchEntry batch, string? reason, DateTimeOffset now)
+    {
+        batch.CancellationRequested = true;
+        batch.CancelReason = reason;
+
+        // Cancel all direct member jobs first.
+        foreach (var job in _jobs.Values)
+        {
+            if (job.BatchId != batch.Id || IsTerminal(job.State))
+            {
+                continue;
+            }
+
+            if (job.State == JobState.Processing)
+            {
+                job.CancellationRequested = true;
+                job.CancelReason = reason;
+                continue;
+            }
+
+            CancelJobUnlocked(job, reason, now);
+        }
+
+        // Recursively cancel nested batches.
+        foreach (var nested in _batches.Values)
+        {
+            if (nested.OuterBatchId != batch.Id || IsBatchTerminal(nested.State))
+            {
+                continue;
+            }
+
+            CancelBatchUnlocked(nested, reason, now);
+        }
+
+        RecomputeBatchUnlocked(batch, now);
+    }
+
+    private void PropagateJobOutcomeUnlocked(JobEntry job, DateTimeOffset now)
+    {
+        ResolveContinuationsForJobUnlocked(job, now);
+
+        if (job.BatchId is { } batchId && _batches.TryGetValue(batchId, out var batch))
+        {
+            RecomputeBatchUnlocked(batch, now);
+        }
+    }
+
+    private void ResolveContinuationsForJobUnlocked(JobEntry parent, DateTimeOffset now)
+    {
+        foreach (var child in _jobs.Values)
+        {
+            if (child.ParentId != parent.Id || child.State != JobState.Awaiting || child.Continuation is not { } condition)
+            {
+                continue;
+            }
+
+            if (ShouldTrigger(condition, parent.State))
+            {
+                ActivateJobUnlocked(child, now);
+            }
+            else if (condition == ContinuationCondition.OnSuccess && parent.State == JobState.Cancelled)
+            {
+                CancelJobUnlocked(child, "Parent job was cancelled.", now);
+            }
+        }
+
+        foreach (var childBatch in _batches.Values)
+        {
+            if (childBatch.ParentId != parent.Id || childBatch.State != BatchState.Awaiting || childBatch.Condition is not { } condition)
+            {
+                continue;
+            }
+
+            if (ShouldTrigger(condition, parent.State))
+            {
+                ActivateBatchUnlocked(childBatch, now);
+            }
+            else if (condition == ContinuationCondition.OnSuccess && parent.State == JobState.Cancelled)
+            {
+                CancelBatchUnlocked(childBatch, "Parent job was cancelled.", now);
+            }
+        }
+    }
+
+    private void ResolveContinuationsForBatchUnlocked(BatchEntry parentBatch, DateTimeOffset now)
+    {
+        foreach (var child in _jobs.Values)
+        {
+            if (child.ParentBatchId != parentBatch.Id || child.State != JobState.Awaiting || child.Continuation is not { } condition)
+            {
+                continue;
+            }
+
+            if (ShouldTrigger(condition, parentBatch.State))
+            {
+                ActivateJobUnlocked(child, now);
+            }
+            else if (condition == ContinuationCondition.OnSuccess && parentBatch.State == BatchState.Cancelled)
+            {
+                CancelJobUnlocked(child, "Parent batch was cancelled.", now);
+            }
+        }
+
+        foreach (var childBatch in _batches.Values)
+        {
+            if (childBatch.ParentBatchId != parentBatch.Id || childBatch.State != BatchState.Awaiting || childBatch.Condition is not { } condition)
+            {
+                continue;
+            }
+
+            if (ShouldTrigger(condition, parentBatch.State))
+            {
+                ActivateBatchUnlocked(childBatch, now);
+            }
+            else if (condition == ContinuationCondition.OnSuccess && parentBatch.State == BatchState.Cancelled)
+            {
+                CancelBatchUnlocked(childBatch, "Parent batch was cancelled.", now);
+            }
+        }
+    }
+
+    private void ActivateJobUnlocked(JobEntry job, DateTimeOffset now)
+    {
+        job.State = JobState.Enqueued;
+        job.RunAt = now;
+    }
+
+    private void ActivateBatchUnlocked(BatchEntry batch, DateTimeOffset now)
+    {
+        batch.State = BatchState.Active;
+        foreach (var job in _jobs.Values)
+        {
+            if (job.BatchId == batch.Id && job.State == JobState.Awaiting && job.ParentId is null && job.ParentBatchId is null)
+            {
+                ActivateJobUnlocked(job, now);
+            }
+        }
+
+        foreach (var nested in _batches.Values)
+        {
+            if (nested.OuterBatchId == batch.Id && nested.State == BatchState.Awaiting && nested.ParentId is null && nested.ParentBatchId is null)
+            {
+                ActivateBatchUnlocked(nested, now);
+            }
+        }
+    }
+
+    private void RecomputeBatchUnlocked(BatchEntry batch, DateTimeOffset now)
+    {
+        var total = 0;
+        var succeeded = 0;
+        var failed = 0;
+        var cancelled = 0;
+
+        foreach (var job in _jobs.Values)
+        {
+            if (job.BatchId != batch.Id)
+            {
+                continue;
+            }
+
+            total++;
+            switch (job.State)
+            {
+                case JobState.Succeeded:
+                    succeeded++;
+                    break;
+                case JobState.Failed:
+                    failed++;
+                    break;
+                case JobState.Cancelled:
+                    cancelled++;
+                    break;
+            }
+        }
+
+        foreach (var nested in _batches.Values)
+        {
+            if (nested.OuterBatchId != batch.Id)
+            {
+                continue;
+            }
+
+            total++;
+            switch (nested.State)
+            {
+                case BatchState.Succeeded:
+                    succeeded++;
+                    break;
+                case BatchState.Failed:
+                    failed++;
+                    break;
+                case BatchState.Cancelled:
+                    cancelled++;
+                    break;
+            }
+        }
+
+        batch.Total = total;
+        batch.Succeeded = succeeded;
+        batch.Failed = failed;
+        batch.Cancelled = cancelled;
+
+        if (total == 0 || succeeded + failed + cancelled < total)
+        {
+            return;
+        }
+
+        var nextState = cancelled > 0
+            ? BatchState.Cancelled
+            : failed > 0
+                ? BatchState.Failed
+                : BatchState.Succeeded;
+
+        var wasTerminal = IsBatchTerminal(batch.State);
+        batch.State = nextState;
+        batch.FinishedAt = now;
+
+        if (!wasTerminal)
+        {
+            ResolveContinuationsForBatchUnlocked(batch, now);
+            if (batch.OuterBatchId is { } outerId && _batches.TryGetValue(outerId, out var outer))
+            {
+                RecomputeBatchUnlocked(outer, now);
+            }
+        }
+    }
+
+    private void RecomputeBatchChainUnlocked(BatchEntry batch, DateTimeOffset now)
+    {
+        BatchEntry? current = batch;
+        while (current is not null)
+        {
+            RecomputeBatchUnlocked(current, now);
+            current = current.OuterBatchId is { } outerId && _batches.TryGetValue(outerId, out var outer)
+                ? outer
+                : null;
+        }
+    }
+
+    private void ReopenBatchChainUnlocked(BatchEntry batch)
+    {
+        BatchEntry? current = batch;
+        while (current is not null)
+        {
+            if (IsBatchTerminal(current.State))
+            {
+                current.State = BatchState.Active;
+                current.FinishedAt = null;
+                current.CancellationRequested = false;
+                current.CancelReason = null;
+            }
+
+            current = current.OuterBatchId is { } outerId && _batches.TryGetValue(outerId, out var outer)
+                ? outer
+                : null;
+        }
+    }
+
+    private void ReleaseUniqueKeyUnlocked(JobEntry job, DateTimeOffset now)
+    {
+        if (job.UniqueKey is not { } key)
+        {
+            return;
+        }
+
+        if (_activeUniqueKeys.TryGetValue(key, out var holder) && holder == job.Id)
+        {
+            _activeUniqueKeys.Remove(key);
+        }
+
+        if (job.UniqueCooldown is { } cooldown && cooldown > TimeSpan.Zero)
+        {
+            _uniqueCooldowns[key] = now + cooldown;
+        }
+    }
+
+    private bool IsCooldownActiveUnlocked(string key, DateTimeOffset now)
+    {
+        if (!_uniqueCooldowns.TryGetValue(key, out var expiresAt))
+        {
+            return false;
+        }
+
+        if (now < expiresAt)
+        {
+            return true;
+        }
+
+        _uniqueCooldowns.Remove(key);
+        return false;
+    }
+
+    private JsonTypeInfo<TArgs>? ResolveTypeInfo<TArgs>()
+    {
+        if (JobMetadata<TArgs>.TryGet(out _, out var metadataTypeInfo) && metadataTypeInfo is not null)
+        {
+            return metadataTypeInfo;
+        }
+
+        if (_jsonOptions is not null && _jsonOptions.TryGetTypeInfo(typeof(TArgs), out var resolved))
+        {
+            return (JsonTypeInfo<TArgs>)resolved;
+        }
+
+        return null;
+    }
+
+    private static JsonElement SerializeWithTypeInfo<TArgs>(TArgs args, JsonTypeInfo<TArgs>? typeInfo)
+    {
+        if (typeInfo is not null)
+        {
+            return JsonSerializer.SerializeToElement(args, typeInfo);
+        }
+
+        if (args is JsonElement element)
+        {
+            return CloneElement(element);
+        }
+
+        return EmptyJsonObject;
+    }
+
+    private static JsonElement CloneElement(JsonElement element) =>
+        element.ValueKind == JsonValueKind.Undefined ? EmptyJsonObject : element.Clone();
+
+    private static bool IsTerminal(JobState state) =>
+        state is JobState.Succeeded or JobState.Failed or JobState.Cancelled;
+
+    private static bool IsBatchTerminal(BatchState state) =>
+        state is BatchState.Succeeded or BatchState.Failed or BatchState.Cancelled;
+
+    private static bool ShouldTrigger(ContinuationCondition condition, JobState parentState) =>
+        condition switch
+        {
+            ContinuationCondition.OnSuccess => parentState == JobState.Succeeded,
+            ContinuationCondition.OnAnyFinished => IsTerminal(parentState),
+            ContinuationCondition.OnFailed => parentState == JobState.Failed,
+            ContinuationCondition.OnCancelled => parentState == JobState.Cancelled,
+            _ => false,
+        };
+
+    private static bool ShouldTrigger(ContinuationCondition condition, BatchState parentState) =>
+        condition switch
+        {
+            ContinuationCondition.OnSuccess => parentState == BatchState.Succeeded,
+            ContinuationCondition.OnAnyFinished => IsBatchTerminal(parentState),
+            ContinuationCondition.OnFailed => parentState == BatchState.Failed,
+            ContinuationCondition.OnCancelled => parentState == BatchState.Cancelled,
+            _ => false,
+        };
+
+    internal static void ValidateOptions(EnqueueOptions? options, string paramName)
+    {
+        if (options is null)
+        {
+            return;
+        }
+
+        ValidateScheduleAndBounds(nameof(EnqueueOptions), options.RunAt, options.Delay, options.MaxAttempts, options.Queue, options.RetryDelays, paramName);
+
+        if (options.UniqueCooldown < TimeSpan.Zero)
+        {
+            throw new ArgumentException("EnqueueOptions.UniqueCooldown must be non-negative.", paramName);
+        }
+
+        ValidateUniqueKey(options.UniqueKey, paramName);
+    }
+
+    internal static void ValidateUniqueKey(string? uniqueKey, string paramName)
+    {
+        if (uniqueKey is not null && uniqueKey.StartsWith(ReservedKeyPrefix, StringComparison.Ordinal))
+        {
+            throw new ArgumentException($"UniqueKey cannot start with reserved prefix '{ReservedKeyPrefix}'.", paramName);
+        }
+    }
+
+    internal static void ValidateRetryDelays(IReadOnlyList<TimeSpan>? retryDelays, string typeName, string paramName)
+    {
+        if (retryDelays is null)
+        {
+            return;
+        }
+
+        for (var i = 0; i < retryDelays.Count; i++)
+        {
+            if (retryDelays[i] < TimeSpan.Zero)
+            {
+                throw new ArgumentException($"{typeName}.RetryDelays entries must be non-negative.", paramName);
+            }
+        }
+    }
+
+    internal static void ValidateScheduleAndBounds(
+        string typeName,
+        DateTimeOffset? runAt,
+        TimeSpan? delay,
+        int? maxAttempts,
+        string? queue,
+        IReadOnlyList<TimeSpan>? retryDelays,
+        string paramName)
+    {
+        if (runAt is not null && delay is not null)
+        {
+            throw new ArgumentException($"{typeName}.RunAt and {typeName}.Delay are mutually exclusive.", paramName);
+        }
+
+        if (delay < TimeSpan.Zero)
+        {
+            throw new ArgumentException($"{typeName}.Delay must be non-negative.", paramName);
+        }
+
+        if (maxAttempts < 1)
+        {
+            throw new ArgumentException($"{typeName}.MaxAttempts must be >= 1.", paramName);
+        }
+
+        if (queue is { Length: 0 })
+        {
+            throw new ArgumentException($"{typeName}.Queue must not be empty.", paramName);
+        }
+
+        ValidateRetryDelays(retryDelays, typeName, paramName);
+    }
+
+    private static ResolvedEnqueue ResolveOptions(
+        string defaultQueue,
+        int defaultMaxAttempts,
+        short defaultPriority,
+        IReadOnlyList<TimeSpan>? defaultDelays,
+        EnqueueOptions? options,
+        string paramName)
+    {
+        ValidateOptions(options, paramName);
+
+        return new ResolvedEnqueue(
+            options?.Queue ?? defaultQueue,
+            options?.Priority ?? defaultPriority,
+            options?.MaxAttempts ?? defaultMaxAttempts,
+            CopyDelays(options?.RetryDelays) ?? defaultDelays,
+            options?.RunAt,
+            options?.Delay,
+            CopyHeaders(options?.Headers),
+            options?.UniqueConflict ?? UniqueConflictPolicy.Skip,
+            options?.UniqueCooldown);
+    }
+
+    internal static IReadOnlyList<TimeSpan>? CopyDelays(IReadOnlyList<TimeSpan>? delays)
+    {
+        if (delays is null)
+        {
+            return null;
+        }
+
+        var copy = new TimeSpan[delays.Count];
+        for (var i = 0; i < delays.Count; i++)
+        {
+            copy[i] = delays[i];
+        }
+
+        return copy;
+    }
+
+    internal static IReadOnlyDictionary<string, string>? CopyHeaders(IReadOnlyDictionary<string, string>? headers)
+    {
+        if (headers is null)
+        {
+            return null;
+        }
+
+        var copy = new Dictionary<string, string>(headers.Count, StringComparer.Ordinal);
+        foreach (var pair in headers)
+        {
+            copy[pair.Key] = pair.Value;
+        }
+
+        return copy;
+    }
+
+    internal static IReadOnlyList<TimeSpan>? ToTimeSpanList(int[]? seconds)
+    {
+        if (seconds is null)
+        {
+            return null;
+        }
+
+        var result = new TimeSpan[seconds.Length];
+        for (var i = 0; i < seconds.Length; i++)
+        {
+            result[i] = TimeSpan.FromSeconds(seconds[i]);
+        }
+
+        return result;
+    }
+
+    private static JsonElement CreateEmptyJsonObject()
+    {
+        using var doc = JsonDocument.Parse("{}");
+        return doc.RootElement.Clone();
+    }
+
+    private readonly record struct ResolvedEnqueue(
+        string Queue,
+        short Priority,
+        int MaxAttempts,
+        IReadOnlyList<TimeSpan>? RetryDelays,
+        DateTimeOffset? RunAt,
+        TimeSpan? Delay,
+        IReadOnlyDictionary<string, string>? Headers,
+        UniqueConflictPolicy UniqueConflict,
+        TimeSpan? UniqueCooldown);
+
+    private sealed class JobEntry(
+        JobId id,
+        string name,
+        string queue,
+        short priority,
+        JobState state,
+        int maxAttempts,
+        IReadOnlyList<TimeSpan>? retryDelays,
+        DateTimeOffset createdAt,
+        DateTimeOffset? runAt,
+        string? uniqueKey,
+        TimeSpan? uniqueCooldown,
+        JsonElement args,
+        object? typedArgs,
+        IReadOnlyDictionary<string, string>? headers,
+        JobId? parentId,
+        BatchId? parentBatchId,
+        BatchId? batchId,
+        ContinuationCondition? continuation)
+    {
+        public JobId Id { get; } = id;
+        public string Name { get; set; } = name;
+        public string Queue { get; set; } = queue;
+        public short Priority { get; set; } = priority;
+        public JobState State { get; set; } = state;
+        public int Attempt { get; set; }
+        public int MaxAttempts { get; set; } = maxAttempts;
+        public IReadOnlyList<TimeSpan>? RetryDelays { get; set; } = retryDelays;
+        public DateTimeOffset CreatedAt { get; } = createdAt;
+        public DateTimeOffset? RunAt { get; set; } = runAt;
+        public DateTimeOffset? StartedAt { get; set; }
+        public DateTimeOffset? FinishedAt { get; set; }
+        public string? UniqueKey { get; } = uniqueKey;
+        public TimeSpan? UniqueCooldown { get; set; } = uniqueCooldown;
+        public bool CancellationRequested { get; set; }
+        public JsonElement Args { get; set; } = args;
+        public object? TypedArgs { get; set; } = typedArgs;
+        public IReadOnlyDictionary<string, string>? Headers { get; set; } = headers;
+        public List<JobEventInfo> Events { get; } = [];
+        public JobId? ParentId { get; } = parentId;
+        public BatchId? ParentBatchId { get; } = parentBatchId;
+        public BatchId? BatchId { get; } = batchId;
+        public ContinuationCondition? Continuation { get; } = continuation;
+        public string? CancelReason { get; set; }
+        public string? LastError { get; set; }
+
+        public FakeJobRecord ToRecord() =>
+            new(
+                Id,
+                Name,
+                Queue,
+                Priority,
+                State,
+                Attempt,
+                MaxAttempts,
+                RetryDelays,
+                CreatedAt,
+                RunAt,
+                StartedAt,
+                FinishedAt,
+                UniqueKey,
+                UniqueCooldown,
+                CancellationRequested,
+                Args,
+                TypedArgs,
+                Headers,
+                Events.Count == 0 ? [] : Events.ToArray(),
+                RecurringJobId: null,
+                ScheduledAt: null,
+                ParentId,
+                ParentBatchId,
+                BatchId,
+                Continuation,
+                CancelReason,
+                LastError);
+    }
+
+    private sealed class BatchEntry(
+        BatchId id,
+        BatchState initialState,
+        int total,
+        BatchId? outerBatchId,
+        JobId? parentId,
+        BatchId? parentBatchId,
+        ContinuationCondition? condition,
+        DateTimeOffset createdAt,
+        TimeSpan? timeout)
+    {
+        public BatchId Id { get; } = id;
+        public BatchState State { get; set; } = initialState;
+        public int Total { get; set; } = total;
+        public int Succeeded { get; set; }
+        public int Failed { get; set; }
+        public int Cancelled { get; set; }
+        public BatchId? OuterBatchId { get; } = outerBatchId;
+        public JobId? ParentId { get; } = parentId;
+        public BatchId? ParentBatchId { get; } = parentBatchId;
+        public ContinuationCondition? Condition { get; } = condition;
+        public bool CancellationRequested { get; set; }
+        public DateTimeOffset CreatedAt { get; } = createdAt;
+        public DateTimeOffset? FinishedAt { get; set; }
+        public string? CancelReason { get; set; }
+        public TimeSpan? Timeout { get; } = timeout;
+
+        public FakeBatchRecord ToRecord() =>
+            new(
+                Id,
+                State,
+                Total,
+                Succeeded,
+                Failed,
+                Cancelled,
+                OuterBatchId,
+                ParentId,
+                ParentBatchId,
+                Condition,
+                CancellationRequested,
+                CreatedAt,
+                FinishedAt,
+                CancelReason,
+                Timeout);
+    }
+}

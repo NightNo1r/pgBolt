@@ -9,6 +9,7 @@ PgBolt runs .NET background jobs on PostgreSQL. Use it to enqueue work in the sa
 | PgBolt.Server | Hosted workers and queue scheduling |
 | PgBolt.Dashboard | ASP.NET Core dashboard |
 | PgBolt.OpenTelemetry | OpenTelemetry integration |
+| PgBolt.Testing.Fakes | In-memory fakes and test harness for unit testing |
 
 Applications target .NET 10. Workers deliver jobs at least once, so handlers should tolerate retries. The first release supports new database schemas.
 
