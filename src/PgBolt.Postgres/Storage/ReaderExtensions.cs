@@ -5,11 +5,37 @@ namespace PgBolt.Postgres.Storage;
 
 internal static class ReaderExtensions
 {
-    public static async Task<List<T>> ReadAllAsync<T>(this NpgsqlDataReader reader, Func<NpgsqlDataReader, T> map, CancellationToken ct)
+    public static async Task<List<T>> ReadAllAsync<T>(
+        this NpgsqlDataReader reader, Func<NpgsqlDataReader, T> map, CancellationToken ct, int capacity = 0)
     {
-        var list = new List<T>();
-        while (await reader.ReadAsync(ct))
+        if (!await reader.ReadAsync(ct))
+        {
+            return [];
+        }
+
+        var list = capacity > 0 ? new List<T>(capacity) : new List<T>();
+        do
+        {
             list.Add(map(reader));
+        }
+        while (await reader.ReadAsync(ct));
+        return list;
+    }
+
+    public static async Task<IReadOnlyList<T>> ReadListAsync<T>(
+        this NpgsqlDataReader reader, Func<NpgsqlDataReader, T> map, CancellationToken ct, int capacity = 0)
+    {
+        if (!await reader.ReadAsync(ct))
+        {
+            return [];
+        }
+
+        var list = capacity > 0 ? new List<T>(capacity) : new List<T>();
+        do
+        {
+            list.Add(map(reader));
+        }
+        while (await reader.ReadAsync(ct));
         return list;
     }
 

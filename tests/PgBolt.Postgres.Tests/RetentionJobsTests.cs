@@ -28,7 +28,7 @@ public abstract class RetentionJobsTests(PostgresFixture pg, ConnectionMode mode
         Assert.True(await AttachedAsync(J(Today)));
         Assert.Empty(r.Pinned);
         Assert.Empty(r.Deferred);
-        Assert.Equal(4, r.AttachedJobsPartitions);
+        Assert.Equal(5, r.AttachedJobsPartitions); // вчера + сегодня + 2 + Ago(3)
     }
 
     [Fact]

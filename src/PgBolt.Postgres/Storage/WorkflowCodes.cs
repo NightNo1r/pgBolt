@@ -12,6 +12,10 @@ internal static class WorkflowCodes
     public const short OnSuccessBatch = 3;
     public const short OnAnyFinishedBatch = 4;
     public const short Activation = 5;
+    public const short OnFailedJob = 6;
+    public const short OnCancelledJob = 7;
+    public const short OnFailedBatch = 8;
+    public const short OnCancelledBatch = 9;
 
     public const short Subscribed = 7;
 
@@ -22,8 +26,12 @@ internal static class WorkflowCodes
     {
         (ContinuationCondition.OnSuccess, false) => OnSuccessJob,
         (ContinuationCondition.OnAnyFinished, false) => OnAnyFinishedJob,
+        (ContinuationCondition.OnFailed, false) => OnFailedJob,
+        (ContinuationCondition.OnCancelled, false) => OnCancelledJob,
         (ContinuationCondition.OnSuccess, true) => OnSuccessBatch,
         (ContinuationCondition.OnAnyFinished, true) => OnAnyFinishedBatch,
+        (ContinuationCondition.OnFailed, true) => OnFailedBatch,
+        (ContinuationCondition.OnCancelled, true) => OnCancelledBatch,
         _ => throw new ArgumentOutOfRangeException(nameof(condition), condition, "Unknown continuation condition."),
     };
 
@@ -32,14 +40,16 @@ internal static class WorkflowCodes
     {
         OnSuccessJob or OnSuccessBatch => ContinuationCondition.OnSuccess,
         OnAnyFinishedJob or OnAnyFinishedBatch => ContinuationCondition.OnAnyFinished,
+        OnFailedJob or OnFailedBatch => ContinuationCondition.OnFailed,
+        OnCancelledJob or OnCancelledBatch => ContinuationCondition.OnCancelled,
         _ => null,
     };
 
     /// <summary>Only codes 1 and 2 identify a parent job.</summary>
     public static JobId? ParentJob(short? code, Guid? parentId) =>
-        code is OnSuccessJob or OnAnyFinishedJob && parentId is { } parent ? new JobId(parent) : null;
+        code is OnSuccessJob or OnAnyFinishedJob or OnFailedJob or OnCancelledJob && parentId is { } parent ? new JobId(parent) : null;
 
     /// <summary>Only codes 3 and 4 identify a parent batch. Code 5, a member of a batch continuation, returns null.</summary>
     public static BatchId? ParentBatch(short? code, Guid? parentId) =>
-        code is OnSuccessBatch or OnAnyFinishedBatch && parentId is { } parent ? new BatchId(parent) : null;
+        code is OnSuccessBatch or OnAnyFinishedBatch or OnFailedBatch or OnCancelledBatch && parentId is { } parent ? new BatchId(parent) : null;
 }

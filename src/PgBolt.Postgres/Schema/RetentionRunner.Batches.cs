@@ -19,8 +19,8 @@ internal sealed partial class RetentionRunner
     internal string AwaitingParentsSql(bool batches, string lo, string hi, string limit)
     {
         var (table, predicate) = batches
-            ? ("batches", "state = 1 AND condition IN (1, 2)")
-            : ("queue", "await_condition IN (1, 2)");
+            ? ("batches", "state = 1 AND condition IN (1, 2, 6, 7)")
+            : ("queue", "await_condition IN (1, 2, 6, 7)");
         return $"""
             WITH RECURSIVE p(id) AS (
                 (SELECT parent_id FROM {_schema}.{table}
@@ -46,20 +46,37 @@ internal sealed partial class RetentionRunner
         LIMIT $3
         """;
 
-    /// <summary>Reads live queue rows in [$1, $2) and source (b) in one statement and snapshot (§7.1). Each source uses LIMIT $3.</summary>
-    internal string QueueAndBatchMembersSql(string partition) => $"""
-        (SELECT job_id FROM {_schema}.queue WHERE job_id >= $1 AND job_id < $2 LIMIT $3)
-        UNION ALL
-        ({BatchMembersSql(partition)})
-        """;
+    /// <summary>
+    /// Reads live queue rows in [$1, $2) and source (b) in one statement and snapshot (§7.1). Each source uses LIMIT $3.
+    /// </summary>
+    internal string QueueAndBatchMembersSql(string partition, bool keepFailed = false)
+    {
+        var failed = keepFailed
+            ? $" UNION ALL (SELECT id FROM {Qualified(partition)} WHERE id >= $1 AND id < $2 AND state = 3 LIMIT $3)"
+            : string.Empty;
+        return $"""
+            (SELECT job_id FROM {_schema}.queue WHERE job_id >= $1 AND job_id < $2 LIMIT $3)
+            UNION ALL
+            ({BatchMembersSql(partition)}){failed}
+            """;
+    }
 
     /// <summary>
     /// Window for statement 1 (§7.1). Scan the next rows in (finished_at, id) order via batches_finished, without locks or an anti-join. Each row is
     /// read once per run. $1 is the cutoff, and $2/$3 identify the previous window's last row.
     /// </summary>
-    internal string BatchCandidatesSql(bool withCursor) => $"""
+    internal string BatchCandidatesSql(bool withCursor) => withCursor ? BatchCandidatesCursorSql : BatchCandidatesNoCursorSql;
+
+    private string BatchCandidatesCursorSql => field ??= $"""
         SELECT id, finished_at FROM {_schema}.batches
-        WHERE finished_at < $1 {(withCursor ? "AND (finished_at, id) > ($2, $3)" : "")}
+        WHERE finished_at < $1 AND (finished_at, id) > ($2, $3)
+        ORDER BY finished_at, id
+        LIMIT {BatchDeleteChunk}
+        """;
+
+    private string BatchCandidatesNoCursorSql => field ??= $"""
+        SELECT id, finished_at FROM {_schema}.batches
+        WHERE finished_at < $1
         ORDER BY finished_at, id
         LIMIT {BatchDeleteChunk}
         """;
@@ -69,7 +86,7 @@ internal sealed partial class RetentionRunner
     /// rows. Recheck cutoff $2 because a batch requeued and finished again since the unlocked scan can be younger than JobsRetention. EvalPlanQual
     /// checks the new row version if it changed while awaiting a lock.
     /// </summary>
-    private string BatchLockSql => $"""
+    private string BatchLockSql => field ??= $"""
         SELECT b.id FROM {_schema}.batches b
         WHERE b.id = ANY($1)
           AND b.finished_at < $2
@@ -82,7 +99,7 @@ internal sealed partial class RetentionRunner
         """;
 
     /// <summary>Statement 2 (§7.1) decides from a fresh snapshot after locking, so subscriptions committed before the lock are visible.</summary>
-    private string BatchDeleteSql => $"""
+    private string BatchDeleteSql => field ??= $"""
         DELETE FROM {_schema}.batches b
         WHERE b.id = ANY($1)
           AND NOT EXISTS (SELECT 1 FROM {_schema}.queue WHERE parent_id = b.id AND await_condition IS NOT NULL)
@@ -127,8 +144,11 @@ internal sealed partial class RetentionRunner
             var locked = new List<Guid>(window.Count);
             if (window.Count > 0)
             {
+                var windowIds = new Guid[window.Count];
+                for (var i = 0; i < window.Count; i++)
+                    windowIds[i] = window[i].Id;
                 await using var lockCmd = new NpgsqlCommand(BatchLockSql, conn, tx);
-                lockCmd.Parameters.Add(Arg(window.Select(w => w.Id).ToArray()));
+                lockCmd.Parameters.Add(Arg(windowIds));
                 lockCmd.Parameters.Add(Arg(threshold));
                 await using var r = await lockCmd.ExecuteReaderAsync(ct);
                 while (await r.ReadAsync(ct))

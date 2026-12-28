@@ -14,12 +14,15 @@ internal readonly struct ProducerSpan : IDisposable
     private readonly Activity? _activity;
     private readonly Activity? _saved;
 
-    private ProducerSpan(PgBoltInstrumentation instrumentation, Activity? activity, Activity? saved, string? traceParent)
+    private ProducerSpan(PgBoltInstrumentation instrumentation, Activity? activity, Activity? saved,
+        string? traceParent, string? traceState, string? baggage)
     {
         _instrumentation = instrumentation;
         _activity = activity;
         _saved = saved;
         TraceParent = traceParent;
+        TraceState = traceState;
+        Baggage = baggage;
     }
 
     /// <summary>
@@ -28,13 +31,34 @@ internal readonly struct ProducerSpan : IDisposable
     /// </summary>
     public string? TraceParent { get; }
 
+    public string? TraceState { get; }
+
+    public string? Baggage { get; }
+
+    public static ProducerSpan StartEnqueue(PgBoltInstrumentation instrumentation, string jobType, int messageCount)
+    {
+        if (!Source.HasListeners())
+        {
+            var current = Activity.Current;
+            return new ProducerSpan(instrumentation, null, null, CurrentTraceParent(),
+                current is { IdFormat: ActivityIdFormat.W3C } ? NormalizeTraceState(current.TraceStateString) : null,
+                SerializeBaggage(current));
+        }
+
+        return Start(instrumentation, "enqueue", null, jobType, messageCount, null);
+    }
+
     public static ProducerSpan Start(PgBoltInstrumentation instrumentation, string operation, string? queue,
         string? jobType, int messageCount, string? recurringId)
     {
         var saved = Activity.Current;
-        // Без слушателя span не создаётся, и имя строить незачем.
+        // Skip creating the span and formatting its name when there are no listeners.
         if (!Source.HasListeners())
-            return new ProducerSpan(instrumentation, null, saved, CurrentTraceParent());
+        {
+            return new ProducerSpan(instrumentation, null, saved, CurrentTraceParent(),
+                saved is { IdFormat: ActivityIdFormat.W3C } ? NormalizeTraceState(saved.TraceStateString) : null,
+                SerializeBaggage(saved));
+        }
 
         Activity? activity = null;
         try
@@ -57,15 +81,54 @@ internal readonly struct ProducerSpan : IDisposable
         }
         catch (Exception e)
         {
-            // Бросивший ActivityStarted уже сделал недостартовавший span текущим. Current восстанавливается до отчёта о сбое,
-            // чтобы логгер и его слушатели видели внешний span, а не оборвавшийся.
+            // A throwing ActivityStarted listener may have left the unstarted span as Activity.Current.
+            // Restore Current before reporting the failure so logs see the outer span.
             Activity.Current = saved;
             instrumentation.ReportFailure(e);
             activity = null;
         }
 
-        var traceParent = activity is { IdFormat: ActivityIdFormat.W3C } ? activity.Id : CurrentTraceParent();
-        return new ProducerSpan(instrumentation, activity, saved, traceParent);
+        var w3cSource = activity is { IdFormat: ActivityIdFormat.W3C } ? activity
+            : Activity.Current is { IdFormat: ActivityIdFormat.W3C } c ? c : null;
+        var traceParent = w3cSource?.Id;
+        var traceState = w3cSource is null ? null : NormalizeTraceState(w3cSource.TraceStateString);
+        var baggage = SerializeBaggage(activity ?? Activity.Current);
+        return new ProducerSpan(instrumentation, activity, saved, traceParent, traceState, baggage);
+    }
+
+    private static string? NormalizeTraceState(string? traceState) =>
+        string.IsNullOrEmpty(traceState) ? null : traceState;
+
+    private static string? SerializeBaggage(Activity? activity)
+    {
+        if (activity is null)
+        {
+            return null;
+        }
+
+        System.Text.StringBuilder? sb = null;
+        foreach (var pair in activity.Baggage)
+        {
+            if (pair.Value is null)
+            {
+                continue;
+            }
+
+            if (sb is null)
+            {
+                sb = new System.Text.StringBuilder(64);
+            }
+            else
+            {
+                sb.Append(',');
+            }
+
+            sb.Append(Uri.EscapeDataString(pair.Key));
+            sb.Append('=');
+            sb.Append(Uri.EscapeDataString(pair.Value));
+        }
+
+        return sb?.ToString();
     }
 
     /// <summary>The queue is known after the span starts. A <c>null</c> queue leaves the tag unset.</summary>

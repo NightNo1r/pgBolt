@@ -45,7 +45,7 @@ public sealed partial class PgBoltInitializer : IHostedService
     {
         try
         {
-            await InitializeAsync(cancellationToken);
+            await InitializeWithRetryAsync(cancellationToken);
             _ready.TrySetResult();
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -57,6 +57,37 @@ public sealed partial class PgBoltInitializer : IHostedService
         {
             _ready.TrySetException(e);
             throw;
+        }
+    }
+
+    internal static bool IsTransientStartupError(Exception e) => e switch
+    {
+        TimeoutException => true,
+        PostgresException pg => pg.SqlState is "57P03" or "53300" || pg.SqlState.StartsWith("08", StringComparison.Ordinal),
+        NpgsqlException npg => npg.IsTransient,
+        _ => false,
+    };
+
+    private async Task InitializeWithRetryAsync(CancellationToken cancellationToken)
+    {
+        var maxAttempts = 1 + Math.Max(0, _options.StartupRetryAttempts);
+        var baseDelay = _options.StartupRetryBaseDelay;
+        var maxDelay = _options.StartupRetryMaxDelay;
+
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await InitializeAsync(cancellationToken);
+                return;
+            }
+            catch (Exception e) when (attempt < maxAttempts && !cancellationToken.IsCancellationRequested && IsTransientStartupError(e))
+            {
+                var expMs = Math.Min(maxDelay.TotalMilliseconds, baseDelay.TotalMilliseconds * Math.Pow(2, attempt - 1));
+                var jitterMs = Random.Shared.NextDouble() * (expMs * 0.25);
+                var delay = TimeSpan.FromMilliseconds(Math.Min(maxDelay.TotalMilliseconds, expMs + jitterMs));
+                await Task.Delay(delay, cancellationToken);
+            }
         }
     }
 
@@ -85,17 +116,20 @@ public sealed partial class PgBoltInitializer : IHostedService
     {
         await EnsureReadCommittedDefaultAsync(cancellationToken);
 
-        if (_options.AutoMigrate)
-            await _migrations.MigrateAsync(cancellationToken);
-
-        // §4, §9.3: версия новее кода — не ошибка (схему поднял более новый релиз при rolling deploy, миграции аддитивны).
+        // Check existing schemas before running additive migrations (e.g., V004 alters recurring_jobs).
         var version = await _migrations.GetCurrentVersionAsync(cancellationToken);
-        // Исторические сборки использовали те же номера, но требуют пересоздания схемы.
         if (version.HasValue)
         {
             await EnsureNotPreReleaseSchemaAsync(cancellationToken);
         }
 
+        if (_options.AutoMigrate)
+        {
+            await _migrations.MigrateAsync(cancellationToken);
+            version = await _migrations.GetCurrentVersionAsync(cancellationToken);
+        }
+
+        // §4, §9.3: a schema newer than this build is allowed during rolling deploys because migrations are additive.
         if (PgBoltMigrations.IsOutdated(version))
             throw new InvalidOperationException(
                 $"PgBolt schema version in '{_options.Schema}' is {version?.ToString() ?? "absent"}, expected {PgBoltMigrations.LatestVersion}. " +
@@ -103,20 +137,22 @@ public sealed partial class PgBoltInitializer : IHostedService
         if (version > PgBoltMigrations.LatestVersion)
             Log.SchemaVersionNewer(_logger, _options.Schema, version, PgBoltMigrations.LatestVersion);
 
-        var result = await _partitions.EnsureAsync(_options.PartitionDaysAhead, cancellationToken);
-        if (result.TimedOut && !result.TodayPresent)
-            throw new InvalidOperationException(
-                $"PgBolt could not create today's partitions in '{_options.Schema}' within {_options.PartitionLockTimeout} (lock_timeout). " +
-                "Enqueue is impossible without them; retry the start when long-running DDL/locks on jobs are gone.");
+        PartitionEnsureResult? result = null;
+        if (_options.EnsurePartitionsOnStartup)
+        {
+            result = await _partitions.EnsureAsync(_options.PartitionDaysAhead, cancellationToken);
+            if (result.TimedOut && !result.TodayPresent)
+                throw new InvalidOperationException(
+                    $"PgBolt could not create today's partitions in '{_options.Schema}' within {_options.PartitionLockTimeout} (lock_timeout). " +
+                    "Enqueue is impossible without them; retry the start when long-running DDL/locks on jobs are gone.");
+        }
 
-        // Часть 4 §6.1: после миграций и партиций, до Ready; ошибка — падение старта. До запуска фонового повтора партиций:
-        // иначе при ошибке здесь он остался бы запущенным (хост не вызывает StopAsync после ошибки StartAsync).
-        // Категория лога — PgBolt.Postgres.Hosting.PgBoltInitializer: под фильтр «PgBolt.Postgres» (§7) попадает по префиксу.
+        // Part 4 §6.1: sync recurring definitions after migrations and partitions, before Ready; failure aborts startup.
         if (_recurring.HasSync)
             RecurringSyncLog.Write(_logger, _recurring.Owner,
                 await _store.SyncRecurringAsync(_recurring.Owner, _recurring.Definitions, _logger, cancellationToken));
 
-        if (!result.TimedOut)
+        if (result is not { TimedOut: true })
             return;
         Log.StartupFuturePartitionsLockTimeout(_logger);
         _stop = new CancellationTokenSource();

@@ -1,4 +1,7 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Npgsql;
 using PgBolt.Postgres.Client;
 using PgBolt.Postgres.Recurring;
@@ -8,17 +11,32 @@ namespace PgBolt.Postgres;
 public sealed class PgBoltOptions
 {
     private readonly List<Action<IPgBoltJobsBuilder>> _jobRegistrations = [];
+    private readonly List<Action<IServiceCollection>> _serviceRegistrations = [];
     private readonly List<RecurringDeclaration> _recurring = [];
 
     public NpgsqlDataSource? DataSource { get; set; }
     public string? ConnectionString { get; set; }
     public string Schema { get; set; } = "pgbolt";
     public bool AutoMigrate { get; set; } = true;
+    /// <summary>Creates daily partitions on startup; set to <c>false</c> for DML-only producer roles.</summary>
+    public bool EnsurePartitionsOnStartup { get; set; } = true;
+    public int StartupRetryAttempts { get; set; } = 3;
+    public TimeSpan StartupRetryBaseDelay { get; set; } = TimeSpan.FromMilliseconds(500);
+    public TimeSpan StartupRetryMaxDelay { get; set; } = TimeSpan.FromSeconds(10);
     public bool UsePreparedStatements { get; set; }
     /// <summary>Fillfactor for jobs partitions (HOT update contract, §4.2).</summary>
     public int JobsFillFactor { get; set; } = 80;
     public int PartitionDaysAhead { get; set; } = 7;
     public TimeSpan PartitionLockTimeout { get; set; } = TimeSpan.FromSeconds(2);
+    public TimeSpan? FailedJobsRetention { get; set; }
+    public TimeSpan? CommandTimeout { get; set; }
+    public TimeSpan? HotPathLockTimeout { get; set; }
+    public int? MaxArgsBytes { get; set; }
+    public int? MaxBatchSize { get; set; }
+    public int? MaxWorkflowNodes { get; set; }
+    public int? MaxWorkflowDepth { get; set; }
+    public JsonSerializerOptions? JsonSerializerOptions { get; set; }
+    public TimeSpan SweeperRetryDelay { get; set; } = TimeSpan.Zero;
 
     internal static readonly TimeSpan MaxRetention = TimeSpan.FromDays(3650);
 
@@ -65,12 +83,37 @@ public sealed class PgBoltOptions
     public TimeSpan? QueueSettingsCacheDuration { get; set; }
 
     internal IReadOnlyList<Action<IPgBoltJobsBuilder>> JobRegistrations => _jobRegistrations;
+    internal IReadOnlyList<Action<IServiceCollection>> ServiceRegistrations => _serviceRegistrations;
 
     /// <summary>Registers an assembly's executors, e.g. o.AddJobs(My.Jobs.PgBoltJobRegistry.Register).</summary>
     public PgBoltOptions AddJobs(Action<IPgBoltJobsBuilder> register)
     {
         ArgumentNullException.ThrowIfNull(register);
         _jobRegistrations.Add(register);
+        return this;
+    }
+
+    /// <summary>Registers an enqueue filter (<see cref="IEnqueueFilter"/>).</summary>
+    public PgBoltOptions AddEnqueueFilter<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] T>()
+        where T : class, IEnqueueFilter
+    {
+        _serviceRegistrations.Add(static s => s.TryAddEnumerable(ServiceDescriptor.Singleton<IEnqueueFilter, T>()));
+        return this;
+    }
+
+    /// <summary>Registers an upcaster for legacy JSON job arguments (<see cref="IJobArgsUpcaster"/>).</summary>
+    public PgBoltOptions AddArgsUpcaster<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] T>()
+        where T : class, IJobArgsUpcaster
+    {
+        _serviceRegistrations.Add(static s => s.TryAddEnumerable(ServiceDescriptor.Singleton<IJobArgsUpcaster, T>()));
+        return this;
+    }
+
+    /// <summary>Registers a redactor for sensitive job arguments (<see cref="IJobArgsRedactor"/>).</summary>
+    public PgBoltOptions AddArgsRedactor<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] T>()
+        where T : class, IJobArgsRedactor
+    {
+        _serviceRegistrations.Add(static s => s.TryAddEnumerable(ServiceDescriptor.Singleton<IJobArgsRedactor, T>()));
         return this;
     }
 
@@ -154,6 +197,29 @@ public sealed class PgBoltOptions
             throw new InvalidOperationException("PgBolt: PartitionLockTimeout must be positive.");
         ValidateRetention(JobsRetention, nameof(JobsRetention));
         ValidateRetention(EventsRetention, nameof(EventsRetention));
+        ValidateRetention(FailedJobsRetention, nameof(FailedJobsRetention));
+        if (FailedJobsRetention is { } failedRetention && JobsRetention is { } jobsRetention && failedRetention < jobsRetention)
+            throw new InvalidOperationException("PgBolt: FailedJobsRetention must be >= JobsRetention when both are set.");
+        if (StartupRetryAttempts < 0)
+            throw new InvalidOperationException("PgBolt: StartupRetryAttempts must be >= 0.");
+        if (StartupRetryBaseDelay <= TimeSpan.Zero)
+            throw new InvalidOperationException("PgBolt: StartupRetryBaseDelay must be positive.");
+        if (StartupRetryMaxDelay < StartupRetryBaseDelay)
+            throw new InvalidOperationException("PgBolt: StartupRetryMaxDelay must be >= StartupRetryBaseDelay.");
+        if (CommandTimeout is { } cmdTimeout && cmdTimeout <= TimeSpan.Zero)
+            throw new InvalidOperationException("PgBolt: CommandTimeout must be positive when set.");
+        if (HotPathLockTimeout is { } hpTimeout && hpTimeout <= TimeSpan.Zero)
+            throw new InvalidOperationException("PgBolt: HotPathLockTimeout must be positive when set.");
+        if (MaxArgsBytes is <= 0)
+            throw new InvalidOperationException("PgBolt: MaxArgsBytes must be positive when set.");
+        if (MaxBatchSize is <= 0)
+            throw new InvalidOperationException("PgBolt: MaxBatchSize must be positive when set.");
+        if (MaxWorkflowNodes is <= 0)
+            throw new InvalidOperationException("PgBolt: MaxWorkflowNodes must be positive when set.");
+        if (MaxWorkflowDepth is <= 0)
+            throw new InvalidOperationException("PgBolt: MaxWorkflowDepth must be positive when set.");
+        if (SweeperRetryDelay < TimeSpan.Zero)
+            throw new InvalidOperationException("PgBolt: SweeperRetryDelay must be non-negative.");
         if (RetentionLockTimeout <= TimeSpan.Zero || RetentionLockTimeout > TimeSpan.FromMinutes(1))
             throw new InvalidOperationException("PgBolt: RetentionLockTimeout must be in (0, 1 min].");
         if (RetentionCompactionMaxLiveJobs is < 0 or > 10_000)

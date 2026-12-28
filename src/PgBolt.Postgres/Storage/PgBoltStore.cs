@@ -1,3 +1,4 @@
+using System.Data;
 using Npgsql;
 using PgBolt.Postgres.Client;
 
@@ -31,19 +32,38 @@ public sealed partial class PgBoltStore
 
     public string Schema { get; }
 
-    // Стенд считает отправленные команды и пакеты, включая повторные попытки.
+    // The load harness counts submitted commands and batches, including retries.
     internal Action? DequeueExecuting { get; set; }
+    internal Action<string>? OnRetry { get; init; }
+    internal TimeSpan? CommandTimeout { get; init; }
+    internal TimeSpan? HotPathLockTimeout { get; init; }
+
+    private void ApplyTimeout(NpgsqlCommand cmd)
+    {
+        if (CommandTimeout is { } timeout)
+        {
+            cmd.CommandTimeout = Math.Max(1, (int)Math.Ceiling(timeout.TotalSeconds));
+        }
+    }
+
+    private void ApplyTimeout(NpgsqlBatch batch)
+    {
+        if (CommandTimeout is { } timeout)
+        {
+            batch.Timeout = Math.Max(1, (int)Math.Ceiling(timeout.TotalSeconds));
+        }
+    }
 
     private string Render(string template) => template.Replace("{schema}", Schema, StringComparison.Ordinal);
 
-    private async Task PrepareAsync(NpgsqlCommand cmd, CancellationToken ct)
-    {
-        if (_prepare)
-            await cmd.PrepareAsync(ct);
-    }
+    private Task PrepareAsync(NpgsqlCommand cmd, CancellationToken ct) =>
+        _prepare ? cmd.PrepareAsync(ct) : Task.CompletedTask;
+
+    private Task PrepareAsync(NpgsqlBatch batch, CancellationToken ct) =>
+        _prepare ? batch.PrepareAsync(ct) : Task.CompletedTask;
 
     private Task<T> RunAsync<T>(Func<CancellationToken, Task<T>> op, CancellationToken ct) =>
-        _retryOnConflict ? DbRetry.RunAsync(op, ct) : op(ct);
+        _retryOnConflict ? DbRetry.RunAsync(op, ct, OnRetry) : op(ct);
 
     private Task<T> QueryAsync<T>(string sql, Action<NpgsqlParameterCollection> bind,
         Func<NpgsqlDataReader, CancellationToken, Task<T>> read, CancellationToken ct, Action? executing = null) =>
@@ -51,12 +71,55 @@ public sealed partial class PgBoltStore
         {
             await using var conn = await _dataSource.OpenConnectionAsync(c);
             await using var cmd = new NpgsqlCommand(sql, conn);
+            ApplyTimeout(cmd);
             bind(cmd.Parameters);
             await PrepareAsync(cmd, c);
             executing?.Invoke();
             await using var reader = await cmd.ExecuteReaderAsync(c);
             return await read(reader, c);
         }, ct);
+
+    private async Task<TResult> QueryAsync<TState, TResult>(
+        string sql,
+        TState state,
+        Action<NpgsqlParameterCollection, TState> bind,
+        Func<NpgsqlDataReader, TState, CancellationToken, Task<TResult>> read,
+        CancellationToken ct,
+        CommandBehavior behavior = CommandBehavior.Default,
+        Action? executing = null)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await using var conn = await _dataSource.OpenConnectionAsync(ct);
+                await using var cmd = new NpgsqlCommand(sql, conn);
+                ApplyTimeout(cmd);
+                bind(cmd.Parameters, state);
+                if (_prepare)
+                {
+                    await cmd.PrepareAsync(ct);
+                }
+
+                executing?.Invoke();
+                await using var reader = await cmd.ExecuteReaderAsync(behavior, ct);
+                return await read(reader, state, ct);
+            }
+            catch (PostgresException e) when (_retryOnConflict && attempt < MaxStatementAttempts && DbRetry.IsRetryable(e))
+            {
+                OnRetry?.Invoke(e.SqlState);
+                await Task.Delay(DbRetry.GetDelay(attempt), ct);
+            }
+        }
+    }
+
+    private Task<TResult> QuerySingleAsync<TState, TResult>(
+        string sql,
+        TState state,
+        Action<NpgsqlParameterCollection, TState> bind,
+        Func<NpgsqlDataReader, TState, CancellationToken, Task<TResult>> read,
+        CancellationToken ct) =>
+        QueryAsync(sql, state, bind, read, ct, CommandBehavior.SingleRow);
 
     /// <summary>In-process resolver wakeup (Part 5 §6.3). Null disables signaling for stores without DI and in tests.</summary>
     internal ICompletionSignal? Completions { get; init; }
@@ -81,13 +144,56 @@ public sealed partial class PgBoltStore
         return result;
     }
 
+    private async Task<TResult> QueryAndSignalAsync<TState, TResult>(
+        string sql,
+        TState state,
+        Action<NpgsqlParameterCollection, TState> bind,
+        Func<NpgsqlDataReader, TState, CancellationToken, Task<(TResult Result, long Signals)>> read,
+        CancellationToken ct,
+        CommandBehavior behavior = CommandBehavior.Default)
+    {
+        var (result, signals) = await QueryAsync(sql, state, bind, read, ct, behavior);
+        SignalCompletions(signals);
+        return result;
+    }
+
     private Task<int> NonQueryAsync(string sql, Action<NpgsqlParameterCollection> bind, CancellationToken ct) =>
         RunAsync(async c =>
         {
             await using var conn = await _dataSource.OpenConnectionAsync(c);
             await using var cmd = new NpgsqlCommand(sql, conn);
+            ApplyTimeout(cmd);
             bind(cmd.Parameters);
             await PrepareAsync(cmd, c);
             return await cmd.ExecuteNonQueryAsync(c);
         }, ct);
+
+    private async Task<int> NonQueryAsync<TState>(
+        string sql,
+        TState state,
+        Action<NpgsqlParameterCollection, TState> bind,
+        CancellationToken ct)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await using var conn = await _dataSource.OpenConnectionAsync(ct);
+                await using var cmd = new NpgsqlCommand(sql, conn);
+                ApplyTimeout(cmd);
+                bind(cmd.Parameters, state);
+                if (_prepare)
+                {
+                    await cmd.PrepareAsync(ct);
+                }
+
+                return await cmd.ExecuteNonQueryAsync(ct);
+            }
+            catch (PostgresException e) when (_retryOnConflict && attempt < MaxStatementAttempts && DbRetry.IsRetryable(e))
+            {
+                OnRetry?.Invoke(e.SqlState);
+                await Task.Delay(DbRetry.GetDelay(attempt), ct);
+            }
+        }
+    }
 }

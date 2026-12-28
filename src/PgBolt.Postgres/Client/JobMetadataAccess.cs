@@ -5,7 +5,7 @@ namespace PgBolt.Postgres.Client;
 internal static class JobMetadataAccess
 {
     public static (JobDescriptor Descriptor, JsonTypeInfo<TArgs> TypeInfo) Get<TArgs>() =>
-        JobMetadata<TArgs>.Descriptor is { } d && JobMetadata<TArgs>.TypeInfo is { } ti
+        JobMetadata<TArgs>.TryGet(out var d, out var ti) && ti is not null
             ? (d, ti)
             : throw new InvalidOperationException(
                 $"No PgBolt metadata for '{typeof(TArgs).FullName}'. Mark the type with [Job] and use it from an assembly " +

@@ -1,3 +1,4 @@
+using System.Data;
 using Npgsql;
 using NpgsqlTypes;
 
@@ -17,10 +18,11 @@ public sealed partial class PgBoltStore
     /// Wait codes for child jobs activated by a node outcome (§2.2). Failed activates only OnAnyFinished, and Activated releases members.
     /// </summary>
     private const string JobChildConditions =
-        "WHEN 3 THEN '{2,4}'::smallint[] WHEN 5 THEN '{5}'::smallint[] ELSE '{1,2,3,4}'::smallint[] END";
+        "WHEN 3 THEN '{2,4,6,8}'::smallint[] WHEN 4 THEN '{1,2,3,4,6,7,8,9}'::smallint[] WHEN 5 THEN '{5}'::smallint[] ELSE '{1,2,3,4,6,7,8,9}'::smallint[] END";
 
     /// <summary>Corresponding codes for batch continuations. batches.condition has no code 5.</summary>
-    private const string BatchChildConditions = "WHEN 3 THEN '{2,4}'::smallint[] ELSE '{1,2,3,4}'::smallint[] END";
+    private const string BatchChildConditions =
+        "WHEN 3 THEN '{2,4,6,8}'::smallint[] WHEN 4 THEN '{1,2,3,4,6,7,8,9}'::smallint[] ELSE '{1,2,3,4,6,7,8,9}'::smallint[] END";
 
     /// <summary>Signal eligible for a T1 claim via the completions_count partial index.</summary>
     private const string CountReadyPredicate = "kind <> 6 AND NOT counted AND (retry_after IS NULL OR retry_after <= now())";
@@ -170,7 +172,8 @@ public sealed partial class PgBoltStore
         d AS MATERIALIZED (
             SELECT c.job_id,
                    CASE WHEN br.cancelled_by IS NOT NULL THEN 'batch ' || br.cancelled_by || ' cancelled'
-                        WHEN c.outcome = 4 AND c.await_condition IN (1, 3) THEN 'parent ' || c.node || ' cancelled'
+                        WHEN c.outcome = 2 AND c.await_condition IN (6, 7, 8, 9) THEN 'parent ' || c.node || ' succeeded'
+                        WHEN c.outcome = 4 AND c.await_condition IN (1, 3, 6, 8) THEN 'parent ' || c.node || ' cancelled'
                    END AS cancel_reason
             FROM c LEFT JOIN br ON br.batch_id = c.batch_id
         ),
@@ -199,8 +202,8 @@ public sealed partial class PgBoltStore
             RETURNING 1
         )
         SELECT n.ord, n.outcome, COALESCE(p.taken, 0) AS taken, p.last_id,
-               ARRAY(SELECT DISTINCT queue FROM l) AS queues,
-               (SELECT count(*) FROM xs)::int AS signals
+               CASE WHEN n.ord = 1 THEN ARRAY(SELECT DISTINCT queue FROM l) END AS queues,
+               CASE WHEN n.ord = 1 THEN (SELECT count(*) FROM xs)::int END AS signals
         FROM n LEFT JOIN (SELECT ord, count(*)::int AS taken, (array_agg(job_id ORDER BY job_id DESC))[1] AS last_id
                           FROM c GROUP BY ord) p ON p.ord = n.ord
         ORDER BY n.ord
@@ -247,7 +250,10 @@ public sealed partial class PgBoltStore
             GROUP BY up.start
         ),
         d AS MATERIALIZED (
-            SELECT c.id, COALESCE(br.cancelled, false) OR (c.outcome = 4 AND c.condition IN (1, 3)) AS cancel
+            SELECT c.id,
+                   COALESCE(br.cancelled, false)
+                   OR (c.outcome = 2 AND c.condition IN (6, 7, 8, 9))
+                   OR (c.outcome = 4 AND c.condition IN (1, 3, 6, 8)) AS cancel
             FROM c LEFT JOIN br ON br.batch_id = c.parent_batch_id
         ),
         u AS (
@@ -262,8 +268,8 @@ public sealed partial class PgBoltStore
             RETURNING 1
         )
         SELECT n.ord, n.outcome, COALESCE(p.taken, 0) AS taken, p.last_id,
-               '{}'::text[] AS queues,
-               (SELECT count(*) FROM s)::int AS signals
+               CASE WHEN n.ord = 1 THEN '{}'::text[] END AS queues,
+               CASE WHEN n.ord = 1 THEN (SELECT count(*) FROM s)::int END AS signals
         FROM n LEFT JOIN (SELECT ord, count(*)::int AS taken, (array_agg(id ORDER BY id DESC))[1] AS last_id
                           FROM c GROUP BY ord) p ON p.ord = n.ord
         ORDER BY n.ord
@@ -344,7 +350,7 @@ public sealed partial class PgBoltStore
     internal Task<CompletionCountResult> CountCompletionsAsync(int batchSize, CancellationToken ct)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(batchSize);
-        return QueryAsync(CountSql, ps => P.Add(ps, "n", batchSize), async (r, c) =>
+        return QuerySingleRowAsync(CountSql, ps => P.Add(ps, "n", batchSize), async (r, c) =>
         {
             await r.ReadAsync(c);
             return new CompletionCountResult(r.GetInt32(0), r.GetInt32(1), r.GetInt32(2), r.GetFieldValue<Guid[]>(3), r.GetBoolean(4),
@@ -354,11 +360,23 @@ public sealed partial class PgBoltStore
 
     /// <summary>Age of the oldest signal, used to warn about resolver lag (§8). Null when no signals exist.</summary>
     internal Task<TimeSpan?> OldestCompletionAgeAsync(CancellationToken ct) =>
-        QueryAsync<TimeSpan?>(OldestCompletionSql, _ => { }, async (r, c) => await r.ReadAsync(c) ? r.GetFieldValue<TimeSpan>(0) : null, ct);
+        QuerySingleRowAsync<TimeSpan?>(OldestCompletionSql, _ => { }, async (r, c) => await r.ReadAsync(c) ? r.GetFieldValue<TimeSpan>(0) : null, ct);
 
     /// <summary>Checks for resolver work on a timer with one inexpensive query in place of T1, T2, and CancelMembers transactions (§6.4).</summary>
     internal Task<bool> HasReadyCompletionsAsync(CancellationToken ct) =>
-        QueryAsync(ReadyCompletionsSql, _ => { }, async (r, c) => await r.ReadAsync(c) && r.GetBoolean(0), ct);
+        QuerySingleRowAsync(ReadyCompletionsSql, _ => { }, async (r, c) => await r.ReadAsync(c) && r.GetBoolean(0), ct);
+
+    private Task<T> QuerySingleRowAsync<T>(string sql, Action<NpgsqlParameterCollection> bind,
+        Func<NpgsqlDataReader, CancellationToken, Task<T>> read, CancellationToken ct) =>
+        RunAsync(async c =>
+        {
+            await using var conn = await _dataSource.OpenConnectionAsync(c);
+            await using var cmd = new NpgsqlCommand(sql, conn);
+            bind(cmd.Parameters);
+            await PrepareAsync(cmd, c);
+            await using var reader = await cmd.ExecuteReaderAsync(CommandBehavior.SingleRow, c);
+            return await read(reader, c);
+        }, ct);
 
     private sealed class WalkNode(long id, Guid node, short kind, short stage, Guid? cursor)
     {
@@ -399,24 +417,38 @@ public sealed partial class PgBoltStore
             }
 
             var walk = new WalkProgress(rowBudget);
-            foreach (var stage in new short[] { 0, 1 })
+            var scratch = new List<WalkNode>(nodes.Count);
+            for (short stage = 0; stage <= 1; stage++)
             {
                 while (walk.Left > 0)
                 {
-                    var active = nodes.Where(n => n.Stage == stage && !n.Done && !n.Deferred && !n.Ended).ToList();
-                    if (active.Count == 0)
+                    scratch.Clear();
+                    for (var i = 0; i < nodes.Count; i++)
+                    {
+                        var node = nodes[i];
+                        if (node.Stage == stage && !node.Done && !node.Deferred && !node.Ended)
+                            scratch.Add(node);
+                    }
+                    if (scratch.Count == 0)
                         break;
-                    var lim = Math.Min(MaxWalkPortion, Math.Max(1, walk.Left / active.Count));
-                    await WalkStageAsync(conn, tx, stage, active, lim, walk, c);
+                    var lim = Math.Min(MaxWalkPortion, Math.Max(1, walk.Left / scratch.Count));
+                    await WalkStageAsync(conn, tx, stage, scratch, lim, walk, c);
                 }
 
-                var ended = nodes.Where(n => n.Stage == stage && n.Ended && !n.Done).ToList();
-                if (ended.Count == 0)
-                    continue;
-                var rest = await WalkTailAsync(conn, tx, stage, ended, c);
-                walk.Statements++;
-                foreach (var n in ended)
+                scratch.Clear();
+                for (var i = 0; i < nodes.Count; i++)
                 {
+                    var node = nodes[i];
+                    if (node.Stage == stage && node.Ended && !node.Done)
+                        scratch.Add(node);
+                }
+                if (scratch.Count == 0)
+                    continue;
+                var rest = await WalkTailAsync(conn, tx, stage, scratch, c);
+                walk.Statements++;
+                for (var i = 0; i < scratch.Count; i++)
+                {
+                    var n = scratch[i];
                     n.Ended = false;
                     if (rest.TryGetValue(n.Id, out var first))
                     {
@@ -440,8 +472,18 @@ public sealed partial class PgBoltStore
             if (ResolverHook is { } hook)
                 await hook(ResolverStep.Walked, c);
             await tx.CommitAsync(c);
+            var budgetExhausted = false;
+            var deferredCount = 0;
+            for (var i = 0; i < nodes.Count; i++)
+            {
+                var n = nodes[i];
+                if (!n.Done && !n.Deferred)
+                    budgetExhausted = true;
+                if (n.Deferred)
+                    deferredCount++;
+            }
             return new ResolveResult(nodes.Count, rowBudget - walk.Left, walk.Statements, walk.MaxPortion,
-                BudgetExhausted: nodes.Any(n => !n.Done && !n.Deferred), walk.NewSignals, nodes.Count(n => n.Deferred), walk.Queues);
+                budgetExhausted, walk.NewSignals, deferredCount, walk.Queues);
         }, ct);
     }
 
@@ -449,6 +491,7 @@ public sealed partial class PgBoltStore
     {
         await using var cmd = new NpgsqlCommand(WalkCaptureSql, conn, tx);
         P.Add(cmd.Parameters, "n", batchSize);
+        await PrepareAsync(cmd, ct);
         await using var r = await cmd.ExecuteReaderAsync(ct);
         return await r.ReadAllAsync(static r => new WalkNode(r.GetInt64(0), r.GetGuid(1), r.GetInt16(2), r.GetInt16(3),
             r.GetNullableValue<Guid>(4)), ct);
@@ -457,14 +500,27 @@ public sealed partial class PgBoltStore
     private async Task WalkStageAsync(NpgsqlConnection conn, NpgsqlTransaction tx, short stage, List<WalkNode> active, int lim,
         WalkProgress walk, CancellationToken ct)
     {
+        var count = active.Count;
+        var nodeIds = new Guid[count];
+        var kinds = new short[count];
+        var cursors = new Guid?[count];
+        for (var i = 0; i < count; i++)
+        {
+            var node = active[i];
+            nodeIds[i] = node.Node;
+            kinds[i] = node.Kind;
+            cursors[i] = node.Cursor;
+        }
+
         await using var cmd = new NpgsqlCommand(stage == 0 ? WalkJobsSql : WalkBatchesSql, conn, tx);
         var ps = cmd.Parameters;
-        P.Add(ps, "nodes", active.Select(n => n.Node).ToArray());
-        P.Add(ps, "kinds", active.Select(n => n.Kind).ToArray());
-        P.Add(ps, "cursors", active.Select(n => n.Cursor).ToArray(), NpgsqlDbType.Array | NpgsqlDbType.Uuid);
+        P.Add(ps, "nodes", nodeIds);
+        P.Add(ps, "kinds", kinds);
+        P.Add(ps, "cursors", cursors, NpgsqlDbType.Array | NpgsqlDbType.Uuid);
         P.Add(ps, "lim", lim);
         if (stage == 0)
             P.Add(ps, "kind_cancelled", (short)JobEventKind.Cancelled);
+        await PrepareAsync(cmd, ct);
         walk.Statements++;
         await using var r = await cmd.ExecuteReaderAsync(ct);
         var first = true;
@@ -497,9 +553,20 @@ public sealed partial class PgBoltStore
     private async Task<Dictionary<long, Guid>> WalkTailAsync(NpgsqlConnection conn, NpgsqlTransaction tx, short stage, List<WalkNode> ended,
         CancellationToken ct)
     {
+        var count = ended.Count;
+        var nodeIds = new Guid[count];
+        var outcomes = new short[count];
+        for (var i = 0; i < count; i++)
+        {
+            var node = ended[i];
+            nodeIds[i] = node.Node;
+            outcomes[i] = node.Outcome!.Value;
+        }
+
         await using var cmd = new NpgsqlCommand(stage == 0 ? WalkJobsTailSql : WalkBatchesTailSql, conn, tx);
-        P.Add(cmd.Parameters, "nodes", ended.Select(n => n.Node).ToArray());
-        P.Add(cmd.Parameters, "outcomes", ended.Select(n => n.Outcome!.Value).ToArray());
+        P.Add(cmd.Parameters, "nodes", nodeIds);
+        P.Add(cmd.Parameters, "outcomes", outcomes);
+        await PrepareAsync(cmd, ct);
         var rest = new Dictionary<long, Guid>();
         await using var r = await cmd.ExecuteReaderAsync(ct);
         while (await r.ReadAsync(ct))
@@ -511,14 +578,31 @@ public sealed partial class PgBoltStore
     private async Task FinishWalkAsync(NpgsqlConnection conn, NpgsqlTransaction tx, List<WalkNode> nodes, TimeSpan retryDelay,
         CancellationToken ct)
     {
+        var count = nodes.Count;
+        var ids = new long[count];
+        var done = new bool[count];
+        var stages = new short[count];
+        var cursors = new Guid?[count];
+        var defer = new bool[count];
+        for (var i = 0; i < count; i++)
+        {
+            var n = nodes[i];
+            ids[i] = n.Id;
+            done[i] = n.Done;
+            stages[i] = n.Stage;
+            cursors[i] = n.Cursor;
+            defer[i] = n.Deferred;
+        }
+
         await using var cmd = new NpgsqlCommand(WalkFinishSql, conn, tx);
         var ps = cmd.Parameters;
-        P.Add(ps, "ids", nodes.Select(n => n.Id).ToArray());
-        P.Add(ps, "done", nodes.Select(n => n.Done).ToArray());
-        P.Add(ps, "stages", nodes.Select(n => n.Stage).ToArray());
-        P.Add(ps, "cursors", nodes.Select(n => n.Cursor).ToArray(), NpgsqlDbType.Array | NpgsqlDbType.Uuid);
-        P.Add(ps, "defer", nodes.Select(n => n.Deferred).ToArray());
+        P.Add(ps, "ids", ids);
+        P.Add(ps, "done", done);
+        P.Add(ps, "stages", stages);
+        P.Add(ps, "cursors", cursors, NpgsqlDbType.Array | NpgsqlDbType.Uuid);
+        P.Add(ps, "defer", defer);
         P.Add(ps, "retry", retryDelay);
+        await PrepareAsync(cmd, ct);
         await cmd.ExecuteNonQueryAsync(ct);
     }
 }

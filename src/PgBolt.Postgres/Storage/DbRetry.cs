@@ -10,7 +10,11 @@ internal static class DbRetry
     public static bool IsRetryable(PostgresException e) =>
         e.SqlState is PostgresErrorCodes.DeadlockDetected or PostgresErrorCodes.SerializationFailure;
 
-    public static async Task<T> RunAsync<T>(Func<CancellationToken, Task<T>> op, CancellationToken ct)
+    public static TimeSpan GetDelay(int attempt) =>
+        TimeSpan.FromMilliseconds(5 * attempt + Random.Shared.Next(10));
+
+    public static async Task<T> RunAsync<T>(Func<CancellationToken, Task<T>> op, CancellationToken ct,
+        Action<string>? onRetry = null)
     {
         for (var attempt = 1; ; attempt++)
         {
@@ -20,7 +24,8 @@ internal static class DbRetry
             }
             catch (PostgresException e) when (attempt < MaxAttempts && IsRetryable(e))
             {
-                await Task.Delay(TimeSpan.FromMilliseconds(5 * attempt + Random.Shared.Next(10)), ct);
+                onRetry?.Invoke(e.SqlState);
+                await Task.Delay(GetDelay(attempt), ct);
             }
         }
     }

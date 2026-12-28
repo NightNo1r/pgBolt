@@ -18,7 +18,7 @@ public abstract class RetentionEventsTests(PostgresFixture pg, ConnectionMode mo
         Assert.Empty(r.Pinned);
         Assert.Empty(r.Deferred);
         Assert.Equal(0, r.DroppedCompactionRemnants);
-        Assert.Equal(3, r.AttachedJobsPartitions);   // сегодня + 2
+        Assert.Equal(4, r.AttachedJobsPartitions);   // вчера + сегодня + 2
     }
 
     [Fact]

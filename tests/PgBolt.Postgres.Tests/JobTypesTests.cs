@@ -34,6 +34,22 @@ public abstract class JobTypesTests(PostgresFixture pg, ConnectionMode mode) : S
         await Store.PublishJobTypesAsync([Type("""{"type":"object"}""")], "server-a", Ct);
         Assert.Empty(await Store.PublishJobTypesAsync([Type("""{"type":"string"}""")], "server-a", Ct));
     }
+
+    [Fact]
+    public async Task Publish_batch_preserves_null_empty_and_populated_retry_delays()
+    {
+        var records = new[]
+        {
+            new JobTypeRecord("t.null", "{}", "q", 3, 0, null),
+            new JobTypeRecord("t.empty", "{}", "q", 3, 0, []),
+            new JobTypeRecord("t.vals", "{}", "q", 3, 0, [10, 60]),
+        };
+
+        Assert.Empty(await Store.PublishJobTypesAsync(records, "server-a", Ct));
+        Assert.Null((await Store.GetJobTypeAsync("t.null", Ct))!.DefaultRetryDelaysSeconds);
+        Assert.Empty((await Store.GetJobTypeAsync("t.empty", Ct))!.DefaultRetryDelaysSeconds!);
+        Assert.Equal(new[] { 10, 60 }, (await Store.GetJobTypeAsync("t.vals", Ct))!.DefaultRetryDelaysSeconds);
+    }
 }
 
 public sealed class JobTypesTests_Direct(PostgresFixture pg) : JobTypesTests(pg, ConnectionMode.Direct);

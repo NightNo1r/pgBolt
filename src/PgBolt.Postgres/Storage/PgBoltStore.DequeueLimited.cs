@@ -42,7 +42,7 @@ public sealed partial class PgBoltStore
             SET {{LeaseSet}}
             FROM c, r
             WHERE q.job_id = c.job_id AND (r.room IS NULL OR c.rn <= r.room)
-            RETURNING q.job_id, q.lease_id, q.attempt, q.priority, q.run_at, {{WaitSecondsExpr}}
+            RETURNING q.job_id, q.lease_id, q.attempt, q.priority, q.run_at, {{WaitSecondsExpr}}, q.cancel_reason
         )
         SELECT r.room, {{LeasedColumns}} FROM r LEFT JOIN l ON true {{JoinDefinitions}}
         ORDER BY l.priority DESC, l.run_at
@@ -61,37 +61,56 @@ public sealed partial class PgBoltStore
         return RunAsync(async c =>
         {
             await using var conn = await _dataSource.OpenConnectionAsync(c);
-            // Две команды одного батча без BeginTransaction — одна неявная транзакция и один round trip.
+            // Multiple commands in one batch without BeginTransaction execute as one implicit transaction and round trip.
             var measure = QueueLockMeasured;
-            await using var batch = new NpgsqlBatch(conn)
+            await using var batch = new NpgsqlBatch(conn);
+            ApplyTimeout(batch);
+            if (HotPathLockTimeout is { } lockTimeout)
             {
-                BatchCommands = { new NpgsqlBatchCommand(measure is null ? QueueLockSql : TimedLockSql), new NpgsqlBatchCommand(DequeueLimitedSql) },
-            };
-            P.Add(batch.BatchCommands[0].Parameters, "queue", queue);
-            var ps = batch.BatchCommands[1].Parameters;
+                var ms = Math.Max(1, (int)Math.Ceiling(lockTimeout.TotalMilliseconds));
+                batch.BatchCommands.Add(new NpgsqlBatchCommand($"SET LOCAL lock_timeout = '{ms}ms'"));
+            }
+
+            var lockCmd = new NpgsqlBatchCommand(measure is null ? QueueLockSql : TimedLockSql);
+            P.Add(lockCmd.Parameters, "queue", queue);
+            batch.BatchCommands.Add(lockCmd);
+
+            var deqCmd = new NpgsqlBatchCommand(DequeueLimitedSql);
+            var ps = deqCmd.Parameters;
             P.Add(ps, "queue", queue);
             P.Add(ps, "n", max);
             P.Add(ps, "server", serverId);
             P.Add(ps, "lease", lease);
-            if (_prepare)
-                await batch.PrepareAsync(c);
+            batch.BatchCommands.Add(deqCmd);
+
+            await PrepareAsync(batch, c);
 
             DequeueExecuting?.Invoke();
             await using var r = await batch.ExecuteReaderAsync(c);
+            while (r.FieldCount == 0 && await r.NextResultAsync(c))
+            {
+            }
+
             if (measure is not null && await r.ReadAsync(c))
             {
                 measure(r.GetInt64(0));
             }
+
             await r.NextResultAsync(c);
             long? room = null;
-            var jobs = new List<LeasedJob>();
+            List<LeasedJob>? jobs = null;
             while (await r.ReadAsync(c))
             {
                 room = r.GetNullableValue<long>(0);
                 if (!r.IsDBNull(1))
+                {
+                    jobs ??= new List<LeasedJob>(max);
                     jobs.Add(ReadLeasedJob(r, 1));
+                }
             }
-            return new LimitedDequeueResult(jobs, room is { } left && jobs.Count >= left);
+
+            IReadOnlyList<LeasedJob> list = jobs is null ? [] : jobs;
+            return new LimitedDequeueResult(list, room is { } left && list.Count >= left);
         }, ct);
     }
 }

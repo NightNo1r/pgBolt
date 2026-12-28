@@ -1,3 +1,5 @@
+using System.Data;
+
 namespace PgBolt.Postgres.Storage;
 
 public sealed partial class PgBoltStore
@@ -10,7 +12,10 @@ public sealed partial class PgBoltStore
             FOR UPDATE SKIP LOCKED
         ),
         reset AS (
-            UPDATE {schema}.queue q SET lease_owner = NULL, lease_id = NULL, lease_until = NULL, leased_at = NULL
+            UPDATE {schema}.queue q
+            SET lease_owner = NULL, lease_id = NULL, lease_until = NULL, leased_at = NULL,
+                run_at = CASE WHEN @retry_delay > interval '0' THEN now() + @retry_delay ELSE q.run_at END,
+                ready  = CASE WHEN @retry_delay > interval '0' THEN false ELSE q.ready END
             FROM e WHERE q.job_id = e.job_id AND e.attempt < e.max_attempts AND NOT e.cancel_requested
         ),
         fin AS (
@@ -44,18 +49,34 @@ public sealed partial class PgBoltStore
     private string SweepSql => field ??= Render(SweepTemplate);
 
     /// <summary>Resets expired leases (§5.6). Safe to run on all servers concurrently.</summary>
-    public Task<int> SweepExpiredLeasesAsync(int batchSize, CancellationToken ct)
+    public Task<int> SweepExpiredLeasesAsync(int batchSize, CancellationToken ct) =>
+        SweepExpiredLeasesAsync(batchSize, TimeSpan.Zero, ct);
+
+    /// <summary>Resets expired leases with an optional retry delay (crash-loop protection).</summary>
+    public Task<int> SweepExpiredLeasesAsync(int batchSize, TimeSpan retryDelay, CancellationToken ct)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(batchSize);
-        return QueryAndSignalAsync<int>(SweepSql, ps =>
+        if (retryDelay < TimeSpan.Zero)
         {
-            P.Add(ps, "batch", batchSize);
-            P.Add(ps, "kind_lease_expired", (short)JobEventKind.LeaseExpired);
-            P.Add(ps, "kind_cancelled", (short)JobEventKind.Cancelled);
-        }, async (r, c) =>
-        {
-            await r.ReadAsync(c);
-            return ((int)r.GetInt64(0), r.GetInt64(1));
-        }, ct);
+            throw new ArgumentOutOfRangeException(nameof(retryDelay), retryDelay, "Retry delay must be non-negative.");
+        }
+
+        return QueryAndSignalAsync(
+            SweepSql,
+            (Size: batchSize, Delay: retryDelay),
+            static (ps, s) =>
+            {
+                P.Add(ps, "batch", s.Size);
+                P.Add(ps, "retry_delay", s.Delay);
+                P.Add(ps, "kind_lease_expired", (short)JobEventKind.LeaseExpired);
+                P.Add(ps, "kind_cancelled", (short)JobEventKind.Cancelled);
+            },
+            static async (r, _, c) =>
+            {
+                await r.ReadAsync(c);
+                return ((int)r.GetInt64(0), r.GetInt64(1));
+            },
+            ct,
+            CommandBehavior.SingleRow);
     }
 }

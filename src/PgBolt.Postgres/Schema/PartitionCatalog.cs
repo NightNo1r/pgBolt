@@ -6,10 +6,10 @@ namespace PgBolt.Postgres.Schema;
 
 internal enum CatalogKind { JobsPartition, EventsPartition, DetachedJobs, DetachedEvents, CompactionRemnant }
 
-/// <param name="Oid">Table OID, used to identify the table throughout the run (§5.2).</param>
-/// <param name="Name">Table name in the PgBolt schema.</param>
-/// <param name="Kind">Partition or remnant classification.</param>
-/// <param name="Day">UTC date encoded in the table name.</param>
+/// <param name="Oid">Table OID, used as its identity for the entire run (§5.2).</param>
+/// <param name="Name">Partition relation name.</param>
+/// <param name="Kind">Partition catalog kind.</param>
+/// <param name="Day">UTC partition day.</param>
 internal sealed record CatalogTable(long Oid, string Name, CatalogKind Kind, DateOnly Day)
 {
     public bool IsJobs => Kind is CatalogKind.JobsPartition or CatalogKind.DetachedJobs or CatalogKind.CompactionRemnant;
@@ -71,6 +71,8 @@ internal static partial class PartitionCatalog
 
     public static int Overdue(DateOnly horizon, DateOnly day) => horizon.DayNumber - day.DayNumber;
 
+    internal const string TodaySql = "SELECT (now() AT TIME ZONE 'UTC')::date";
+
     /// <summary>
     /// Reads the database server's current UTC day (§3) and all tables with PgBolt partition names, attached or detached, in one query (§5.2).
     /// Identifies parents by OID. A regclass::text name can omit the schema when visible in search_path, allowing <c>other.jobs</c> to match 'jobs'.
@@ -78,12 +80,7 @@ internal static partial class PartitionCatalog
     public static async Task<PartitionListing> ListAsync(NpgsqlDataSource dataSource, string schema, CancellationToken ct)
     {
         await using var conn = await dataSource.OpenConnectionAsync(ct);
-        DateOnly today;
-        await using (var cmd = new NpgsqlCommand("SELECT (now() AT TIME ZONE 'UTC')::date", conn))
-            today = (DateOnly)(await cmd.ExecuteScalarAsync(ct))!;
-
-        var tables = new List<CatalogTable>();
-        await using (var cmd = new NpgsqlCommand($$"""
+        var listCmd = new NpgsqlBatchCommand($$"""
             SELECT c.oid::bigint, c.relname::text,
                    CASE i.inhparent WHEN '{{schema}}.jobs'::regclass       THEN 'jobs'
                                     WHEN '{{schema}}.job_events'::regclass THEN 'job_events'
@@ -93,14 +90,22 @@ internal static partial class PartitionCatalog
             LEFT JOIN pg_inherits i ON i.inhrelid = c.oid
             WHERE n.nspname = $1 AND c.relkind = 'r'
               AND c.relname ~ '^(jobs_[0-9]{8}(_r[0-9]+)?|job_events_[0-9]{8})$'
-            """, conn))
+            """);
+        listCmd.Parameters.Add(new NpgsqlParameter<string> { TypedValue = schema });
+
+        await using var batch = new NpgsqlBatch(conn)
         {
-            cmd.Parameters.Add(new NpgsqlParameter<string> { TypedValue = schema });
-            await using var reader = await cmd.ExecuteReaderAsync(ct);
-            while (await reader.ReadAsync(ct))
-                if (Classify(reader.GetInt64(0), reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetString(2)) is { } table)
-                    tables.Add(table);
-        }
+            BatchCommands = { new NpgsqlBatchCommand(TodaySql), listCmd },
+        };
+        await using var reader = await batch.ExecuteReaderAsync(ct);
+        await reader.ReadAsync(ct);
+        var today = reader.GetFieldValue<DateOnly>(0);
+
+        await reader.NextResultAsync(ct);
+        var tables = new List<CatalogTable>();
+        while (await reader.ReadAsync(ct))
+            if (Classify(reader.GetInt64(0), reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetString(2)) is { } table)
+                tables.Add(table);
         return new PartitionListing(today, tables);
     }
 

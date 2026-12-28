@@ -105,47 +105,90 @@ public sealed partial class PgBoltStore
     public Task<IReadOnlyList<QueueDefaultConflict>> SyncQueueDefaultsAsync(IReadOnlyList<QueueDefault> defaults, string publishedBy, CancellationToken ct)
     {
         if (defaults.Count == 0)
+        {
             return Task.FromResult<IReadOnlyList<QueueDefaultConflict>>([]);
+        }
 
-        var queues = defaults.Select(d => d.Queue).ToArray();
-        var limits = defaults.Select(d => d.MaxConcurrency).ToArray();
-        var weights = defaults.Select(d => d.Weight).ToArray();
-        return QueryAsync<IReadOnlyList<QueueDefaultConflict>>(SyncQueueDefaultsSql, ps =>
+        var count = defaults.Count;
+        var queues = new string[count];
+        var limits = new int?[count];
+        var weights = new int?[count];
+        for (var i = 0; i < count; i++)
+        {
+            var d = defaults[i];
+            queues[i] = d.Queue;
+            limits[i] = d.MaxConcurrency;
+            weights[i] = d.Weight;
+        }
+
+        return QueryAsync(
+            SyncQueueDefaultsSql,
+            (Queues: queues, Limits: limits, Weights: weights, PublishedBy: publishedBy),
+            static (ps, s) =>
             {
-                P.Add(ps, "queues", queues);
-                P.Add(ps, "limits", limits, NpgsqlDbType.Array | NpgsqlDbType.Integer);
-                P.Add(ps, "weights", weights, NpgsqlDbType.Array | NpgsqlDbType.Integer);
-                P.Add(ps, "published_by", publishedBy);
+                P.Add(ps, "queues", s.Queues);
+                P.Add(ps, "limits", s.Limits, NpgsqlDbType.Array | NpgsqlDbType.Integer);
+                P.Add(ps, "weights", s.Weights, NpgsqlDbType.Array | NpgsqlDbType.Integer);
+                P.Add(ps, "published_by", s.PublishedBy);
             },
-            async (r, c) => await r.ReadAllAsync(static r => new QueueDefaultConflict(
-                r.GetString(0), r.GetNullableValue<int>(1), r.GetNullableValue<int>(2), r.GetString(3)), c), ct);
+            static (r, _, c) => r.ReadListAsync(static r => new QueueDefaultConflict(
+                r.GetString(0), r.GetNullableValue<int>(1), r.GetNullableValue<int>(2), r.GetString(3)), c),
+            ct);
     }
 
     /// <summary>Queues with an effective limit or weight, applying overrides before code-defined defaults.</summary>
     public Task<IReadOnlyList<ActiveQueueSetting>> GetActiveQueueSettingsAsync(CancellationToken ct) =>
-        QueryAsync<IReadOnlyList<ActiveQueueSetting>>(ActiveQueueSettingsSql, static _ => { },
-            async (r, c) => await r.ReadAllAsync(static r => new ActiveQueueSetting(
-                r.GetString(0), r.GetNullableValue<int>(1), r.GetNullableValue<int>(2)), c), ct);
+        QueryAsync(
+            ActiveQueueSettingsSql,
+            0,
+            static (_, _) => { },
+            static (r, _, c) => r.ReadListAsync(static r => new ActiveQueueSetting(
+                r.GetString(0), r.GetNullableValue<int>(1), r.GetNullableValue<int>(2)), c),
+            ct);
 
     internal Task<IReadOnlyList<QueueSettings>> ListQueueSettingsAsync(CancellationToken ct) =>
-        QueryAsync<IReadOnlyList<QueueSettings>>(ListQueueSettingsSql, static _ => { },
-            async (r, c) => await r.ReadAllAsync(ReadQueueSettings, c), ct);
+        QueryAsync(
+            ListQueueSettingsSql,
+            0,
+            static (_, _) => { },
+            static (r, _, c) => r.ReadListAsync(ReadQueueSettings, c),
+            ct);
 
     internal Task<QueueSettings?> GetQueueSettingsAsync(string queue, CancellationToken ct) =>
-        QueryAsync(GetQueueSettingsSql, ps => P.Add(ps, "queue", queue),
-            async (r, c) => await r.ReadAsync(c) ? ReadQueueSettings(r) : null, ct);
+        QuerySingleAsync(
+            GetQueueSettingsSql,
+            queue,
+            static (ps, q) => P.Add(ps, "queue", q),
+            static async (r, _, c) => await r.ReadAsync(c) ? ReadQueueSettings(r) : null,
+            ct);
 
     internal Task SetConcurrencyOverrideAsync(string queue, int? maxConcurrency, string? updatedBy, CancellationToken ct) =>
-        NonQueryAsync(SetConcurrencyOverrideSql, ps => BindOverride(ps, queue, maxConcurrency, updatedBy), ct);
+        NonQueryAsync(
+            SetConcurrencyOverrideSql,
+            (Queue: queue, Value: maxConcurrency, By: updatedBy),
+            static (ps, s) => BindOverride(ps, s.Queue, s.Value, s.By),
+            ct);
 
     internal Task ResetConcurrencyOverrideAsync(string queue, CancellationToken ct) =>
-        NonQueryAsync(ResetConcurrencyOverrideSql, ps => P.Add(ps, "queue", queue), ct);
+        NonQueryAsync(
+            ResetConcurrencyOverrideSql,
+            queue,
+            static (ps, q) => P.Add(ps, "queue", q),
+            ct);
 
     internal Task SetWeightOverrideAsync(string queue, int? weight, string? updatedBy, CancellationToken ct) =>
-        NonQueryAsync(SetWeightOverrideSql, ps => BindOverride(ps, queue, weight, updatedBy), ct);
+        NonQueryAsync(
+            SetWeightOverrideSql,
+            (Queue: queue, Value: weight, By: updatedBy),
+            static (ps, s) => BindOverride(ps, s.Queue, s.Value, s.By),
+            ct);
 
     internal Task ResetWeightOverrideAsync(string queue, CancellationToken ct) =>
-        NonQueryAsync(ResetWeightOverrideSql, ps => P.Add(ps, "queue", queue), ct);
+        NonQueryAsync(
+            ResetWeightOverrideSql,
+            queue,
+            static (ps, q) => P.Add(ps, "queue", q),
+            ct);
 
     private static void BindOverride(NpgsqlParameterCollection ps, string queue, int? value, string? updatedBy)
     {

@@ -19,9 +19,14 @@ public sealed partial class PgBoltStore
 
     /// <summary>Moves a Scheduled job to Enqueued immediately (§5.8). Returns the queue to wake, or null.</summary>
     public Task<string?> TriggerAsync(Guid jobId, CancellationToken ct) =>
-        QueryAsync(TriggerSql, ps =>
-        {
-            P.Add(ps, "id", jobId);
-            P.Add(ps, "kind_triggered", (short)JobEventKind.Triggered);
-        }, async (r, c) => await r.ReadAsync(c) ? r.GetString(0) : null, ct);
+        QuerySingleAsync(
+            TriggerSql,
+            jobId,
+            static (ps, id) =>
+            {
+                P.Add(ps, "id", id);
+                P.Add(ps, "kind_triggered", (short)JobEventKind.Triggered);
+            },
+            static async (r, _, c) => await r.ReadAsync(c) ? r.GetString(0) : null,
+            ct);
 }

@@ -16,9 +16,9 @@ public sealed partial class PgBoltStore
         u AS (
             UPDATE {schema}.queue q SET lease_until = now() + @lease
             FROM l WHERE q.job_id = l.job_id
-            RETURNING q.job_id, q.lease_id, q.cancel_requested
+            RETURNING q.job_id, q.lease_id, q.cancel_requested, q.cancel_reason
         )
-        SELECT EXISTS (SELECT 1 FROM s) AS server_present, u.job_id, u.lease_id, u.cancel_requested
+        SELECT EXISTS (SELECT 1 FROM s) AS server_present, u.job_id, u.lease_id, u.cancel_requested, u.cancel_reason
         FROM (VALUES (1)) AS one(x) LEFT JOIN u ON true
         """;
 
@@ -33,33 +33,52 @@ public sealed partial class PgBoltStore
         CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(leases);
-        var ids = new Guid[leases.Count];
-        var leaseIds = new Guid[leases.Count];
-        var i = 0;
-        foreach (var l in leases)
+        Guid[] ids;
+        Guid[] leaseIds;
+        if (leases.Count == 0)
         {
-            ids[i] = l.JobId;
-            leaseIds[i] = l.LeaseId;
-            i++;
+            ids = [];
+            leaseIds = [];
+        }
+        else
+        {
+            ids = new Guid[leases.Count];
+            leaseIds = new Guid[leases.Count];
+            var i = 0;
+            foreach (var l in leases)
+            {
+                ids[i] = l.JobId;
+                leaseIds[i] = l.LeaseId;
+                i++;
+            }
         }
 
-        return QueryAsync(HeartbeatSql, ps =>
-        {
-            P.Add(ps, "server", serverId);
-            P.Add(ps, "ids", ids);
-            P.Add(ps, "lease_ids", leaseIds);
-            P.Add(ps, "lease", lease);
-        }, static async (r, c) =>
-        {
-            var present = false;
-            var alive = new List<HeartbeatLease>();
-            while (await r.ReadAsync(c))
+        return QueryAsync(
+            HeartbeatSql,
+            (ServerId: serverId, Ids: ids, LeaseIds: leaseIds, Lease: lease),
+            static (ps, s) =>
             {
-                present = r.GetBoolean(0);
-                if (!r.IsDBNull(1))
-                    alive.Add(new HeartbeatLease(r.GetGuid(1), r.GetGuid(2), r.GetBoolean(3)));
-            }
-            return new HeartbeatResult(present, alive);
-        }, ct);
+                P.Add(ps, "server", s.ServerId);
+                P.Add(ps, "ids", s.Ids);
+                P.Add(ps, "lease_ids", s.LeaseIds);
+                P.Add(ps, "lease", s.Lease);
+            },
+            static async (r, s, c) =>
+            {
+                var present = false;
+                List<HeartbeatLease>? alive = null;
+                while (await r.ReadAsync(c))
+                {
+                    present = r.GetBoolean(0);
+                    if (!r.IsDBNull(1))
+                    {
+                        alive ??= new List<HeartbeatLease>(s.Ids.Length);
+                        alive.Add(new HeartbeatLease(r.GetGuid(1), r.GetGuid(2), r.GetBoolean(3), r.GetNullable<string>(4)));
+                    }
+                }
+
+                return new HeartbeatResult(present, alive is null ? [] : alive);
+            },
+            ct);
     }
 }

@@ -1,3 +1,4 @@
+using System.Data;
 using Npgsql;
 
 namespace PgBolt.Postgres.Storage;
@@ -136,12 +137,42 @@ public sealed partial class PgBoltStore
     private string CancelDoneSql => field ??= Render(CancelDoneTemplate);
     private string CancelDeferSql => field ??= Render(CancelDeferTemplate);
 
+    private const string ListBatchJobsTemplate = """
+        SELECT j.id, j.type, j.queue, j.priority, j.args, j.state, j.attempt, j.max_attempts, j.created_at,
+               j.started_at, j.finished_at, j.server_id, j.unique_key,
+               q.job_id IS NOT NULL, q.run_at, q.ready, q.lease_owner, q.attempt, q.leased_at, q.cancel_requested,
+               j.recurring_id, j.scheduled_at, q.await_condition, j.parent_id, j.batch_id, j.continuation
+        FROM {schema}.jobs j LEFT JOIN {schema}.queue q ON q.job_id = j.id
+        WHERE j.batch_id = @batch_id AND j.batch_id IS NOT NULL
+          AND (@after_id::uuid IS NULL OR j.id > @after_id)
+        ORDER BY j.id
+        LIMIT @lim
+        """;
+
+    private const string AddToBatchLockTemplate = """
+        UPDATE {schema}.batches
+        SET total = total + 1
+        WHERE id = @batch_id AND state IN (0, 1) AND NOT cancel_requested
+        RETURNING state
+        """;
+
+    private const string BatchExistsTemplate = "SELECT state, cancel_requested FROM {schema}.batches WHERE id = @batch_id";
+
+    private string ListBatchJobsSql => field ??= Render(ListBatchJobsTemplate);
+    private string AddToBatchLockSql => field ??= Render(AddToBatchLockTemplate);
+    private string BatchExistsSql => field ??= Render(BatchExistsTemplate);
+
     /// <summary>
     /// Returns NotFound for a missing batch, AlreadyFinished for a terminal batch, and CancellationRequested otherwise. A repeated request sends no
     /// new signal (§6.5).
     /// </summary>
     internal Task<BatchCancelResult> CancelBatchAsync(Guid batchId, CancellationToken ct) =>
-        QueryAndSignalAsync<BatchCancelResult>(CancelBatchSql, ps => P.Add(ps, "id", batchId), async (r, c) =>
+        CancelBatchAsync(batchId, reason: null, ct);
+
+    internal Task<BatchCancelResult> CancelBatchAsync(Guid batchId, string? reason, CancellationToken ct)
+    {
+        _ = TextSanitizer.SanitizeAndTruncate(reason); // Optional audit reason sanitized at entry.
+        return QueryAndSignalAsync<BatchCancelResult>(CancelBatchSql, ps => P.Add(ps, "id", batchId), async (r, c) =>
         {
             if (!await r.ReadAsync(c))
                 return (BatchCancelResult.NotFound, 0L);
@@ -149,6 +180,149 @@ public sealed partial class PgBoltStore
             var result = state is 2 or 3 or 4 ? BatchCancelResult.AlreadyFinished : BatchCancelResult.CancellationRequested;
             return (result, r.GetBoolean(1) ? 1L : 0L);   // сигнал — после завершения statement'а (коммит на Sync)
         }, ct);
+    }
+
+    internal Task<IReadOnlyList<JobInfo>> ListBatchJobsAsync(Guid batchId, int limit, Guid? afterId, CancellationToken ct)
+    {
+        var clamped = Math.Clamp(limit, 1, 1000);
+        return QueryAsync(
+            ListBatchJobsSql,
+            (BatchId: batchId, Limit: clamped, AfterId: afterId),
+            static (ps, s) =>
+            {
+                P.Add(ps, "batch_id", s.BatchId);
+                P.AddValue(ps, "after_id", s.AfterId, NpgsqlTypes.NpgsqlDbType.Uuid);
+                P.Add(ps, "lim", s.Limit);
+            },
+            static (r, s, c) => r.ReadListAsync(static r =>
+            {
+                var stored = r.GetInt16(5);
+                var inQueue = r.GetBoolean(13);
+                var ready = inQueue && r.GetBoolean(15);
+                var leaseOwner = r.GetNullableValue<Guid>(16);
+                var awaiting = inQueue && !r.IsDBNull(22);
+                var state = Derive(stored, inQueue, ready, leaseOwner, awaiting);
+                using var args = System.Text.Json.JsonDocument.Parse(r.GetFieldValue<byte[]>(4));
+                var parentId = r.GetNullableValue<Guid>(23);
+                var batch = r.GetNullableValue<Guid>(24);
+                var continuation = r.GetNullableValue<short>(25);
+                return new JobInfo(
+                    new JobId(r.GetGuid(0)), r.GetString(1), r.GetString(2), r.GetInt16(3), state,
+                    inQueue ? r.GetInt32(17) : r.GetInt32(6), r.GetInt32(7), r.GetFieldValue<DateTimeOffset>(8),
+                    inQueue && !awaiting ? r.GetFieldValue<DateTimeOffset>(14) : null,
+                    state == JobState.Processing ? r.GetNullableValue<DateTimeOffset>(18) : r.GetNullableValue<DateTimeOffset>(9),
+                    r.GetNullableValue<DateTimeOffset>(10),
+                    state == JobState.Processing ? leaseOwner : r.GetNullableValue<Guid>(11),
+                    r.GetNullable<string>(12), inQueue && r.GetBoolean(19),
+                    args.RootElement.Clone(), [], r.GetNullable<string>(20), r.GetNullableValue<DateTimeOffset>(21),
+                    WorkflowCodes.ParentJob(continuation, parentId), WorkflowCodes.ParentBatch(continuation, parentId),
+                    batch is { } b ? new BatchId(b) : null, WorkflowCodes.Condition(continuation));
+            }, c, s.Limit),
+            ct);
+    }
+
+    internal Task<(EnqueueRowResult Row, bool Activated)> AddToBatchAsync(
+        Guid batchId,
+        Guid jobId,
+        string type,
+        string queue,
+        short priority,
+        int maxAttempts,
+        int[]? retryDelaysSeconds,
+        string? traceParent,
+        string? traceState,
+        string? baggage,
+        string? headersJson,
+        TimeSpan delay,
+        string argsJson,
+        DateTime? runAtUtc,
+        NpgsqlTransaction? transaction,
+        CancellationToken ct)
+    {
+        if (transaction is not null)
+        {
+            var conn = transaction.Connection ?? throw new InvalidOperationException("The transaction is already completed.");
+            return AddToBatchCoreAsync(conn, transaction, batchId, jobId, type, queue, priority, maxAttempts,
+                retryDelaysSeconds, traceParent, traceState, baggage, headersJson, delay, argsJson, runAtUtc, ct);
+        }
+
+        return RunAsync(async c =>
+        {
+            await using var conn = await _dataSource.OpenConnectionAsync(c);
+            await using var tx = await conn.BeginTransactionAsync(IsolationLevel.ReadCommitted, c);
+            var res = await AddToBatchCoreAsync(conn, tx, batchId, jobId, type, queue, priority, maxAttempts,
+                retryDelaysSeconds, traceParent, traceState, baggage, headersJson, delay, argsJson, runAtUtc, c);
+            await tx.CommitAsync(c);
+            return res;
+        }, ct);
+    }
+
+    private async Task<(EnqueueRowResult Row, bool Activated)> AddToBatchCoreAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction tx,
+        Guid batchId,
+        Guid jobId,
+        string type,
+        string queue,
+        short priority,
+        int maxAttempts,
+        int[]? retryDelaysSeconds,
+        string? traceParent,
+        string? traceState,
+        string? baggage,
+        string? headersJson,
+        TimeSpan delay,
+        string argsJson,
+        DateTime? runAtUtc,
+        CancellationToken ct)
+    {
+        short? batchState;
+        await using (var lockCmd = new NpgsqlCommand(AddToBatchLockSql, conn, tx))
+        {
+            ApplyTimeout(lockCmd);
+            P.Add(lockCmd.Parameters, "batch_id", batchId);
+            batchState = await lockCmd.ExecuteScalarAsync(ct) as short?;
+        }
+
+        if (batchState is null)
+        {
+            await using var check = new NpgsqlCommand(BatchExistsSql, conn, tx);
+            P.Add(check.Parameters, "batch_id", batchId);
+            await using var r = await check.ExecuteReaderAsync(CommandBehavior.SingleRow, ct);
+            if (!await r.ReadAsync(ct))
+            {
+                throw new InvalidOperationException($"Batch '{batchId}' does not exist.");
+            }
+
+            var st = (BatchState)r.GetInt16(0);
+            var cancelReq = r.GetBoolean(1);
+            throw new InvalidOperationException(cancelReq
+                ? $"Cannot add jobs to batch '{batchId}' because cancellation has been requested."
+                : $"Cannot add jobs to batch '{batchId}' in state {st}.");
+        }
+
+        var awaiting = batchState.Value == WorkflowCodes.BatchAwaiting;
+        var batch = new EnqueueBatch(type, queue, priority, maxAttempts, retryDelaysSeconds, traceParent, delay,
+            [jobId], [argsJson], [runAtUtc], [null])
+        {
+            ParentIds = [awaiting ? batchId : null],
+            Continuations = [awaiting ? WorkflowCodes.Activation : null],
+            Notify = [true],
+            BatchIds = [batchId],
+            TraceState = traceState,
+            Baggage = baggage,
+            HeadersJson = headersJson is null ? null : [headersJson],
+        };
+
+        await using var cmd = new NpgsqlCommand(EnqueueSqlFor(batch), conn, tx);
+        ApplyTimeout(cmd);
+        BindEnqueue(cmd.Parameters, batch);
+        await PrepareAsync(cmd, ct);
+        await using var reader = await cmd.ExecuteReaderAsync(CommandBehavior.SingleRow, ct);
+        await reader.ReadAsync(ct);
+        var created = reader.GetBoolean(1);
+        return (new EnqueueRowResult(jobId, created), !awaiting && created);
+    }
 
     /// <summary>
     /// Counters have a floor of zero. They can temporarily undercount after a member is requeued and before its previous signal is processed (§10,
@@ -219,6 +393,8 @@ public sealed partial class PgBoltStore
                          BatchCommands = { new NpgsqlBatchCommand("SET LOCAL lock_timeout = '1s'"), new NpgsqlBatchCommand(CancelCaptureSql) },
                      })
         {
+            if (_prepare)
+                await capture.PrepareAsync(ct);
             await using var r = await capture.ExecuteReaderAsync(ct);
             if (await r.ReadAsync(ct))
                 captured = (r.GetInt64(0), r.GetGuid(1), r.GetInt16(2), r.GetNullableValue<Guid>(3));
@@ -264,6 +440,7 @@ public sealed partial class PgBoltStore
                     P.Add(finish.Parameters, "stage", stage);
                     P.AddValue(finish.Parameters, "cursor", cursor, NpgsqlTypes.NpgsqlDbType.Uuid);
                 }
+                await PrepareAsync(finish, ct);
                 await finish.ExecuteNonQueryAsync(ct);
             }
             await tx.CommitAsync(ct);
@@ -275,7 +452,7 @@ public sealed partial class PgBoltStore
         }
     }
 
-    private static async Task<CancelStage> CancelStageAsync(NpgsqlConnection conn, NpgsqlTransaction tx, string sql, Guid node, Guid? cursor,
+    private async Task<CancelStage> CancelStageAsync(NpgsqlConnection conn, NpgsqlTransaction tx, string sql, Guid node, Guid? cursor,
         int lim, bool jobsStage, CancellationToken ct)
     {
         await using var cmd = new NpgsqlCommand(sql, conn, tx);
@@ -284,7 +461,8 @@ public sealed partial class PgBoltStore
         P.Add(cmd.Parameters, "lim", lim);
         if (jobsStage)
             P.Add(cmd.Parameters, "kind_cancelled", (short)JobEventKind.Cancelled);
-        await using var r = await cmd.ExecuteReaderAsync(ct);
+        await PrepareAsync(cmd, ct);
+        await using var r = await cmd.ExecuteReaderAsync(CommandBehavior.SingleRow, ct);
         await r.ReadAsync(ct);
         return new CancelStage(r.GetBoolean(0), r.GetInt32(1), r.GetNullableValue<Guid>(2));
     }

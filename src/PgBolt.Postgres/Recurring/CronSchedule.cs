@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Cronos;
 
 namespace PgBolt.Postgres.Recurring;
@@ -8,6 +9,9 @@ namespace PgBolt.Postgres.Recurring;
 /// </summary>
 internal sealed class CronSchedule
 {
+    private const int MaxCacheEntries = 512;
+    private static readonly ConcurrentDictionary<(string Cron, string TimeZoneId), CronSchedule> Cache = new();
+
     private readonly CronExpression _expression;
 
     private CronSchedule(CronExpression expression, TimeZoneInfo zone)
@@ -25,20 +29,46 @@ internal sealed class CronSchedule
     public static CronSchedule Parse(string cron, string timeZoneId)
     {
         ArgumentNullException.ThrowIfNull(cron);
-        return new CronSchedule(CronExpression.Parse(cron.Trim(), FormatOf(cron)), TimeZoneInfo.FindSystemTimeZoneById(timeZoneId));
+        var key = (cron, timeZoneId);
+        if (Cache.TryGetValue(key, out var cached))
+            return cached;
+
+        var parsed = new CronSchedule(CronExpression.Parse(cron.Trim(), FormatOf(cron)), TimeZoneInfo.FindSystemTimeZoneById(timeZoneId));
+        if (Cache.Count < MaxCacheEntries)
+            Cache.TryAdd(key, parsed);
+        return parsed;
     }
 
     public static CronFormat FormatOf(string cron)
     {
-        var trimmed = cron.Trim();
-        if (trimmed.StartsWith('@'))
+        var span = cron.AsSpan().Trim();
+        if (span.StartsWith('@'))
             return CronFormat.Standard;
-        return trimmed.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length switch
+        return CountFields(span) switch
         {
             5 => CronFormat.Standard,
             6 => CronFormat.IncludeSeconds,
             var n => throw new FormatException($"Cron expression '{cron}' has {n} fields; expected 5, 6 or a @macro."),
         };
+    }
+
+    private static int CountFields(ReadOnlySpan<char> span)
+    {
+        var count = 0;
+        var inField = false;
+        foreach (var ch in span)
+        {
+            if (char.IsWhiteSpace(ch))
+            {
+                inField = false;
+            }
+            else if (!inField)
+            {
+                inField = true;
+                count++;
+            }
+        }
+        return count;
     }
 
     /// <summary>IANA time zone ID used in storage (§4.2).</summary>

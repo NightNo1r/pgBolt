@@ -1,3 +1,4 @@
+using System.Data;
 using Npgsql;
 using NpgsqlTypes;
 
@@ -5,6 +6,97 @@ namespace PgBolt.Postgres.Storage;
 
 public sealed partial class PgBoltStore
 {
+    private const string EnqueueSingleTemplate = """
+        WITH existing AS (
+            SELECT id FROM {schema}.jobs WHERE id = @id
+        ),
+        q AS (
+            INSERT INTO {schema}.queue (job_id, queue, priority, run_at, ready, max_attempts, unique_key,
+                                        headers, trace_state, baggage, unique_cooldown)
+            SELECT @id, @queue, @priority, r.run_at, r.run_at <= now(), @max_attempts, @unique_key,
+                   @headers, @trace_state, @baggage, @unique_cooldown
+            FROM (SELECT COALESCE(@run_at::timestamptz, now() + @delay) AS run_at) r
+            WHERE NOT EXISTS (SELECT 1 FROM existing)
+            ON CONFLICT DO NOTHING
+            RETURNING job_id
+        ),
+        j AS (
+            INSERT INTO {schema}.jobs (id, type, queue, priority, args, state, max_attempts, retry_delays,
+                                       unique_key, trace_parent, trace_state, baggage, headers, created_at)
+            SELECT @id, @type, @queue, @priority, @args, 0, @max_attempts, @retry_delays,
+                   @unique_key, @trace_parent, @trace_state, @baggage, @headers, now()
+            FROM q
+        )
+        SELECT EXISTS (SELECT 1 FROM q) AS created,
+               EXISTS (SELECT 1 FROM existing) AS existed
+        """;
+
+    private const string EnqueueSingleCooldownTemplate = """
+        WITH existing AS (
+            SELECT id FROM {schema}.jobs WHERE id = @id
+        ),
+        q AS (
+            INSERT INTO {schema}.queue (job_id, queue, priority, run_at, ready, max_attempts, unique_key,
+                                        headers, trace_state, baggage, unique_cooldown)
+            SELECT @id, @queue, @priority, r.run_at, r.run_at <= now(), @max_attempts, @unique_key,
+                   @headers, @trace_state, @baggage, @unique_cooldown
+            FROM (SELECT COALESCE(@run_at::timestamptz, now() + @delay) AS run_at) r
+            WHERE NOT EXISTS (SELECT 1 FROM existing)
+              AND NOT EXISTS (SELECT 1 FROM {schema}.unique_cooldowns
+                              WHERE unique_key = @unique_key AND expires_at > now())
+            ON CONFLICT DO NOTHING
+            RETURNING job_id
+        ),
+        j AS (
+            INSERT INTO {schema}.jobs (id, type, queue, priority, args, state, max_attempts, retry_delays,
+                                       unique_key, trace_parent, trace_state, baggage, headers, created_at)
+            SELECT @id, @type, @queue, @priority, @args, 0, @max_attempts, @retry_delays,
+                   @unique_key, @trace_parent, @trace_state, @baggage, @headers, now()
+            FROM q
+        )
+        SELECT EXISTS (SELECT 1 FROM q) AS created,
+               EXISTS (SELECT 1 FROM existing) AS existed
+        """;
+
+    private const string ReplaceUniqueTemplate = """
+        WITH uq AS (
+            UPDATE {schema}.queue q
+            SET queue = @queue,
+                priority = @priority,
+                run_at = COALESCE(@run_at::timestamptz, now() + @delay),
+                ready = COALESCE(@run_at::timestamptz, now() + @delay) <= now(),
+                max_attempts = @max_attempts,
+                headers = @headers,
+                trace_state = @trace_state,
+                baggage = @baggage,
+                unique_cooldown = @unique_cooldown
+            WHERE q.job_id = @existing_id
+              AND q.lease_owner IS NULL
+              AND q.await_condition IS NULL
+              AND EXISTS (SELECT 1 FROM {schema}.jobs j WHERE j.id = q.job_id AND j.type = @type)
+            RETURNING q.job_id
+        )
+        UPDATE {schema}.jobs j
+        SET queue = @queue,
+            args = @args,
+            priority = @priority,
+            max_attempts = @max_attempts,
+            retry_delays = @retry_delays,
+            headers = @headers,
+            trace_parent = @trace_parent,
+            trace_state = @trace_state,
+            baggage = @baggage
+        FROM uq
+        WHERE j.id = uq.job_id
+        """;
+
+    private const string ResolveSingleTemplate = """
+        SELECT j.id IS NOT NULL AS exists_by_id, q.job_id AS existing_id
+        FROM (VALUES (1)) AS one(x)
+        LEFT JOIN {schema}.jobs  j ON j.id = @id
+        LEFT JOIN {schema}.queue q ON q.unique_key = @unique_key
+        """;
+
     /// <summary>
     /// Shared enqueue SQL (§5.1): rows already present by ID after a retry, remaining input, queue rows without graph columns, and results for src
     /// rows. Reuses fragments without changing statement text.
@@ -20,8 +112,10 @@ public sealed partial class PgBoltStore
 
     private const string EnqueueQueueCte = """
         q AS (
-            INSERT INTO {schema}.queue (job_id, queue, priority, run_at, ready, max_attempts, unique_key)
-            SELECT id, @queue, @priority, r.run_at, r.run_at <= now(), @max_attempts, unique_key
+            INSERT INTO {schema}.queue (job_id, queue, priority, run_at, ready, max_attempts, unique_key,
+                                        trace_state, baggage, unique_cooldown)
+            SELECT id, @queue, @priority, r.run_at, r.run_at <= now(), @max_attempts, unique_key,
+                   @trace_state, @baggage, @unique_cooldown
             FROM input CROSS JOIN LATERAL (SELECT COALESCE(input.run_at, now() + @delay) AS run_at) r
             ORDER BY unique_key, id
             ON CONFLICT DO NOTHING
@@ -32,7 +126,8 @@ public sealed partial class PgBoltStore
     private const string EnqueueResultSelect = """
         SELECT s.id,
                q.job_id IS NOT NULL AS created,
-               e.id     IS NOT NULL AS existed
+               e.id     IS NOT NULL AS existed,
+               s.ord
         FROM src s
         LEFT JOIN q        ON q.job_id = s.id
         LEFT JOIN existing e ON e.id = s.id
@@ -41,15 +136,41 @@ public sealed partial class PgBoltStore
     private const string EnqueueTemplate = $$"""
         WITH src AS (
             SELECT * FROM unnest(@ids::uuid[], @args::jsonb[], @run_at::timestamptz[], @unique_keys::text[])
-                     AS t(id, args, run_at, unique_key)
+                     WITH ORDINALITY AS t(id, args, run_at, unique_key, ord)
         ),
         {{EnqueueInputCtes}}
         {{EnqueueQueueCte}}
         j AS (
             INSERT INTO {schema}.jobs (id, type, queue, priority, args, state, max_attempts, retry_delays,
-                                       unique_key, trace_parent, created_at)
+                                       unique_key, trace_parent, trace_state, baggage, created_at)
             SELECT i.id, @type, @queue, @priority, i.args, 0, @max_attempts, @retry_delays,
-                   i.unique_key, @trace_parent, now()
+                   i.unique_key, @trace_parent, @trace_state, @baggage, now()
+            FROM input i JOIN q ON q.job_id = i.id
+        )
+        {{EnqueueResultSelect}}
+        """;
+
+    private const string EnqueueWithHeadersTemplate = $$"""
+        WITH src AS (
+            SELECT * FROM unnest(@ids::uuid[], @args::jsonb[], @run_at::timestamptz[], @unique_keys::text[], @headers::jsonb[])
+                     WITH ORDINALITY AS t(id, args, run_at, unique_key, headers, ord)
+        ),
+        {{EnqueueInputCtes}}
+        q AS (
+            INSERT INTO {schema}.queue (job_id, queue, priority, run_at, ready, max_attempts, unique_key,
+                                        headers, trace_state, baggage, unique_cooldown)
+            SELECT id, @queue, @priority, r.run_at, r.run_at <= now(), @max_attempts, unique_key,
+                   headers, @trace_state, @baggage, @unique_cooldown
+            FROM input CROSS JOIN LATERAL (SELECT COALESCE(input.run_at, now() + @delay) AS run_at) r
+            ORDER BY unique_key, id
+            ON CONFLICT DO NOTHING
+            RETURNING job_id
+        ),
+        j AS (
+            INSERT INTO {schema}.jobs (id, type, queue, priority, args, state, max_attempts, retry_delays,
+                                       unique_key, trace_parent, trace_state, baggage, headers, created_at)
+            SELECT i.id, @type, @queue, @priority, i.args, 0, @max_attempts, @retry_delays,
+                   i.unique_key, @trace_parent, @trace_state, @baggage, i.headers, now()
             FROM input i JOIN q ON q.job_id = i.id
         )
         {{EnqueueResultSelect}}
@@ -63,7 +184,7 @@ public sealed partial class PgBoltStore
         WITH src AS (
             SELECT * FROM unnest(@ids::uuid[], @args::jsonb[], @run_at::timestamptz[], @unique_keys::text[],
                                  @scheduled_at::timestamptz[], @recurring_ids::text[])
-                     AS t(id, args, run_at, unique_key, scheduled_at, recurring_id)
+                     WITH ORDINALITY AS t(id, args, run_at, unique_key, scheduled_at, recurring_id, ord)
         ),
         {{EnqueueInputCtes}}
         {{EnqueueQueueCte}}
@@ -86,15 +207,16 @@ public sealed partial class PgBoltStore
     private const string WorkflowEnqueueTemplate = $$"""
         WITH src AS (
             SELECT * FROM unnest(@ids::uuid[], @args::jsonb[], @run_at::timestamptz[], @unique_keys::text[],
-                                 @parent_ids::uuid[], @continuations::smallint[], @notify::boolean[], @batch_ids::uuid[])
-                     AS t(id, args, run_at, unique_key, parent_id, continuation, notify, batch_id)
+                                 @parent_ids::uuid[], @continuations::smallint[], @notify::boolean[], @batch_ids::uuid[],
+                                 @headers::jsonb[])
+                     WITH ORDINALITY AS t(id, args, run_at, unique_key, parent_id, continuation, notify, batch_id, headers, ord)
         ),
         {{EnqueueInputCtes}}
         q AS (
             INSERT INTO {schema}.queue (job_id, queue, priority, run_at, ready, max_attempts, unique_key,
-                                        parent_id, await_condition, batch_id, notify)
+                                        parent_id, await_condition, batch_id, notify, headers, trace_state, baggage, unique_cooldown)
             SELECT id, @queue, @priority, r.run_at, input.continuation IS NULL AND r.run_at <= now(), @max_attempts, unique_key,
-                   parent_id, continuation, batch_id, notify
+                   parent_id, continuation, batch_id, notify, headers, @trace_state, @baggage, @unique_cooldown
             FROM input CROSS JOIN LATERAL (
                 SELECT CASE WHEN input.continuation IS NULL THEN COALESCE(input.run_at, now() + @delay)
                             ELSE 'infinity'::timestamptz END AS run_at) r
@@ -104,32 +226,250 @@ public sealed partial class PgBoltStore
         ),
         j AS (
             INSERT INTO {schema}.jobs (id, type, queue, priority, args, state, max_attempts, retry_delays,
-                                       unique_key, trace_parent, created_at, parent_id, batch_id, continuation, notify)
+                                       unique_key, trace_parent, trace_state, baggage, headers, created_at,
+                                       parent_id, batch_id, continuation, notify)
             SELECT i.id, @type, @queue, @priority, i.args, 0, @max_attempts, @retry_delays,
-                   i.unique_key, @trace_parent, now(), i.parent_id, i.batch_id, i.continuation, i.notify
+                   i.unique_key, @trace_parent, @trace_state, @baggage, i.headers, now(),
+                   i.parent_id, i.batch_id, i.continuation, i.notify
             FROM input i JOIN q ON q.job_id = i.id
         )
         {{EnqueueResultSelect}}
         """;
 
     private string WorkflowEnqueueSql => field ??= Render(WorkflowEnqueueTemplate);
+    private string EnqueueWithHeadersSql => field ??= Render(EnqueueWithHeadersTemplate);
+    private string EnqueueSingleCooldownSql => field ??= Render(EnqueueSingleCooldownTemplate);
+    private string ReplaceUniqueSql => field ??= Render(ReplaceUniqueTemplate);
 
     /// <summary>
     /// Graph arrays select workflow columns, RecurringIds selects schedule columns, and other calls use the original client SQL (Part 4 §8, Part 5
     /// §6.1).
     /// </summary>
     internal string EnqueueSqlFor(EnqueueBatch batch) =>
-        batch.ParentIds is not null ? WorkflowEnqueueSql : batch.RecurringIds is null ? EnqueueSql : RecurringEnqueueSql;
+        batch.ParentIds is not null ? WorkflowEnqueueSql
+            : batch.RecurringIds is not null ? RecurringEnqueueSql
+            : batch.HeadersJson is not null ? EnqueueWithHeadersSql
+            : EnqueueSql;
 
     private const string ResolveTemplate = """
-        SELECT s.id, j.id IS NOT NULL AS exists_by_id, q.job_id AS existing_id
-        FROM unnest(@ids::uuid[], @unique_keys::text[]) AS s(id, unique_key)
+        SELECT s.id, j.id IS NOT NULL AS exists_by_id, q.job_id AS existing_id, s.ord
+        FROM unnest(@ids::uuid[], @unique_keys::text[]) WITH ORDINALITY AS s(id, unique_key, ord)
         LEFT JOIN {schema}.jobs  j ON j.id = s.id AND j.id = ANY(@ids)
         LEFT JOIN {schema}.queue q ON q.unique_key = s.unique_key
         """;
 
+    private string EnqueueSingleSql => field ??= Render(EnqueueSingleTemplate);
+    private string ResolveSingleSql => field ??= Render(ResolveSingleTemplate);
     internal string EnqueueSql => field ??= Render(EnqueueTemplate);
     private string ResolveSql => field ??= Render(ResolveTemplate);
+
+    /// <summary>Scalar fast path for a single job with direct UTF-8 jsonb bytes (no unnest, no array allocations).</summary>
+    public Task<EnqueueRowResult> EnqueueSingleAsync(
+        Guid id,
+        string type,
+        string queue,
+        short priority,
+        int maxAttempts,
+        int[]? retryDelaysSeconds,
+        string? traceParent,
+        TimeSpan delay,
+        byte[] argsUtf8,
+        DateTime? runAtUtc,
+        string? uniqueKey,
+        NpgsqlTransaction? transaction,
+        CancellationToken ct) =>
+        EnqueueSingleAsync(
+            id, type, queue, priority, maxAttempts, retryDelaysSeconds,
+            traceParent, null, null, null, delay, argsUtf8, runAtUtc, uniqueKey,
+            UniqueConflictPolicy.Skip, null, transaction, ct);
+
+    internal async Task<EnqueueRowResult> EnqueueSingleAsync(
+        Guid id,
+        string type,
+        string queue,
+        short priority,
+        int maxAttempts,
+        int[]? retryDelaysSeconds,
+        string? traceParent,
+        string? traceState,
+        string? baggage,
+        byte[]? headersUtf8,
+        TimeSpan delay,
+        byte[] argsUtf8,
+        DateTime? runAtUtc,
+        string? uniqueKey,
+        UniqueConflictPolicy uniqueConflict,
+        TimeSpan? uniqueCooldown,
+        NpgsqlTransaction? transaction,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(argsUtf8);
+        if (delay < TimeSpan.Zero)
+        {
+            throw new ArgumentException("Delay must be non-negative.");
+        }
+
+        if (maxAttempts < 1)
+        {
+            throw new ArgumentException("MaxAttempts must be >= 1.");
+        }
+
+        if (runAtUtc is { Kind: not DateTimeKind.Utc })
+        {
+            throw new ArgumentException("RunAtUtc values must have DateTimeKind.Utc.");
+        }
+
+        if (uniqueCooldown is { } cd && cd < TimeSpan.Zero)
+        {
+            throw new ArgumentException("UniqueCooldown must be non-negative.");
+        }
+
+        if (transaction is not null)
+        {
+            var conn = transaction.Connection ?? throw new InvalidOperationException("The transaction is already completed.");
+            return await EnqueueSingleOnceAsync(
+                conn, transaction, id, type, queue, priority, maxAttempts, retryDelaysSeconds,
+                traceParent, traceState, baggage, headersUtf8, delay, argsUtf8, runAtUtc, uniqueKey,
+                uniqueConflict, uniqueCooldown, ct);
+        }
+
+        var transientRetried = false;
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await using var conn = await _dataSource.OpenConnectionAsync(ct);
+                return await EnqueueSingleOnceAsync(
+                    conn, null, id, type, queue, priority, maxAttempts, retryDelaysSeconds,
+                    traceParent, traceState, baggage, headersUtf8, delay, argsUtf8, runAtUtc, uniqueKey,
+                    uniqueConflict, uniqueCooldown, ct);
+            }
+            catch (PostgresException e) when (attempt < MaxStatementAttempts
+                                              && (IsJobsPrimaryKeyViolation(e) || (_retryOnConflict && DbRetry.IsRetryable(e))))
+            {
+                OnRetry?.Invoke(e.SqlState);
+                await Task.Delay(DbRetry.GetDelay(attempt), ct);
+            }
+            catch (NpgsqlException e) when (e is not PostgresException && e.IsTransient && !transientRetried)
+            {
+                OnRetry?.Invoke("transient");
+                transientRetried = true;
+            }
+        }
+    }
+
+    private async Task<EnqueueRowResult> EnqueueSingleOnceAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction? tx,
+        Guid id,
+        string type,
+        string queue,
+        short priority,
+        int maxAttempts,
+        int[]? retryDelaysSeconds,
+        string? traceParent,
+        string? traceState,
+        string? baggage,
+        byte[]? headersUtf8,
+        TimeSpan delay,
+        byte[] argsUtf8,
+        DateTime? runAtUtc,
+        string? uniqueKey,
+        UniqueConflictPolicy uniqueConflict,
+        TimeSpan? uniqueCooldown,
+        CancellationToken ct)
+    {
+        var useCooldown = uniqueCooldown is { } cd && cd > TimeSpan.Zero && uniqueKey is not null;
+        var sql = useCooldown ? EnqueueSingleCooldownSql : EnqueueSingleSql;
+        bool created;
+        bool existed;
+        await using (var cmd = new NpgsqlCommand(sql, conn, tx))
+        {
+            ApplyTimeout(cmd);
+            var ps = cmd.Parameters;
+            P.Add(ps, "id", id);
+            P.Add(ps, "args", argsUtf8, NpgsqlDbType.Jsonb);
+            P.AddValue(ps, "run_at", runAtUtc, NpgsqlDbType.TimestampTz);
+            P.AddNullable(ps, "unique_key", uniqueKey, NpgsqlDbType.Text);
+            P.Add(ps, "type", type);
+            P.Add(ps, "queue", queue);
+            P.Add(ps, "priority", priority);
+            P.Add(ps, "max_attempts", maxAttempts);
+            P.AddNullable(ps, "retry_delays", retryDelaysSeconds, NpgsqlDbType.Array | NpgsqlDbType.Integer);
+            P.AddNullable(ps, "trace_parent", traceParent, NpgsqlDbType.Text);
+            P.AddNullable(ps, "trace_state", traceState, NpgsqlDbType.Text);
+            P.AddNullable(ps, "baggage", baggage, NpgsqlDbType.Text);
+            P.AddNullable(ps, "headers", headersUtf8, NpgsqlDbType.Jsonb);
+            P.AddValue(ps, "unique_cooldown", uniqueCooldown, NpgsqlDbType.Interval);
+            P.Add(ps, "delay", delay);
+            if (_prepare)
+            {
+                await cmd.PrepareAsync(ct);
+            }
+
+            await using var r = await cmd.ExecuteReaderAsync(CommandBehavior.SingleRow, ct);
+            await r.ReadAsync(ct);
+            created = r.GetBoolean(0);
+            existed = r.GetBoolean(1);
+        }
+
+        if (created || existed)
+        {
+            return new EnqueueRowResult(id, true);
+        }
+
+        bool existsById;
+        Guid? existingId;
+        await using (var cmd = new NpgsqlCommand(ResolveSingleSql, conn, tx))
+        {
+            ApplyTimeout(cmd);
+            P.Add(cmd.Parameters, "id", id);
+            P.AddNullable(cmd.Parameters, "unique_key", uniqueKey, NpgsqlDbType.Text);
+            if (_prepare)
+            {
+                await cmd.PrepareAsync(ct);
+            }
+
+            await using var r = await cmd.ExecuteReaderAsync(CommandBehavior.SingleRow, ct);
+            await r.ReadAsync(ct);
+            existsById = r.GetBoolean(0);
+            existingId = r.GetNullableValue<Guid>(1);
+        }
+
+        if (existsById)
+        {
+            return new EnqueueRowResult(id, true);
+        }
+
+        if (uniqueConflict == UniqueConflictPolicy.Replace && existingId is { } targetId)
+        {
+            await using var replace = new NpgsqlCommand(ReplaceUniqueSql, conn, tx);
+            ApplyTimeout(replace);
+            var ps = replace.Parameters;
+            P.Add(ps, "existing_id", targetId);
+            P.Add(ps, "type", type);
+            P.Add(ps, "queue", queue);
+            P.Add(ps, "args", argsUtf8, NpgsqlDbType.Jsonb);
+            P.AddValue(ps, "run_at", runAtUtc, NpgsqlDbType.TimestampTz);
+            P.Add(ps, "delay", delay);
+            P.Add(ps, "priority", priority);
+            P.Add(ps, "max_attempts", maxAttempts);
+            P.AddNullable(ps, "retry_delays", retryDelaysSeconds, NpgsqlDbType.Array | NpgsqlDbType.Integer);
+            P.AddNullable(ps, "trace_parent", traceParent, NpgsqlDbType.Text);
+            P.AddNullable(ps, "trace_state", traceState, NpgsqlDbType.Text);
+            P.AddNullable(ps, "baggage", baggage, NpgsqlDbType.Text);
+            P.AddNullable(ps, "headers", headersUtf8, NpgsqlDbType.Jsonb);
+            P.AddValue(ps, "unique_cooldown", uniqueCooldown, NpgsqlDbType.Interval);
+            if (_prepare)
+            {
+                await replace.PrepareAsync(ct);
+            }
+
+            await replace.ExecuteNonQueryAsync(ct);
+        }
+
+        return new EnqueueRowResult(existingId, false);
+    }
 
     public async Task<IReadOnlyList<EnqueueRowResult>> EnqueueAsync(EnqueueBatch batch, NpgsqlTransaction? transaction, CancellationToken ct)
     {
@@ -155,9 +495,12 @@ public sealed partial class PgBoltStore
                                               && (IsJobsPrimaryKeyViolation(e) || (_retryOnConflict && DbRetry.IsRetryable(e))))
             {
                 // 23505 по PK jobs: исходная попытка закоммитилась между снимком existing и вставкой — повтор увидит её (§5.1).
+                OnRetry?.Invoke(e.SqlState);
+                await Task.Delay(DbRetry.GetDelay(attempt), ct);
             }
             catch (NpgsqlException e) when (e is not PostgresException && e.IsTransient && !transientRetried)
             {
+                OnRetry?.Invoke("transient");
                 transientRetried = true;
             }
         }
@@ -171,53 +514,77 @@ public sealed partial class PgBoltStore
     private async Task<IReadOnlyList<EnqueueRowResult>> EnqueueOnceAsync(
         NpgsqlConnection conn, NpgsqlTransaction? tx, EnqueueBatch b, CancellationToken ct)
     {
-        var index = new Dictionary<Guid, int>(b.Ids.Length);
-        for (var i = 0; i < b.Ids.Length; i++)
-            index[b.Ids[i]] = i;
+        var count = b.Ids.Length;
+        var results = new EnqueueRowResult[count];
+        var resolved = 0;
 
-        var created = new bool[b.Ids.Length];
-        var existed = new bool[b.Ids.Length];
+        // Populate directly by unnest ordinality — no Dictionary<Guid, int> or intermediate bool[] buffers.
         await using (var cmd = new NpgsqlCommand(EnqueueSqlFor(b), conn, tx))
         {
+            ApplyTimeout(cmd);
             BindEnqueue(cmd.Parameters, b);
-            await PrepareAsync(cmd, ct);
+            if (_prepare)
+            {
+                await cmd.PrepareAsync(ct);
+            }
+
             await using var r = await cmd.ExecuteReaderAsync(ct);
             while (await r.ReadAsync(ct))
             {
-                var i = index[r.GetGuid(0)];
-                created[i] = r.GetBoolean(1);
-                existed[i] = r.GetBoolean(2);
+                var i = (int)r.GetInt64(3) - 1;
+                if (r.GetBoolean(1) || r.GetBoolean(2))
+                {
+                    results[i] = new EnqueueRowResult(b.Ids[i], true);
+                    resolved++;
+                }
             }
         }
 
-        var results = new EnqueueRowResult[b.Ids.Length];
-        var unresolved = new List<int>();
-        for (var i = 0; i < results.Length; i++)
+        if (resolved == count)
         {
-            if (created[i] || existed[i])
-                results[i] = new EnqueueRowResult(b.Ids[i], true);
-            else
-                unresolved.Add(i);
-        }
-        if (unresolved.Count == 0)
             return results;
+        }
+
+        var unresolved = new List<int>(count - resolved);
+        for (var i = 0; i < count; i++)
+        {
+            if (results[i].Id is null && !results[i].Created)
+            {
+                unresolved.Add(i);
+            }
+        }
+
+        var unresolvedIds = new Guid[unresolved.Count];
+        var unresolvedKeys = new string?[unresolved.Count];
+        for (var i = 0; i < unresolved.Count; i++)
+        {
+            var idx = unresolved[i];
+            unresolvedIds[i] = b.Ids[idx];
+            unresolvedKeys[i] = b.UniqueKeys[idx];
+        }
 
         // Конфликт в queue: по unique_key или по PK с ещё не видимой исходной транзакцией. Новый снимок (§5.1).
         await using (var cmd = new NpgsqlCommand(ResolveSql, conn, tx))
         {
-            P.Add(cmd.Parameters, "ids", unresolved.Select(i => b.Ids[i]).ToArray());
-            P.Add(cmd.Parameters, "unique_keys", unresolved.Select(i => b.UniqueKeys[i]).ToArray(), NpgsqlDbType.Array | NpgsqlDbType.Text);
-            await PrepareAsync(cmd, ct);
+            ApplyTimeout(cmd);
+            P.Add(cmd.Parameters, "ids", unresolvedIds);
+            P.Add(cmd.Parameters, "unique_keys", unresolvedKeys, NpgsqlDbType.Array | NpgsqlDbType.Text);
+            if (_prepare)
+            {
+                await cmd.PrepareAsync(ct);
+            }
+
             await using var r = await cmd.ExecuteReaderAsync(ct);
             while (await r.ReadAsync(ct))
             {
-                var i = index[r.GetGuid(0)];
+                var idx = unresolved[(int)r.GetInt64(3) - 1];
                 var existingId = r.GetNullableValue<Guid>(2);
-                results[i] = r.GetBoolean(1)
-                    ? new EnqueueRowResult(b.Ids[i], true)
+                results[idx] = r.GetBoolean(1)
+                    ? new EnqueueRowResult(b.Ids[idx], true)
                     : new EnqueueRowResult(existingId, false);
             }
         }
+
         return results;
     }
 
@@ -238,6 +605,11 @@ public sealed partial class PgBoltStore
             P.Add(ps, "continuations", b.Continuations!, NpgsqlDbType.Array | NpgsqlDbType.Smallint);
             P.Add(ps, "notify", b.Notify!);
             P.Add(ps, "batch_ids", b.BatchIds!, NpgsqlDbType.Array | NpgsqlDbType.Uuid);
+            P.Add(ps, "headers", b.HeadersJson ?? new string?[b.Ids.Length], NpgsqlDbType.Array | NpgsqlDbType.Jsonb);
+        }
+        else if (b.HeadersJson is { } headers)
+        {
+            P.Add(ps, "headers", headers, NpgsqlDbType.Array | NpgsqlDbType.Jsonb);
         }
         P.Add(ps, "type", b.Type);
         P.Add(ps, "queue", b.Queue);
@@ -245,6 +617,9 @@ public sealed partial class PgBoltStore
         P.Add(ps, "max_attempts", b.MaxAttempts);
         P.AddNullable(ps, "retry_delays", b.RetryDelaysSeconds, NpgsqlDbType.Array | NpgsqlDbType.Integer);
         P.AddNullable(ps, "trace_parent", b.TraceParent, NpgsqlDbType.Text);
+        P.AddNullable(ps, "trace_state", b.TraceState, NpgsqlDbType.Text);
+        P.AddNullable(ps, "baggage", b.Baggage, NpgsqlDbType.Text);
+        P.AddValue(ps, "unique_cooldown", b.UniqueCooldown, NpgsqlDbType.Interval);
         P.Add(ps, "delay", b.Delay);
     }
 

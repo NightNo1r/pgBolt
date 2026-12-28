@@ -7,7 +7,11 @@ namespace PgBolt.Postgres.Storage;
 public sealed partial class PgBoltStore
 {
     private const string CancelMarkTemplate = """
-        UPDATE {schema}.queue SET cancel_requested = true WHERE job_id = @id RETURNING lease_owner
+        UPDATE {schema}.queue
+        SET cancel_requested = true,
+            cancel_reason = CASE WHEN lease_owner IS NOT NULL THEN COALESCE(@reason, cancel_reason) ELSE cancel_reason END
+        WHERE job_id = @id
+        RETURNING lease_owner
         """;
 
     private const string CancelNowTemplate = """
@@ -32,6 +36,7 @@ public sealed partial class PgBoltStore
     public Task<CancelResult> CancelAsync(Guid jobId, string? reason, CancellationToken ct) =>
         RunAsync(async c =>
         {
+            var sanitizedReason = TextSanitizer.SanitizeAndTruncate(reason);
             await using var conn = await _dataSource.OpenConnectionAsync(c);
             await using var tx = await conn.BeginTransactionAsync(IsolationLevel.ReadCommitted, c);
 
@@ -39,12 +44,16 @@ public sealed partial class PgBoltStore
             Guid? owner = null;
             await using (var mark = new NpgsqlCommand(CancelMarkSql, conn, tx))
             {
+                ApplyTimeout(mark);
                 P.Add(mark.Parameters, "id", jobId);
+                P.AddNullable(mark.Parameters, "reason", sanitizedReason, NpgsqlDbType.Text);
                 await PrepareAsync(mark, c);
-                await using var r = await mark.ExecuteReaderAsync(c);
+                await using var r = await mark.ExecuteReaderAsync(CommandBehavior.SingleRow, c);
                 found = await r.ReadAsync(c);
                 if (found)
+                {
                     owner = r.GetNullableValue<Guid>(0);
+                }
             }
 
             CancelResult result;
@@ -52,7 +61,9 @@ public sealed partial class PgBoltStore
             if (!found)
             {
                 await using var state = new NpgsqlCommand(JobStateSql, conn, tx);
+                ApplyTimeout(state);
                 P.Add(state.Parameters, "id", jobId);
+                await PrepareAsync(state, c);
                 result = await state.ExecuteScalarAsync(c) switch
                 {
                     short s when s is 2 or 3 or 4 => CancelResult.AlreadyFinished,
@@ -63,9 +74,10 @@ public sealed partial class PgBoltStore
             {
                 // Без lease: Pending, Scheduled и Awaiting (часть 5 §6.7).
                 await using var now = new NpgsqlCommand(CancelNowSql, conn, tx);
+                ApplyTimeout(now);
                 P.Add(now.Parameters, "id", jobId);
                 P.Add(now.Parameters, "kind_cancelled", (short)JobEventKind.Cancelled);
-                P.AddNullable(now.Parameters, "reason", reason, NpgsqlDbType.Text);
+                P.AddNullable(now.Parameters, "reason", sanitizedReason, NpgsqlDbType.Text);
                 await PrepareAsync(now, c);
                 signals = (long)(await now.ExecuteScalarAsync(c))!;
                 result = CancelResult.Cancelled;

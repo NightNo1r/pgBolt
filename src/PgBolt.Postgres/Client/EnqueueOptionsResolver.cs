@@ -28,10 +28,26 @@ internal static class EnqueueOptionsResolver
             options.Queue ?? descriptor.Queue,
             options.Priority ?? descriptor.Priority,
             options.MaxAttempts ?? descriptor.MaxAttempts,
-            options.RetryDelays is null ? descriptor.RetryDelaysSeconds : options.RetryDelays.Select(ToSeconds).ToArray(),
+            ToSecondsArray(options.RetryDelays) ?? descriptor.RetryDelaysSeconds,
             options.RunAt?.UtcDateTime,
             options.Delay ?? TimeSpan.Zero,
             transaction);
+    }
+
+    private static int[]? ToSecondsArray(IReadOnlyList<TimeSpan>? delays)
+    {
+        if (delays is null)
+        {
+            return null;
+        }
+
+        var result = new int[delays.Count];
+        for (var i = 0; i < delays.Count; i++)
+        {
+            result[i] = ToSeconds(delays[i]);
+        }
+
+        return result;
     }
 
     /// <summary>

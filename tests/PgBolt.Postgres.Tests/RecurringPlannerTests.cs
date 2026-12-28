@@ -98,6 +98,24 @@ public sealed class RecurringPlannerTests
         Assert.Equal(Now, plan.WakeAt);
     }
 
+    [Theory]
+    [InlineData(OverlapPolicy.Skip, 1)]
+    [InlineData(OverlapPolicy.Allow, 1)]
+    [InlineData(OverlapPolicy.Allow, 2)]
+    [InlineData(OverlapPolicy.Allow, 5)]
+    public void Catch_up_handles_small_fire_counts_and_advances_cursor(OverlapPolicy overlap, int dueCount)
+    {
+        var next = Utc(2026, 9, 30, 12).AddMinutes(-(dueCount - 1));
+        var plan = RecurringPlanner.Plan(Row("* * * * *", next, MisfirePolicy.CatchUp, overlap), Now, T);
+        var expectedCount = overlap == OverlapPolicy.Allow ? dueCount : 1;
+
+        Assert.Equal(expectedCount, plan.Fires.Count);
+        Assert.Equal(next, plan.Fires[0]);
+        Assert.Equal(next.AddMinutes(expectedCount - 1), plan.Fires[^1]);
+        Assert.Equal(next.AddMinutes(expectedCount), plan.NextFireAt);
+        Assert.Null(plan.Missed);
+    }
+
     [Fact]
     public void Catch_up_without_fires_in_window_moves_cursor_after_now()
     {

@@ -118,7 +118,7 @@ internal sealed partial class RetentionRunner
             // oid и прочитать новую таблицу — сверка повторяется после него, как у count.
             await using (var batch = new NpgsqlBatch(conn, tx))
             {
-                batch.BatchCommands.Add(Cmd(QueueAndBatchMembersSql(c.Table.Name), Arg(c.Lo), Arg(c.Hi), Arg(MaxLive + 1)));
+                batch.BatchCommands.Add(Cmd(QueueAndBatchMembersSql(c.Table.Name, c.KeepFailed), Arg(c.Lo), Arg(c.Hi), Arg(MaxLive + 1)));
                 batch.BatchCommands.Add(OidCheckCmd(c.Table));
                 try
                 {
@@ -185,9 +185,7 @@ internal sealed partial class RetentionRunner
         }
         catch (Exception e) when (IsCancellation(e, ct))
         {
-            await SafeRollbackAsync(conn, tx);
-            if (e is NpgsqlException)
-                throw new OperationCanceledException(ct);
+            await HandleCancelAsync(e, conn, tx, ct);
             throw;
         }
         catch (PostgresException e) when (e.SqlState == PostgresErrorCodes.LockNotAvailable)
@@ -231,9 +229,7 @@ internal sealed partial class RetentionRunner
         }
         catch (Exception e) when (IsCancellation(e, ct))
         {
-            await SafeRollbackAsync(conn, tx);
-            if (e is NpgsqlException)
-                throw new OperationCanceledException(ct);
+            await HandleCancelAsync(e, conn, tx, ct);
             throw;
         }
         catch (PostgresException e) when (e.SqlState == PostgresErrorCodes.LockNotAvailable)

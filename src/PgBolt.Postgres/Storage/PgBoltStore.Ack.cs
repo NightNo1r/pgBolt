@@ -1,3 +1,4 @@
+using System.Data;
 using Npgsql;
 
 namespace PgBolt.Postgres.Storage;
@@ -14,7 +15,14 @@ public sealed partial class PgBoltStore
         d AS (
             DELETE FROM {schema}.queue q USING l
             WHERE q.job_id = l.job_id
-            RETURNING q.job_id, q.attempt, q.leased_at, q.notify
+            RETURNING q.job_id, q.attempt, q.leased_at, q.notify, q.unique_key, q.unique_cooldown
+        ),
+        cd AS (
+            INSERT INTO {schema}.unique_cooldowns (unique_key, expires_at)
+            SELECT unique_key, now() + unique_cooldown
+            FROM d
+            WHERE unique_key IS NOT NULL AND unique_cooldown IS NOT NULL AND unique_cooldown > interval '0'
+            ON CONFLICT (unique_key) DO UPDATE SET expires_at = GREATEST({schema}.unique_cooldowns.expires_at, EXCLUDED.expires_at)
         ),
         j AS (
             UPDATE {schema}.jobs j
@@ -47,11 +55,17 @@ public sealed partial class PgBoltStore
         for (var i = 0; i < leases.Count; i++)
             (ids[i], leaseIds[i]) = (leases[i].JobId, leases[i].LeaseId);
 
-        return QueryAndSignalAsync<IReadOnlyList<Guid>>(AckSql, ps => BindAck(ps, ids, leaseIds, serverId), async (r, c) =>
-        {
-            await r.ReadAsync(c);
-            return (r.GetFieldValue<Guid[]>(0), r.GetInt64(1));
-        }, ct);
+        return QueryAndSignalAsync(
+            AckSql,
+            (Ids: ids, LeaseIds: leaseIds, ServerId: serverId),
+            static (ps, s) => BindAck(ps, s.Ids, s.LeaseIds, s.ServerId),
+            static async (r, _, c) =>
+            {
+                await r.ReadAsync(c);
+                return ((IReadOnlyList<Guid>)r.GetFieldValue<Guid[]>(0), r.GetInt64(1));
+            },
+            ct,
+            CommandBehavior.SingleRow);
     }
 
     internal static void BindAck(NpgsqlParameterCollection ps, Guid[] ids, Guid[] leaseIds, Guid serverId)

@@ -1,3 +1,4 @@
+using System.Data;
 using NpgsqlTypes;
 
 namespace PgBolt.Postgres.Storage;
@@ -78,46 +79,68 @@ public sealed partial class PgBoltStore
         string? message, string? exception, CancellationToken ct)
     {
         if (kind is not (JobEventKind.Retry or JobEventKind.NoExecutor))
-            throw new ArgumentOutOfRangeException(nameof(kind), kind, "Retry accepts Retry or NoExecutor.");
-        return FailStatementAsync(RetrySql, jobId, leaseId, serverId, kind, message, exception, ps =>
         {
-            P.Add(ps, "delay", delay);
-        }, FailOutcome.Retried, ct);
+            throw new ArgumentOutOfRangeException(nameof(kind), kind, "Retry accepts Retry or NoExecutor.");
+        }
+
+        return FailStatementAsync(RetrySql, jobId, leaseId, serverId, kind, message, exception, delay, stateCode: null,
+            FailOutcome.Retried, ct);
     }
 
     public Task<FailOutcome> FailAsync(Guid jobId, Guid leaseId, Guid serverId, JobEventKind kind,
         string? message, string? exception, CancellationToken ct)
     {
         if (kind is not (JobEventKind.Failed or JobEventKind.NoExecutor))
+        {
             throw new ArgumentOutOfRangeException(nameof(kind), kind, "Fail accepts Failed or NoExecutor.");
-        return FailStatementAsync(FinalFailSql, jobId, leaseId, serverId, kind, message, exception,
-            ps => P.Add(ps, "state", (short)3), FailOutcome.Failed, ct);
+        }
+
+        return FailStatementAsync(FinalFailSql, jobId, leaseId, serverId, kind, message, exception, delay: null, stateCode: 3,
+            FailOutcome.Failed, ct);
     }
 
     public Task<FailOutcome> ConfirmCancelAsync(Guid jobId, Guid leaseId, Guid serverId, string? message, CancellationToken ct) =>
-        FailStatementAsync(FinalFailSql, jobId, leaseId, serverId, JobEventKind.Cancelled, message, null,
-            ps => P.Add(ps, "state", (short)4), FailOutcome.Cancelled, ct);
+        FailStatementAsync(FinalFailSql, jobId, leaseId, serverId, JobEventKind.Cancelled, message, null, delay: null,
+            stateCode: 4, FailOutcome.Cancelled, ct);
 
     private Task<FailOutcome> FailStatementAsync(string sql, Guid jobId, Guid leaseId, Guid serverId, JobEventKind kind,
-        string? message, string? exception, Action<Npgsql.NpgsqlParameterCollection> bindExtra, FailOutcome normalOutcome,
+        string? message, string? exception, TimeSpan? delay, short? stateCode, FailOutcome normalOutcome,
         CancellationToken ct) =>
-        QueryAndSignalAsync<FailOutcome>(sql, ps =>
-        {
-            P.Add(ps, "id", jobId);
-            P.Add(ps, "lease_id", leaseId);
-            P.Add(ps, "server", serverId);
-            P.Add(ps, "kind", (short)kind);
-            P.Add(ps, "kind_cancelled", (short)JobEventKind.Cancelled);
-            P.AddNullable(ps, "message", message, NpgsqlDbType.Text);
-            P.AddNullable(ps, "exception", exception, NpgsqlDbType.Text);
-            bindExtra(ps);
-        }, async (r, c) =>
-        {
-            if (!await r.ReadAsync(c))
-                return (FailOutcome.LeaseLost, 0L);
-            var outcome = r.GetInt16(0) == (short)JobEventKind.Cancelled && kind != JobEventKind.Cancelled
-                ? FailOutcome.Cancelled
-                : normalOutcome;
-            return (outcome, r.GetInt64(1));
-        }, ct);
+        QueryAndSignalAsync(
+            sql,
+            (JobId: jobId, LeaseId: leaseId, ServerId: serverId, Kind: kind, Message: message, Exception: exception,
+                Delay: delay, StateCode: stateCode, NormalOutcome: normalOutcome),
+            static (ps, s) =>
+            {
+                P.Add(ps, "id", s.JobId);
+                P.Add(ps, "lease_id", s.LeaseId);
+                P.Add(ps, "server", s.ServerId);
+                P.Add(ps, "kind", (short)s.Kind);
+                P.Add(ps, "kind_cancelled", (short)JobEventKind.Cancelled);
+                P.AddNullable(ps, "message", s.Message, NpgsqlDbType.Text);
+                P.AddNullable(ps, "exception", s.Exception, NpgsqlDbType.Text);
+                if (s.Delay is { } d)
+                {
+                    P.Add(ps, "delay", d);
+                }
+
+                if (s.StateCode is { } st)
+                {
+                    P.Add(ps, "state", st);
+                }
+            },
+            static async (r, s, c) =>
+            {
+                if (!await r.ReadAsync(c))
+                {
+                    return (FailOutcome.LeaseLost, 0L);
+                }
+
+                var outcome = r.GetInt16(0) == (short)JobEventKind.Cancelled && s.Kind != JobEventKind.Cancelled
+                    ? FailOutcome.Cancelled
+                    : s.NormalOutcome;
+                return (outcome, r.GetInt64(1));
+            },
+            ct,
+            CommandBehavior.SingleRow);
 }

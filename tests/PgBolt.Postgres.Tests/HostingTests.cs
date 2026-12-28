@@ -50,7 +50,7 @@ public abstract class HostingTests(PostgresFixture pg, ConnectionMode mode) : IA
         foreach (var hosted in sp.GetServices<IHostedService>())
             await hosted.StartAsync(Ct);
 
-        Assert.Equal(8L, await PartitionCountAsync()); // сегодня + 7
+        Assert.Equal(9L, await PartitionCountAsync()); // yesterday + today + 7
         Assert.True(sp.GetRequiredService<JobRegistry>().TryGet("hosting.job", out _));
         var r = await sp.GetRequiredService<IJobClient>().EnqueueAsync(new HostingArgs(1), ct: Ct);
         Assert.True(r.Created);
@@ -134,7 +134,7 @@ public abstract class HostingTests(PostgresFixture pg, ConnectionMode mode) : IA
 
         await sp.GetRequiredService<IPgBoltMaintenance>().EnsurePartitionsAsync(ct: Ct);
 
-        Assert.Equal(4L, await PartitionCountAsync());
+        Assert.Equal(5L, await PartitionCountAsync()); // yesterday + today + 3
     }
 
     [Fact]
@@ -154,7 +154,7 @@ public abstract class HostingTests(PostgresFixture pg, ConnectionMode mode) : IA
         }
 
         await initializer.BackgroundRetry!.WaitAsync(TimeSpan.FromSeconds(15), Ct);
-        Assert.Equal(4L, await PartitionCountAsync());
+        Assert.Equal(5L, await PartitionCountAsync()); // yesterday + today + 3
         await initializer.StopAsync(Ct);
     }
 
@@ -240,7 +240,7 @@ public abstract class HostingTests(PostgresFixture pg, ConnectionMode mode) : IA
 
         Assert.Equal(PgBolt.Postgres.Schema.PgBoltMigrations.LatestVersion,
             await new PgBolt.Postgres.Schema.MigrationRunner(_db.Admin, _db.Schema).GetCurrentVersionAsync(Ct));
-        Assert.Equal(2L, await PartitionCountAsync());
+        Assert.Equal(3L, await PartitionCountAsync()); // yesterday + today + 1
     }
 
     [Fact]
@@ -254,15 +254,16 @@ public abstract class HostingTests(PostgresFixture pg, ConnectionMode mode) : IA
         var result = await sp.GetRequiredService<IPgBoltMaintenance>().EnsurePartitionsAsync(1, Ct);
 
         Assert.False(result.TimedOut);
-        Assert.Equal(2L, await PartitionCountAsync());
+        Assert.Equal(3L, await PartitionCountAsync()); // yesterday + today + 1
     }
 
     [Theory]
     [InlineData(true, null, true)]
     [InlineData(true, 1, true)]
     [InlineData(true, 2, true)]
-    [InlineData(true, 3, false)]
+    [InlineData(true, 3, true)]
     [InlineData(true, 4, false)]
+    [InlineData(true, 5, false)]
     [InlineData(false, null, false)]
     [InlineData(false, 1, false)]
     public void Needs_migration_only_for_missing_or_older_schema(bool autoMigrate, int? version, bool expected) =>

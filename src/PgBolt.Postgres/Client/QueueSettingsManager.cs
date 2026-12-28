@@ -15,12 +15,12 @@ internal sealed class QueueSettingsManager(PgBoltStore store, QueueSettingsReadC
         cache.GetAsync(store.ListQueueSettingsAsync, ct);
 
     // Без кэша — одна строка, не вся таблица.
-    public async ValueTask<QueueSettings?> GetAsync(string queue, CancellationToken ct = default)
+    public ValueTask<QueueSettings?> GetAsync(string queue, CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(queue);
-        if (!cache.Enabled)
-            return await store.GetQueueSettingsAsync(queue, ct);
-        return (await ListAsync(ct)).FirstOrDefault(s => s.Queue == queue);
+        return cache.Enabled
+            ? cache.GetQueueAsync(queue, store.ListQueueSettingsAsync, ct)
+            : new(store.GetQueueSettingsAsync(queue, ct));
     }
 
     public async ValueTask SetConcurrencyOverrideAsync(string queue, int? maxConcurrency, string? updatedBy = null, CancellationToken ct = default)

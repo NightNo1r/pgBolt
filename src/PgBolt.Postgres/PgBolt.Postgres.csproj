@@ -1,14 +1,17 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <RootNamespace>PgBolt.Postgres</RootNamespace>
-    <Description>PostgreSQL job storage, migrations and producer API for PgBolt.</Description>
     <IsAotCompatible>true</IsAotCompatible>
+    <PackageId>PgBolt.Postgres</PackageId>
+    <Description>PostgreSQL storage, job client, workflows, recurring scheduler and schema migrations for PgBolt.</Description>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Npgsql" />
     <PackageReference Include="Cronos" />
     <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" />
     <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
+    <PackageReference Include="Microsoft.Extensions.Diagnostics.HealthChecks.Abstractions" />
+    <PackageReference Include="Microsoft.Extensions.Diagnostics.HealthChecks" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\PgBolt.Abstractions\PgBolt.Abstractions.csproj" />

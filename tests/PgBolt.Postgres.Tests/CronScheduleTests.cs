@@ -11,17 +11,37 @@ public sealed class CronScheduleTests
     [Theory]
     [InlineData("0 3 * * *", CronFormat.Standard)]
     [InlineData("  */15 * * * *  ", CronFormat.Standard)]
+    [InlineData("\t0\t\t3   * * *\n", CronFormat.Standard)]
     [InlineData("0 0 3 * * *", CronFormat.IncludeSeconds)]
+    [InlineData("  0\t0   3 *  * *\t", CronFormat.IncludeSeconds)]
     [InlineData("@daily", CronFormat.Standard)]
+    [InlineData("  @hourly  ", CronFormat.Standard)]
     [InlineData("@every_second", CronFormat.Standard)]
     public void Format_is_chosen_by_field_count_or_macro(string cron, CronFormat expected) =>
         Assert.Equal(expected, CronSchedule.FormatOf(cron));
 
     [Theory]
-    [InlineData("* * * *")]
-    [InlineData("0 0 0 * * * *")]
-    public void Wrong_field_count_is_format_error(string cron) =>
-        Assert.ThrowsAny<FormatException>(() => CronSchedule.Parse(cron, "UTC"));
+    [InlineData("", 0)]
+    [InlineData("   \t\n  ", 0)]
+    [InlineData("*", 1)]
+    [InlineData("* * * *", 4)]
+    [InlineData("0 0 0 * * * *", 7)]
+    public void Wrong_field_count_is_format_error(string cron, int expectedCount)
+    {
+        var ex = Assert.ThrowsAny<FormatException>(() => CronSchedule.Parse(cron, "UTC"));
+        Assert.Contains($"has {expectedCount} fields", ex.Message);
+    }
+
+    [Fact]
+    public void Parse_caches_identical_cron_and_timezone()
+    {
+        var first = CronSchedule.Parse("*/5 * * * *", "UTC");
+        var second = CronSchedule.Parse("*/5 * * * *", "UTC");
+        var otherZone = CronSchedule.Parse("*/5 * * * *", "Europe/Moscow");
+
+        Assert.Same(first, second);
+        Assert.NotSame(first, otherZone);
+    }
 
     [Fact]
     public void Macros_parse_and_fire()

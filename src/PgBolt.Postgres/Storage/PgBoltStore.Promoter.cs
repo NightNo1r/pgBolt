@@ -28,12 +28,17 @@ public sealed partial class PgBoltStore
         var total = 0;
         while (true)
         {
-            // Число изменённых строк определяет повтор, имена нужны только для пробуждения очередей.
-            var (promoted, names) = await QueryAsync(PromoteSql, ps => P.Add(ps, "batch", batchSize), static async (r, c) =>
-            {
-                await r.ReadAsync(c);
-                return (r.GetInt32(0), r.GetFieldValue<string[]>(1));
-            }, ct);
+            // Row count determines whether to loop; queue names are used only to wake dispatchers.
+            var (promoted, names) = await QueryAsync(
+                PromoteSql,
+                batchSize,
+                static (ps, size) => P.Add(ps, "batch", size),
+                static async (r, _, c) =>
+                {
+                    await r.ReadAsync(c);
+                    return (r.GetInt32(0), r.GetFieldValue<string[]>(1));
+                },
+                ct);
             total += promoted;
             queues.UnionWith(names);
             if (promoted < batchSize)

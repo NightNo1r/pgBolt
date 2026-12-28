@@ -11,7 +11,7 @@ namespace PgBolt.Postgres.Client.Workflows;
 /// through PgBoltStore.SubmitWorkflowAsync.
 /// </summary>
 internal sealed class WorkflowBuilder(PgBoltStore store, JobTypesCache jobTypes, IWakeupSignal wakeup, NpgsqlTransaction? transaction,
-    PgBoltInstrumentation instrumentation, PgBoltClientMetrics metrics) : IWorkflow
+    PgBoltInstrumentation instrumentation, PgBoltClientMetrics metrics, PgBoltOptions? pgBoltOptions = null) : IWorkflow
 {
     private readonly List<JobNode> _jobs = [];
     private readonly List<BatchNode> _batches = [];
@@ -108,6 +108,8 @@ internal sealed class WorkflowBuilder(PgBoltStore store, JobTypesCache jobTypes,
     {
         EnsureCondition(condition);
         ValidateOptions(scope, parent, options);
+        if (pgBoltOptions?.MaxArgsBytes is { } maxBytes && System.Text.Encoding.UTF8.GetByteCount(argsJson) > maxBytes)
+            throw new ArgumentException($"Job arguments exceed MaxArgsBytes ({maxBytes} bytes).");
         var node = new JobNode(Guid.CreateVersion7(), scope, parent, condition, descriptor, jobName, argsJson, options);
         Attach(node, parent);
         _jobs.Add(node);
@@ -159,7 +161,7 @@ internal sealed class WorkflowBuilder(PgBoltStore store, JobTypesCache jobTypes,
         if (scope.Batch is not null)
             throw new ArgumentException("StepOptions.UniqueKey is not allowed for batch members: a conflict would change the batch total.",
                 nameof(options));
-        ReservedUniqueKeys.EnsureUserKeys([key]);
+        ReservedUniqueKeys.EnsureUserKey(key);
         if (!_uniqueKeys.Add(key))
             throw new ArgumentException($"Unique key '{key}' is used by more than one step of the workflow.", nameof(options));
     }
@@ -189,19 +191,98 @@ internal sealed class WorkflowBuilder(PgBoltStore store, JobTypesCache jobTypes,
             if (transaction is not null)
                 await PgBoltJobClient.EnsureReadCommittedAsync(transaction, ct);
 
-            var (plan, readyQueues) = WorkflowPlanner.Build(_batches, _jobs, _external, dynamic, span.TraceParent);
-            if (plan.Jobs is [var first, ..] && plan.Jobs.All(j => j.Queue == first.Queue))
-                span.SetQueue(first.Queue);
+            if (pgBoltOptions?.MaxWorkflowNodes is { } maxNodes && _jobs.Count + _batches.Count > maxNodes)
+                throw new ArgumentException($"Workflow exceeds MaxWorkflowNodes ({maxNodes}).");
+            if (pgBoltOptions?.MaxWorkflowDepth is { } maxDepth)
+                ValidateMaxDepth(maxDepth);
+
+            var (plan, readyQueues) = WorkflowPlanner.Build(_batches, _jobs, _external, dynamic,
+                span.TraceParent, span.TraceState, span.Baggage);
+            if (plan.Jobs.Count > 0)
+            {
+                var firstQueue = plan.Jobs[0].Queue;
+                var sameQueue = true;
+                for (var i = 1; i < plan.Jobs.Count; i++)
+                {
+                    if (plan.Jobs[i].Queue != firstQueue)
+                    {
+                        sameQueue = false;
+                        break;
+                    }
+                }
+                if (sameQueue)
+                    span.SetQueue(firstQueue);
+            }
             await store.SubmitWorkflowAsync(plan, transaction, ct);
-            foreach (var g in plan.Jobs.GroupBy(j => (j.Queue, j.Type)))
-                metrics.Enqueued(g.Key.Queue, g.Key.Type, EnqueueResults.Created, g.Sum(j => j.Ids.Length));
+            if (plan.Jobs.Count == 1)
+            {
+                var single = plan.Jobs[0];
+                metrics.Enqueued(single.Queue, single.Type, EnqueueResults.Created, single.Ids.Length);
+            }
+            else if (plan.Jobs.Count > 1)
+            {
+                var counts = new Dictionary<(string Queue, string Type), int>(plan.Jobs.Count);
+                for (var i = 0; i < plan.Jobs.Count; i++)
+                {
+                    var group = plan.Jobs[i];
+                    var key = (group.Queue, group.Type);
+                    counts[key] = counts.GetValueOrDefault(key) + group.Ids.Length;
+                }
+                foreach (var ((queue, type), count) in counts)
+                    metrics.Enqueued(queue, type, EnqueueResults.Created, count);
+            }
             if (transaction is null)
                 foreach (var queue in readyQueues)
-                    wakeup.Signal(queue);   // только после своего коммита; сигналы для resolver'а store шлёт сам (синтетические)
+                    wakeup.Signal(queue);
 
-            return new WorkflowResult([.. _jobs.Select(j => new JobId(j.Id))], [.. _batches.Select(b => new BatchId(b.Id))]);
+            var jobIds = new JobId[_jobs.Count];
+            for (var i = 0; i < _jobs.Count; i++)
+                jobIds[i] = new JobId(_jobs[i].Id);
+            var batchIds = new BatchId[_batches.Count];
+            for (var i = 0; i < _batches.Count; i++)
+                batchIds[i] = new BatchId(_batches[i].Id);
+            return new WorkflowResult(jobIds, batchIds);
         }
         catch (Exception e) { span.Fail(e); throw; }
+    }
+
+    private void ValidateMaxDepth(int maxDepth)
+    {
+        var memo = new Dictionary<Guid, int>(_jobs.Count + _batches.Count);
+        foreach (var j in _jobs)
+        {
+            if (Depth(j, memo) > maxDepth)
+            {
+                throw new ArgumentException($"Workflow exceeds MaxWorkflowDepth ({maxDepth}).");
+            }
+        }
+
+        foreach (var b in _batches)
+        {
+            if (Depth(b, memo) > maxDepth)
+            {
+                throw new ArgumentException($"Workflow exceeds MaxWorkflowDepth ({maxDepth}).");
+            }
+        }
+
+        static int Depth(WorkflowNode node, Dictionary<Guid, int> memo)
+        {
+            if (memo.TryGetValue(node.Id, out var cached))
+            {
+                return cached;
+            }
+
+            WorkflowNode? parent = node switch
+            {
+                JobNode j => j.Parent ?? j.Scope.Batch,
+                BatchNode b => b.Parent ?? b.Scope.Batch,
+                _ => null,
+            };
+
+            var depth = parent is null ? 1 : 1 + Depth(parent, memo);
+            memo[node.Id] = depth;
+            return depth;
+        }
     }
 }
 

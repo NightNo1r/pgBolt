@@ -14,40 +14,99 @@ internal static class WorkflowPlanner
 
     private sealed record JobRow(Guid Id, string Type, string Queue, short Priority, int MaxAttempts, int[]? RetryDelays,
         string ArgsJson, DateTime? RunAtUtc, TimeSpan Delay, string? UniqueKey, Guid? ParentId, short? Continuation, bool Notify,
-        Guid? BatchId);
+        Guid? BatchId, string? HeadersJson);
+
+    private readonly record struct GroupKey(string Type, string Queue, short Priority, int MaxAttempts, RetryDelaysKey Retry, TimeSpan Delay);
 
     public static (WorkflowPlan Plan, IReadOnlyCollection<string> ReadyQueues) Build(IReadOnlyList<BatchNode> batches,
         IReadOnlyList<JobNode> jobs, IReadOnlyList<ExternalNode> external, IReadOnlyDictionary<string, JobDescriptor> dynamic,
-        string? traceParent)
+        string? traceParent, string? traceState = null, string? baggage = null)
     {
-        var batchRows = batches
-            .Select(b => new WorkflowBatchRow(b.Id, b.Scope.Batch?.Id, b.Parent?.Id,
-                b.Parent is { } p ? WorkflowCodes.Code(b.Condition, p.IsBatch) : null,
-                b.Awaiting ? WorkflowCodes.BatchAwaiting : WorkflowCodes.BatchActive, b.Members))
-            .ToList();
-
-        var rows = jobs.Select(j => Row(j, dynamic)).ToList();
-        var groups = new List<EnqueueBatch>();
-        foreach (var g in rows.GroupBy(r => (r.Type, r.Queue, r.Priority, r.MaxAttempts,
-                     Retry: r.RetryDelays is { } d ? string.Join(',', d) : "-", r.Delay)))
+        var batchRows = new List<WorkflowBatchRow>(batches.Count);
+        for (var i = 0; i < batches.Count; i++)
         {
-            foreach (var chunk in g.Chunk(MaxRowsPerCommand))
+            var b = batches[i];
+            batchRows.Add(new WorkflowBatchRow(b.Id, b.Scope.Batch?.Id, b.Parent?.Id,
+                b.Parent is { } p ? WorkflowCodes.Code(b.Condition, p.IsBatch) : null,
+                b.Awaiting ? WorkflowCodes.BatchAwaiting : WorkflowCodes.BatchActive, b.Members));
+        }
+
+        var buckets = new Dictionary<GroupKey, List<JobRow>>();
+        var ready = new HashSet<string>(StringComparer.Ordinal);
+        for (var i = 0; i < jobs.Count; i++)
+        {
+            var row = Row(jobs[i], dynamic);
+            if (row.Continuation is null && row.RunAtUtc is null && row.Delay == TimeSpan.Zero)
+                ready.Add(row.Queue);
+            var key = new GroupKey(row.Type, row.Queue, row.Priority, row.MaxAttempts, new RetryDelaysKey(row.RetryDelays), row.Delay);
+            if (!buckets.TryGetValue(key, out var list))
             {
-                groups.Add(new EnqueueBatch(g.Key.Type, g.Key.Queue, g.Key.Priority, g.Key.MaxAttempts, chunk[0].RetryDelays, traceParent,
-                    g.Key.Delay, [.. chunk.Select(r => r.Id)], [.. chunk.Select(r => r.ArgsJson)], [.. chunk.Select(r => r.RunAtUtc)],
-                    [.. chunk.Select(r => r.UniqueKey)])
+                list = [];
+                buckets[key] = list;
+            }
+            list.Add(row);
+        }
+
+        var groups = new List<EnqueueBatch>(buckets.Count);
+        foreach (var (key, list) in buckets)
+        {
+            for (var offset = 0; offset < list.Count; offset += MaxRowsPerCommand)
+            {
+                var count = Math.Min(MaxRowsPerCommand, list.Count - offset);
+                var ids = new Guid[count];
+                var args = new string[count];
+                var runAt = new DateTime?[count];
+                var uniqueKeys = new string?[count];
+                var parentIds = new Guid?[count];
+                var continuations = new short?[count];
+                var notify = new bool[count];
+                var batchIds = new Guid?[count];
+                string?[]? headersJson = null;
+                for (var i = 0; i < count; i++)
                 {
-                    ParentIds = [.. chunk.Select(r => r.ParentId)],
-                    Continuations = [.. chunk.Select(r => r.Continuation)],
-                    Notify = [.. chunk.Select(r => r.Notify)],
-                    BatchIds = [.. chunk.Select(r => r.BatchId)],
+                    var r = list[offset + i];
+                    ids[i] = r.Id;
+                    args[i] = r.ArgsJson;
+                    runAt[i] = r.RunAtUtc;
+                    uniqueKeys[i] = r.UniqueKey;
+                    parentIds[i] = r.ParentId;
+                    continuations[i] = r.Continuation;
+                    notify[i] = r.Notify;
+                    batchIds[i] = r.BatchId;
+                    if (r.HeadersJson is not null)
+                    {
+                        headersJson ??= new string?[count];
+                        headersJson[i] = r.HeadersJson;
+                    }
+                }
+
+                groups.Add(new EnqueueBatch(key.Type, key.Queue, key.Priority, key.MaxAttempts, key.Retry.Values, traceParent,
+                    key.Delay, ids, args, runAt, uniqueKeys)
+                {
+                    ParentIds = parentIds,
+                    Continuations = continuations,
+                    Notify = notify,
+                    BatchIds = batchIds,
+                    HeadersJson = headersJson,
+                    TraceState = traceState,
+                    Baggage = baggage,
                 });
             }
         }
 
-        var parents = external.Select(e => new WorkflowParent(e.Id, e.IsBatch)).Distinct().OrderBy(p => p.Id).ToList();
-        var ready = rows.Where(r => r.Continuation is null && r.RunAtUtc is null && r.Delay == TimeSpan.Zero)
-            .Select(r => r.Queue).ToHashSet(StringComparer.Ordinal);
+        var parents = new List<WorkflowParent>(external.Count);
+        if (external.Count > 0)
+        {
+            var seen = new HashSet<WorkflowParent>(external.Count);
+            for (var i = 0; i < external.Count; i++)
+            {
+                var p = new WorkflowParent(external[i].Id, external[i].IsBatch);
+                if (seen.Add(p))
+                    parents.Add(p);
+            }
+            parents.Sort(static (a, b) => a.Id.CompareTo(b.Id));
+        }
+
         return (new WorkflowPlan(batchRows, groups, parents), ready);
     }
 
@@ -60,9 +119,38 @@ internal static class WorkflowPlanner
             ? WorkflowCodes.Code(job.Condition, parent.IsBatch)
             : activation ? WorkflowCodes.Activation : (short?)null;
         var parentId = job.Parent?.Id ?? (activation ? job.Scope.Batch!.Id : (Guid?)null);
+        int[]? retryDelays = d.RetryDelaysSeconds;
+        if (o?.RetryDelays is { } delays)
+        {
+            retryDelays = new int[delays.Count];
+            for (var i = 0; i < delays.Count; i++)
+                retryDelays[i] = EnqueueOptionsResolver.ToSeconds(delays[i]);
+        }
         return new JobRow(job.Id, d.Name, o?.Queue ?? d.Queue, o?.Priority ?? d.Priority, o?.MaxAttempts ?? d.MaxAttempts,
-            o?.RetryDelays is { } delays ? [.. delays.Select(EnqueueOptionsResolver.ToSeconds)] : d.RetryDelaysSeconds, job.ArgsJson,
-            o?.RunAt?.UtcDateTime, o?.Delay ?? TimeSpan.Zero, o?.UniqueKey, parentId, continuation,
-            Notify: job.Scope.Batch is not null || job.HasChildren, job.Scope.Batch?.Id);
+            retryDelays, job.ArgsJson, o?.RunAt?.UtcDateTime, o?.Delay ?? TimeSpan.Zero, o?.UniqueKey, parentId, continuation,
+            Notify: job.Scope.Batch is not null || job.HasChildren, job.Scope.Batch?.Id,
+            HeadersJson: SerializeHeaders(o?.Headers));
+    }
+
+    internal static string? SerializeHeaders(IReadOnlyDictionary<string, string>? headers)
+    {
+        if (headers is null || headers.Count == 0)
+        {
+            return null;
+        }
+
+        using var buffer = new MemoryStream();
+        using (var writer = new System.Text.Json.Utf8JsonWriter(buffer))
+        {
+            writer.WriteStartObject();
+            foreach (var (k, v) in headers)
+            {
+                writer.WriteString(k, v);
+            }
+
+            writer.WriteEndObject();
+        }
+
+        return System.Text.Encoding.UTF8.GetString(buffer.GetBuffer(), 0, (int)buffer.Length);
     }
 }
