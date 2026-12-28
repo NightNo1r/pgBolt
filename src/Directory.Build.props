@@ -1,8 +1,7 @@
 <Project>
   <Import Project="../Directory.Build.props" />
   <PropertyGroup>
-    <!-- Ship IntelliSense comments alongside library assemblies, including partially documented APIs. -->
+    <!-- Ship IntelliSense comments alongside library assemblies and enforce full XML docs. -->
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
-    <NoWarn>$(NoWarn);CS1591</NoWarn>
   </PropertyGroup>
 </Project>

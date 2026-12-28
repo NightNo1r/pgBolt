@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="$(RepoRoot)eng/UsePgBoltGenerator.props" />
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <PublishAot>true</PublishAot>
+    <InvariantGlobalization>false</InvariantGlobalization>
+    <IsPackable>false</IsPackable>
+    <RootNamespace>PgBolt.AotSmoke</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- SDK 10.0.301 selects Microsoft.DotNet.ILCompiler 10.0.9 for PublishAot; suppress only this advisory in the smoke app. -->
+    <NuGetAuditSuppress Include="https://github.com/advisories/GHSA-p3jp-9v83-76w9" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.Hosting" />
+    <PackageReference Include="OpenTelemetry" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\src\PgBolt.Abstractions\PgBolt.Abstractions.csproj" />
+    <ProjectReference Include="..\..\..\src\PgBolt.Postgres\PgBolt.Postgres.csproj" />
+    <ProjectReference Include="..\..\..\src\PgBolt.Server\PgBolt.Server.csproj" />
+    <ProjectReference Include="..\..\..\src\PgBolt.OpenTelemetry\PgBolt.OpenTelemetry.csproj" />
+  </ItemGroup>
+</Project>
