@@ -63,7 +63,8 @@ public static class PgBoltServerServiceCollectionExtensions
                 sp.GetRequiredService<PgBoltProcessingService>(),
                 sp.GetRequiredService<PgBoltMetrics>(),
                 sp.GetRequiredService<ClusterQueueStats>(),
-                sp.GetRequiredService<PgBoltProcessingOptions>()));
+                sp.GetRequiredService<PgBoltProcessingOptions>(),
+                sp.GetRequiredService<PgBoltOptions>()));
         }
         return services;
     }

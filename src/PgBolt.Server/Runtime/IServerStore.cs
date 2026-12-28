@@ -26,6 +26,7 @@ internal interface IServerStore
     Task<int> SweepExpiredLeasesAsync(int batchSize, CancellationToken ct);
     Task<int> SweepExpiredLeasesAsync(int batchSize, TimeSpan retryDelay, CancellationToken ct) =>
         SweepExpiredLeasesAsync(batchSize, ct);
+    Task<int> CancelExpiredBatchesAsync(int limit, CancellationToken ct) => Task.FromResult(0);
     Task<IReadOnlyList<string>> PublishJobTypesAsync(IReadOnlyList<JobTypeRecord> types, string publishedBy, CancellationToken ct);
     Task<IReadOnlyList<string>> GetJobTypeNamesByQueuesAsync(IReadOnlyList<string> queues, CancellationToken ct);
     Task<IReadOnlyList<QueueDefaultConflict>> SyncQueueDefaultsAsync(IReadOnlyList<QueueDefault> defaults, string publishedBy, CancellationToken ct);

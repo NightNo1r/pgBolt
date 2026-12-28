@@ -103,9 +103,19 @@ internal sealed partial class JobRunner
                     : default;
 
                 var timeout = TimeoutOf(registration.Descriptor);
-                using var timeoutTimer = timeout is { } t
-                    ? _clock.Time.CreateTimer(static s => ((Execution)s!).Cancel(CancelReason.Timeout), execution, t, Timeout.InfiniteTimeSpan)
-                    : null;
+                ITimer? timeoutTimer = null;
+                var usingKeeperTimeout = false;
+                if (timeout is { } t)
+                {
+                    if (execution.TrySetTimeout(_clock.Add(_clock.Now, t)))
+                    {
+                        usingKeeperTimeout = true;
+                    }
+                    else
+                    {
+                        timeoutTimer = _clock.Time.CreateTimer(static s => ((Execution)s!).Cancel(CancelReason.Timeout), execution, t, Timeout.InfiniteTimeSpan);
+                    }
+                }
 
                 try
                 {
@@ -139,6 +149,14 @@ internal sealed partial class JobRunner
                 catch (Exception e)
                 {
                     error = e;
+                }
+                finally
+                {
+                    timeoutTimer?.Dispose();
+                    if (usingKeeperTimeout)
+                    {
+                        execution.ClearTimeout();
+                    }
                 }
                 // Capture reason and duration before classification so user RetryPolicy time is excluded from attempt
                 // duration and late cancellations do not alter the classified reason.
@@ -309,19 +327,32 @@ internal sealed partial class JobRunner
 
     private static void ApplyBaggage(Activity span, string baggage)
     {
-        foreach (var part in baggage.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        var text = baggage.AsSpan();
+        foreach (var range in text.Split(','))
         {
+            var part = text[range].Trim();
+            if (part.IsEmpty)
+            {
+                continue;
+            }
             var eq = part.IndexOf('=');
             if (eq <= 0)
             {
                 continue;
             }
-            var key = part[..eq].Trim();
+            var keySpan = part[..eq].Trim();
+            if (keySpan.IsEmpty)
+            {
+                continue;
+            }
             var valuePart = part[(eq + 1)..];
             var semi = valuePart.IndexOf(';');
-            var rawValue = (semi >= 0 ? valuePart[..semi] : valuePart).Trim();
-            if (key.Length == 0)
+            var rawValueSpan = (semi >= 0 ? valuePart[..semi] : valuePart).Trim();
+            var key = keySpan.ToString();
+            var rawValue = rawValueSpan.ToString();
+            if (rawValueSpan.IndexOf('%') < 0)
             {
+                span.AddBaggage(key, rawValue);
                 continue;
             }
             try
@@ -341,25 +372,30 @@ internal sealed partial class JobRunner
         var job = execution.Job;
         try
         {
+            var loggedError = _redactor is not null && error is not null
+                ? new RedactedException(
+                    OutcomeClassifier.RedactSafe(_redactor, job.Type, error.Message),
+                    OutcomeClassifier.RedactSafe(_redactor, job.Type, error.ToString()))
+                : error;
             switch (outcome)
             {
                 case JobOutcome.Ack:
                     Log.JobSucceeded(_jobLogger, job.Id, (long)duration.TotalMilliseconds);
                     break;
                 case JobOutcome.Retry { Kind: JobEventKind.NoExecutor } retry:
-                    Log.JobNoExecutorWillRetry(_jobLogger, error, job.Id, job.Type, retry.Delay);
+                    Log.JobNoExecutorWillRetry(_jobLogger, loggedError, job.Id, job.Type, retry.Delay);
                     break;
                 case JobOutcome.Retry retry:
-                    Log.JobFailedWillRetry(_jobLogger, error, job.Id, job.Attempt, job.MaxAttempts, reason, retry.Delay);
+                    Log.JobFailedWillRetry(_jobLogger, loggedError, job.Id, job.Attempt, job.MaxAttempts, reason, retry.Delay);
                     break;
                 case JobOutcome.Fail { Kind: JobEventKind.NoExecutor }:
-                    Log.JobNoExecutorFailed(_jobLogger, error, job.Id, job.Type);
+                    Log.JobNoExecutorFailed(_jobLogger, loggedError, job.Id, job.Type);
                     break;
                 case JobOutcome.Fail:
-                    Log.JobFailed(_jobLogger, error, job.Id, job.Attempt, job.MaxAttempts, reason);
+                    Log.JobFailed(_jobLogger, loggedError, job.Id, job.Attempt, job.MaxAttempts, reason);
                     break;
                 case JobOutcome.ConfirmCancel:
-                    Log.JobCancelled(_jobLogger, error, job.Id);
+                    Log.JobCancelled(_jobLogger, loggedError, job.Id);
                     break;
                 case JobOutcome.Release release:
                     Log.JobReleased(_jobLogger, job.Id, release.Ran);
@@ -367,6 +403,11 @@ internal sealed partial class JobRunner
             }
         }
         catch (Exception e) { _instrumentation.ReportFailure(e); }
+    }
+
+    private sealed class RedactedException(string message, string details) : Exception(message)
+    {
+        public override string ToString() => details;
     }
 
     /// <summary>

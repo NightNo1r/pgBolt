@@ -29,8 +29,10 @@ internal sealed partial class LeaseKeeper
     private readonly long _lostAfterTicks;
     private readonly CancellationTokenSource _stop = new();
     private readonly Lock _timerLock = new();
+    private IDisposable? _broadcastCancelSub;
     private ITimer? _deadlineTimer;          // guarded by _timerLock
     private long _armedFor = long.MaxValue;  // guarded by _timerLock
+    private bool _stopped;                   // guarded by _timerLock
     private long _lastSuccess;
     private int _lastSnapshotCount;
     private Task _loop = Task.CompletedTask;
@@ -64,6 +66,8 @@ internal sealed partial class LeaseKeeper
     /// <summary>Number of heartbeat loop pauses started so far. Tests can rely on the pause timer being armed.</summary>
     internal int HeartbeatWaits => Volatile.Read(ref _heartbeatWaits);
 
+    internal bool IsRunning => Volatile.Read(ref _started) != 0 && !_stop.IsCancellationRequested;
+
     /// <summary>
     /// True when now ≥ lastSuccess + LeaseDuration − HeartbeatInterval. Before the first success, measures from
     /// <see cref="Start"/>.
@@ -77,7 +81,12 @@ internal sealed partial class LeaseKeeper
     public Execution Register(LeasedJob job, string queue, long validUntil)
     {
         var execution = new Execution(job, queue, validUntil, ExecutionState.Running);
-        if (_cancelSignal is not null)
+        execution.AttachKeeper(this);
+        if (_cancelSignal is InProcessCancelSignal)
+        {
+            EnsureBroadcastCancelSubscribed();
+        }
+        else if (_cancelSignal is not null)
         {
             var subscription = _cancelSignal.Subscribe(job.Id, reason =>
             {
@@ -91,6 +100,33 @@ internal sealed partial class LeaseKeeper
         _table.Add(execution);
         ArmAtMost(DeadlineOf(execution));
         return execution;
+    }
+
+    private void EnsureBroadcastCancelSubscribed()
+    {
+        if (_cancelSignal is not InProcessCancelSignal inProcess || Volatile.Read(ref _broadcastCancelSub) is not null)
+        {
+            return;
+        }
+        lock (_timerLock)
+        {
+            if (_stopped || _broadcastCancelSub is not null)
+            {
+                return;
+            }
+            Volatile.Write(ref _broadcastCancelSub, inProcess.SubscribeAll(OnBroadcastCancel));
+        }
+    }
+
+    private void OnBroadcastCancel(Guid jobId, string? reason)
+    {
+        foreach (var execution in _table.Entries())
+        {
+            if (execution.Job.Id == jobId && execution.Cancel(CancelReason.CancelRequested, reason))
+            {
+                Log.JobCancellationRequested(_logger, execution.Job.Id);
+            }
+        }
     }
 
     /// <summary>
@@ -130,6 +166,7 @@ internal sealed partial class LeaseKeeper
     {
         if (Interlocked.Exchange(ref _started, 1) != 0)
             throw new InvalidOperationException("LeaseKeeper is already started.");
+        EnsureBroadcastCancelSubscribed();
         var startedAt = _clock.Now;
         Volatile.Write(ref _lastSuccess, startedAt);
         lock (_timerLock)
@@ -142,6 +179,14 @@ internal sealed partial class LeaseKeeper
     /// <summary>Stops the heartbeat loop and the deadline timer. Cancels and awaits the current heartbeat request.</summary>
     public async Task StopAsync()
     {
+        IDisposable? broadcastSub;
+        lock (_timerLock)
+        {
+            _stopped = true;
+            broadcastSub = _broadcastCancelSub;
+            Volatile.Write(ref _broadcastCancelSub, null);
+        }
+        broadcastSub?.Dispose();
         if (Volatile.Read(ref _started) == 0)
             return;
         await _stop.CancelAsync();
@@ -170,13 +215,21 @@ internal sealed partial class LeaseKeeper
         var now = _clock.Now;
         foreach (var execution in _table.Entries())
         {
-            if (!IsWatched(execution) || now < DeadlineOf(execution))
+            if (!IsWatched(execution))
             {
                 continue;
             }
-            if (execution.Cancel(CancelReason.HeartbeatLost))
+            if (now >= execution.TimeoutDeadline)
             {
-                Log.LeaseRenewalNotConfirmed(_logger, execution.Job.Id, execution.Lease.LeaseId);
+                execution.Cancel(CancelReason.Timeout);
+                continue;
+            }
+            if (now >= execution.ValidUntil - _intervalTicks)
+            {
+                if (execution.Cancel(CancelReason.HeartbeatLost))
+                {
+                    Log.LeaseRenewalNotConfirmed(_logger, execution.Job.Id, execution.Lease.LeaseId);
+                }
             }
         }
         RearmDeadlineTimer();
@@ -254,15 +307,7 @@ internal sealed partial class LeaseKeeper
             // Fast path: every sent lease was renewed, so no HashSet or lost-lease scan is needed.
             foreach (var row in alive)
             {
-                if (!_table.TryGet(row.LeaseId, out var execution))
-                {
-                    continue;
-                }
-                execution.ExtendValidUntil(renewedUntil);
-                if (row.CancelRequested && execution.Cancel(CancelReason.CancelRequested, row.CancelReason))
-                {
-                    Log.JobCancellationRequested(_logger, execution.Job.Id);
-                }
+                RenewAndCheckCancel(row, renewedUntil);
             }
         }
         else
@@ -271,15 +316,7 @@ internal sealed partial class LeaseKeeper
             foreach (var row in alive)
             {
                 returned.Add(row.LeaseId);
-                if (!_table.TryGet(row.LeaseId, out var execution))
-                {
-                    continue;
-                }
-                execution.ExtendValidUntil(renewedUntil);
-                if (row.CancelRequested && execution.Cancel(CancelReason.CancelRequested, row.CancelReason))
-                {
-                    Log.JobCancellationRequested(_logger, execution.Job.Id);
-                }
+                RenewAndCheckCancel(row, renewedUntil);
             }
 
             // A lease from the snapshot missing from the response is confirmed lost; newer entries are untouched.
@@ -375,12 +412,30 @@ internal sealed partial class LeaseKeeper
     private static bool IsWatched(Execution execution) =>
         execution.State == ExecutionState.Running && execution.FirstReason == CancelReason.None;
 
-    private long DeadlineOf(Execution execution) => execution.ValidUntil - _intervalTicks;
+    private void RenewAndCheckCancel(HeartbeatLease row, long renewedUntil)
+    {
+        if (!_table.TryGet(row.LeaseId, out var execution))
+        {
+            return;
+        }
+        execution.ExtendValidUntil(renewedUntil);
+        if (row.CancelRequested && execution.Cancel(CancelReason.CancelRequested, row.CancelReason))
+        {
+            Log.JobCancellationRequested(_logger, execution.Job.Id);
+        }
+    }
+
+    private long DeadlineOf(Execution execution)
+    {
+        var lease = execution.ValidUntil - _intervalTicks;
+        var timeout = execution.TimeoutDeadline;
+        return timeout < lease ? timeout : lease;
+    }
 
     /// <summary>
     /// Moves the timer to an earlier deadline on registration. Change may fire synchronously; Lock is reentrant.
     /// </summary>
-    private void ArmAtMost(long deadline)
+    internal void ArmAtMost(long deadline)
     {
         lock (_timerLock)
         {

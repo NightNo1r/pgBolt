@@ -22,6 +22,7 @@ internal sealed partial class Dispatcher
     private const int FlagSignaled = 1;
     private const int FlagSlotFreed = 2;
     private const int FlagLeaseFreed = 4;
+    private const int FlagUnknownJobReleased = 8;
 
     private readonly PgBoltServerOptions _options;
     private readonly SlotAllocator _slots;
@@ -115,7 +116,7 @@ internal sealed partial class Dispatcher
         }
         var until = _clock.Add(_clock.Now, pause);
         MaxWrite(ref q.UnknownJobBackoffUntil, until);
-        MaxWrite(ref _nextPolls[q.Index], until);
+        SetFlag(q, FlagUnknownJobReleased);
     }
 
     public void Wake() => _wake.Set();
@@ -235,7 +236,8 @@ internal sealed partial class Dispatcher
                 if (availTokens <= 0)
                 {
                     var refillAt = ComputeRefillAt(beforeFetch, 1.0 - q.Tokens, rate);
-                    Volatile.Write(ref _nextPolls[q.Index], refillAt);
+                    var unknownFloor = Volatile.Read(ref q.UnknownJobBackoffUntil);
+                    Volatile.Write(ref _nextPolls[q.Index], unknownFloor > refillAt ? unknownFloor : refillAt);
                     q.RateLimitedUntil = refillAt;
                     continue;
                 }
@@ -298,7 +300,8 @@ internal sealed partial class Dispatcher
             // An empty probe triggered by a slot release does not push back the scheduled poll.
             if (jobs.Count == 0 && !q.LimitReached && pollBeforeSlot is { } deadline && fetchStartedAt < deadline)
             {
-                Volatile.Write(ref _nextPolls[q.Index], deadline);
+                var unknownFloor = Volatile.Read(ref q.UnknownJobBackoffUntil);
+                Volatile.Write(ref _nextPolls[q.Index], unknownFloor > deadline ? unknownFloor : deadline);
                 continue;
             }
 
@@ -342,7 +345,8 @@ internal sealed partial class Dispatcher
         {
             q.Interval = Min(q.Interval * 2, q.Options.MaxPollInterval);
             var pollAt = _clock.Add(now, q.Interval * (1 + PollJitter * (2 * NextRandom() - 1)));
-            Volatile.Write(ref _nextPolls[q.Index], pollAt);
+            var unknownFloorEmpty = Volatile.Read(ref q.UnknownJobBackoffUntil);
+            Volatile.Write(ref _nextPolls[q.Index], unknownFloorEmpty > pollAt ? unknownFloorEmpty : pollAt);
             return;
         }
         q.Interval = q.Options.MinPollInterval;
@@ -486,6 +490,15 @@ internal sealed partial class Dispatcher
                 // Several slots may be freed in succession before the next fetch.
                 q.PollBeforeSlot ??= Volatile.Read(ref _nextPolls[q.Index]);
                 Volatile.Write(ref _nextPolls[q.Index], floor);
+            }
+            else if ((flags & FlagUnknownJobReleased) != 0)
+            {
+                var current = Volatile.Read(ref _nextPolls[q.Index]);
+                var unknownFloor = Volatile.Read(ref q.UnknownJobBackoffUntil);
+                if (unknownFloor > current)
+                {
+                    Volatile.Write(ref _nextPolls[q.Index], unknownFloor);
+                }
             }
         }
     }

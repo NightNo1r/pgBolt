@@ -32,10 +32,13 @@ internal sealed partial class CompletionSink
     private readonly Lock _lock = new();
     private readonly CancellationTokenSource _abort = new();
     private readonly Queue<Execution> _singleQueue = new();
+    private readonly int _maxConcurrentAckSends;
     private List<Execution> _ackBuffer = [];
     private List<Execution>? _spareAckBuffer;
+    private List<LeaseRef>? _spareLeaseBuffer;
     private ITimer? _ackTimer;
     private int _activeSends;
+    private int _activeAckSends;
     private int _activeSingleSends;
     private int _inFlightAckCount;
     private TaskCompletionSource? _drained;
@@ -56,8 +59,11 @@ internal sealed partial class CompletionSink
         _metrics = metrics;
         _onLeaseFreed = onLeaseFreed;
         _waitingForLease = waitingForLease;
+        _maxConcurrentAckSends = Math.Clamp(options.MaxConcurrentOutcomeSends / 2, 1, 4);
         _retryLogs = new LogThrottle(clock, RetryLogPeriod);
     }
+
+    internal int MaxConcurrentAckSends => _maxConcurrentAckSends;
 
     /// <summary>For tests, counts backoff waits that have started with their timer armed.</summary>
     internal int BackoffWaits => Volatile.Read(ref _backoffWaits);
@@ -229,17 +235,20 @@ internal sealed partial class CompletionSink
 
     private void FlushAckLocked()
     {
-        if (_ackBuffer.Count == 0)
+        if (_ackBuffer.Count == 0 || _activeAckSends >= _maxConcurrentAckSends)
+        {
             return;
+        }
         var batch = _ackBuffer;
         var count = batch.Count;
         _ackBuffer = _spareAckBuffer ?? new List<Execution>(Math.Min(_options.AckBatchSize, 1024));
         _spareAckBuffer = null;
         _ackTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
         _inFlightAckCount += count;
+        _activeAckSends++;
+        _activeSends++;
         ThreadPool.UnsafeQueueUserWorkItem(static s => _ = s.Sink.SendAckBatchAsync(s.Batch, s.Count),
             (Sink: this, Batch: batch, Count: count), preferLocal: false);
-        _activeSends++;
     }
 
     /// <summary>
@@ -277,7 +286,15 @@ internal sealed partial class CompletionSink
         TaskCompletionSource? drained = null;
         lock (_lock)
         {
-            _inFlightAckCount -= ackBatchCount;
+            if (ackBatchCount > 0)
+            {
+                _inFlightAckCount -= ackBatchCount;
+                _activeAckSends--;
+                if (!_stopped && !_abort.IsCancellationRequested && _ackBuffer.Count > 0)
+                {
+                    FlushAckLocked();
+                }
+            }
             if (--_activeSends == 0)
             {
                 drained = _drained;
@@ -315,6 +332,8 @@ internal sealed partial class CompletionSink
 
     private async Task SendAckBatchAsync(List<Execution> batch, int initialCount)
     {
+        List<LeaseRef>? leases = null;
+        var leasesSafeToReuse = true;
         try
         {
             var backoff = MinBackoff;
@@ -328,20 +347,47 @@ internal sealed partial class CompletionSink
                     return;
                 }
                 IReadOnlyList<Guid> ackedIds;
+                Task<IReadOnlyList<Guid>>? ackTask = null;
                 try
                 {
-                    var leases = new LeaseRef[inFlight.Count];
-                    for (var i = 0; i < leases.Length; i++)
+                    if (leases is null)
                     {
-                        leases[i] = inFlight[i].Lease;
+                        lock (_lock)
+                        {
+                            leases = _spareLeaseBuffer;
+                            _spareLeaseBuffer = null;
+                        }
+                        leases ??= new List<LeaseRef>(inFlight.Count);
+                    }
+                    leases.Clear();
+                    if (leases.Capacity < inFlight.Count)
+                    {
+                        leases.Capacity = inFlight.Count;
+                    }
+                    for (var i = 0; i < inFlight.Count; i++)
+                    {
+                        leases.Add(inFlight[i].Lease);
                     }
                     // LIFO: registration is disposed before CancellationTokenSource.
                     using var attempt = new CancellationTokenSource(RemainingBudget(inFlight), _clock.Time);
                     using var abortLink = _abort.Token.UnsafeRegister(static s => ((CancellationTokenSource)s!).Cancel(), attempt);
-                    ackedIds = await _store.AckAsync(_serverId, leases, attempt.Token).WaitAsync(attempt.Token);
+                    leasesSafeToReuse = false;
+                    ackTask = _store.AckAsync(_serverId, leases, attempt.Token);
+                    ackedIds = await ackTask.WaitAsync(attempt.Token);
+                    leasesSafeToReuse = true;
                 }
                 catch (Exception error)
                 {
+                    if (ackTask is { IsCompleted: true } || ackTask is null)
+                    {
+                        leasesSafeToReuse = true;
+                    }
+                    else
+                    {
+                        // Store call may still read the list after WaitAsync timed out; do not reuse it.
+                        leases = null;
+                        leasesSafeToReuse = true;
+                    }
                     if (!_abort.IsCancellationRequested)
                     {
                         _metrics.StorageError(StorageOperations.Ack);
@@ -375,10 +421,7 @@ internal sealed partial class CompletionSink
                         }
                     }
                 }
-                foreach (var execution in inFlight)
-                {
-                    Finish(execution);
-                }
+                FinishAckBatch(inFlight);
                 // Log last: entries are already removed and logger failures must not escape the send task.
                 try
                 {
@@ -401,9 +444,17 @@ internal sealed partial class CompletionSink
         finally
         {
             batch.Clear();
+            if (leases is not null && leasesSafeToReuse)
+            {
+                leases.Clear();
+            }
             lock (_lock)
             {
                 _spareAckBuffer ??= batch;
+                if (leases is not null && leasesSafeToReuse)
+                {
+                    _spareLeaseBuffer ??= leases;
+                }
             }
             SendDone(initialCount);
         }
@@ -565,22 +616,33 @@ internal sealed partial class CompletionSink
     }
 
     /// <summary>
-    /// Moves each entry from OutcomePending to OutcomeInFlight. Skips entries already removed by the heartbeat.
+    /// Moves each entry from OutcomePending to OutcomeInFlight in-place. Skips entries already removed by the heartbeat.
     /// </summary>
     private List<Execution> BeginAttempt(List<Execution> executions)
     {
-        var inFlight = new List<Execution>(executions.Count);
+        var write = 0;
         var now = _clock.Now;
-        foreach (var execution in executions)
+        for (var i = 0; i < executions.Count; i++)
         {
+            var execution = executions[i];
             if (execution.OutcomeFirstAttemptAt == 0)
+            {
                 execution.OutcomeFirstAttemptAt = now;
+            }
             if (execution.TryTransition(ExecutionState.OutcomePending, ExecutionState.OutcomeInFlight))
-                inFlight.Add(execution);
+            {
+                executions[write++] = execution;
+            }
             else
+            {
                 Log.OutcomeNotSentExecutionState(_logger, execution.Job.Id, execution.State);
+            }
         }
-        return inFlight;
+        if (write < executions.Count)
+        {
+            executions.RemoveRange(write, executions.Count - write);
+        }
+        return executions;
     }
 
     private TimeSpan RemainingSingleBudget(Execution execution)
@@ -610,14 +672,67 @@ internal sealed partial class CompletionSink
         if (!execution.TryTransition(ExecutionState.OutcomeInFlight, ExecutionState.Removed))
             return;
         _table.Remove(execution);
+        NotifyLeaseFreed(execution.Queue);
+    }
+
+    /// <summary>Removes all acknowledged entries first, then notifies <c>_onLeaseFreed</c> once per distinct queue.</summary>
+    private void FinishAckBatch(List<Execution> inFlight)
+    {
+        string? singleQueue = null;
+        var hasSingle = false;
+        HashSet<string>? queues = null;
+
+        foreach (var execution in inFlight)
+        {
+            if (!execution.TryTransition(ExecutionState.OutcomeInFlight, ExecutionState.Removed))
+            {
+                continue;
+            }
+            _table.Remove(execution);
+            if (_onLeaseFreed is null)
+            {
+                continue;
+            }
+            if (!hasSingle)
+            {
+                singleQueue = execution.Queue;
+                hasSingle = true;
+            }
+            else if (queues is null && !string.Equals(singleQueue, execution.Queue, StringComparison.Ordinal))
+            {
+                queues = new HashSet<string>(StringComparer.Ordinal) { singleQueue!, execution.Queue };
+            }
+            else
+            {
+                queues?.Add(execution.Queue);
+            }
+        }
+
+        if (_onLeaseFreed is null || !hasSingle)
+        {
+            return;
+        }
+        if (queues is null)
+        {
+            NotifyLeaseFreed(singleQueue!);
+            return;
+        }
+        foreach (var queue in queues)
+        {
+            NotifyLeaseFreed(queue);
+        }
+    }
+
+    private void NotifyLeaseFreed(string queue)
+    {
         try
         {
-            _onLeaseFreed?.Invoke(execution.Queue);
+            _onLeaseFreed?.Invoke(queue);
         }
         catch (Exception e)
         {
             // Outcome already applied: notification failure must not trigger a resend.
-            Log.LeaseFreedNotificationFailed(_logger, e, execution.Queue);
+            Log.LeaseFreedNotificationFailed(_logger, e, queue);
         }
     }
 
@@ -630,19 +745,7 @@ internal sealed partial class CompletionSink
             Abandon(execution, error);
             return false;
         }
-        var budgetLeft = _options.LeaseDuration - elapsed;
-        var delay = backoff < budgetLeft ? backoff : budgetLeft;
-        if (_retryLogs.TryEnter())
-        {
-            Log.OutcomeSendFailedRetrying(_logger, error, 1, delay);
-        }
-        try
-        {
-            var wait = Task.Delay(delay, _clock.Time, _abort.Token);
-            Interlocked.Increment(ref _backoffWaits);
-            await wait;
-        }
-        catch (OperationCanceledException)
+        if (!await WaitForRetryAsync(1, error, backoff, _options.LeaseDuration - elapsed))
         {
             Abandon(execution, error);
             return false;
@@ -653,10 +756,11 @@ internal sealed partial class CompletionSink
     /// <returns>Entries to retry after backoff. An empty collection means sending is complete.</returns>
     private async Task<List<Execution>> AfterFailureAsync(List<Execution> inFlight, Exception error, TimeSpan backoff)
     {
-        var retry = new List<Execution>(inFlight.Count);
+        var write = 0;
         var budgetLeft = TimeSpan.MaxValue;
-        foreach (var execution in inFlight)
+        for (var i = 0; i < inFlight.Count; i++)
         {
+            var execution = inFlight[i];
             execution.TryTransition(ExecutionState.OutcomeInFlight, ExecutionState.OutcomePending);
             var elapsed = _clock.Elapsed(execution.OutcomeFirstAttemptAt);
             if (_abort.IsCancellationRequested || elapsed >= _options.LeaseDuration)
@@ -664,30 +768,50 @@ internal sealed partial class CompletionSink
                 Abandon(execution, error);
                 continue;
             }
-            retry.Add(execution);
-            budgetLeft = budgetLeft < _options.LeaseDuration - elapsed ? budgetLeft : _options.LeaseDuration - elapsed;
+            inFlight[write++] = execution;
+            var left = _options.LeaseDuration - elapsed;
+            if (left < budgetLeft)
+            {
+                budgetLeft = left;
+            }
         }
-        if (retry.Count == 0)
-            return retry;
+        if (write < inFlight.Count)
+        {
+            inFlight.RemoveRange(write, inFlight.Count - write);
+        }
+        if (inFlight.Count == 0)
+        {
+            return inFlight;
+        }
+        if (!await WaitForRetryAsync(inFlight.Count, error, backoff, budgetLeft))
+        {
+            foreach (var execution in inFlight)
+            {
+                Abandon(execution, error);
+            }
+            inFlight.Clear();
+        }
+        return inFlight;
+    }
 
+    private async Task<bool> WaitForRetryAsync(int count, Exception error, TimeSpan backoff, TimeSpan budgetLeft)
+    {
         var delay = backoff < budgetLeft ? backoff : budgetLeft;
         if (_retryLogs.TryEnter())
         {
-            Log.OutcomeSendFailedRetrying(_logger, error, retry.Count, delay);
+            Log.OutcomeSendFailedRetrying(_logger, error, count, delay);
         }
         try
         {
             var wait = Task.Delay(delay, _clock.Time, _abort.Token);
             Interlocked.Increment(ref _backoffWaits);
             await wait;
+            return true;
         }
         catch (OperationCanceledException)
         {
-            foreach (var execution in retry)
-                Abandon(execution, error);
-            return [];
+            return false;
         }
-        return retry;
     }
 
     private void Abandon(Execution execution, Exception error)

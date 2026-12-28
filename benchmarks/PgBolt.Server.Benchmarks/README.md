@@ -4,6 +4,15 @@ This benchmark measures one successful no-op job through `JobRunner.RunAsync`. I
 
 `Subscribed` selects the listeners. `None` runs without listeners. `Activity` attaches an `ActivityListener` to the `PgBolt` source and records every activity. `Meter` attaches a `MeterListener` to this instance's instruments. `Both` attaches both listeners. `GlobalSetup` runs the job once and checks that it returns `Ack` so every measurement exercises the successful path.
 
+Benchmarks included in `JobRunnerBenchmarks`:
+- `RunAsync_success` — baseline no-op job with no filters, no timeout, and no trace context.
+- `RunAsync_unordered_filters` — two scoped unordered `IJobFilter` instances (pooled `FilterCursor`).
+- `RunAsync_ordered_filters` — two scoped `IOrderedJobFilter` instances (pooled `FilterCursor` with in-place insertion sort).
+- `RunAsync_default_timeout_standalone` — `DefaultJobTimeout` via standalone timer fallback (untracked `Execution`).
+- `RunAsync_default_timeout_coalesced` — `DefaultJobTimeout` coalesced onto `LeaseKeeper`'s shared deadline timer.
+- `RunAsync_trace_baggage_links` — `TraceParent`, `Baggage`, and `UseActivityLinks = true`.
+- `LeaseKeeper_register_unregister` — `LeaseKeeper.Register` + `Unregister` using `InProcessCancelSignal` broadcast subscription.
+
 The project sets `IsTestProject=false`, so `dotnet test PgBolt.slnx` skips it. It accesses internal types in `PgBolt.Server` and `PgBolt.Postgres` through `InternalsVisibleTo`.
 
 ## Run

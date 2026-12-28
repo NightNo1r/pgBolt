@@ -481,6 +481,8 @@ public sealed class ProductionResilienceTests
         var processing = new PgBoltProcessingOptions { SweeperRetryDelay = TimeSpan.FromSeconds(30) };
         var maint = new ProcessingMaintenance(store, new FakeWakeup(), processing, stubMaint, new PgBoltOptions(), t.Clock,
             NullLogger.Instance, t.Metrics, t.Cluster, t.Tables);
+        using var serverReg = t.Metrics.RegisterServer("s1",
+            new SlotAllocator(1, new PgBoltServerOptions().Queue("q").Queues), 1, ["q"], () => QueueSettingsSnapshot.Empty);
 
         using var runs = new MetricCollector<long>(t.Inst.Meter, I.MaintenanceRuns);
         using var recurringEvents = new MetricCollector<long>(t.Inst.Meter, I.RecurringEvents);

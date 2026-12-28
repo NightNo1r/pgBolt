@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Diagnostics.HealthChecks;
+using PgBolt.Postgres;
 using PgBolt.Server.Runtime;
 
 namespace PgBolt.Server;
@@ -12,24 +13,31 @@ public sealed class PgBoltWorkerHealthCheck : IHealthCheck
     private readonly PgBoltMetrics _metrics;
     private readonly ClusterQueueStats _cluster;
     private readonly PgBoltProcessingOptions _processingOptions;
+    private readonly int _minHealthyHorizonDays;
 
     internal PgBoltWorkerHealthCheck(
         PgBoltProcessingService service,
         PgBoltMetrics metrics,
         ClusterQueueStats cluster,
-        PgBoltProcessingOptions processingOptions)
+        PgBoltProcessingOptions processingOptions,
+        PgBoltOptions? coreOptions = null)
     {
         _service = service ?? throw new ArgumentNullException(nameof(service));
         _metrics = metrics ?? throw new ArgumentNullException(nameof(metrics));
         _cluster = cluster ?? throw new ArgumentNullException(nameof(cluster));
         _processingOptions = processingOptions ?? throw new ArgumentNullException(nameof(processingOptions));
+        _minHealthyHorizonDays = coreOptions is null
+            ? MinHealthyHorizonDays
+            : Math.Min(MinHealthyHorizonDays, coreOptions.PartitionDaysAhead);
     }
 
     public Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default)
     {
         var servers = _service.Servers;
         var heartbeatLost = false;
+        var dispatcherFaulted = false;
         var ignoredCancellations = 0;
+        var pendingOutcomes = 0;
 
         for (var i = 0; i < servers.Count; i++)
         {
@@ -38,7 +46,12 @@ public sealed class PgBoltWorkerHealthCheck : IHealthCheck
             {
                 heartbeatLost = true;
             }
+            if (server.IsDispatcherFaulted)
+            {
+                dispatcherFaulted = true;
+            }
             ignoredCancellations += server.IgnoredCancellationsCount;
+            pendingOutcomes += server.PendingOutcomes;
         }
 
         var todayMissing = _metrics.TodayPartitionsMissing;
@@ -48,8 +61,10 @@ public sealed class PgBoltWorkerHealthCheck : IHealthCheck
         {
             ["servers"] = servers.Count,
             ["heartbeat_lost"] = heartbeatLost,
+            ["dispatcher_faulted"] = dispatcherFaulted,
             ["today_partitions_missing"] = todayMissing,
             ["ignored_cancellations"] = ignoredCancellations,
+            ["pending_outcomes"] = pendingOutcomes,
         };
         if (horizonDays is { } h)
         {
@@ -66,6 +81,11 @@ public sealed class PgBoltWorkerHealthCheck : IHealthCheck
             return Task.FromResult(HealthCheckResult.Unhealthy("PgBolt processing service is not running.", data: data));
         }
 
+        if (dispatcherFaulted)
+        {
+            return Task.FromResult(HealthCheckResult.Unhealthy("One or more PgBolt server dispatchers have faulted.", data: data));
+        }
+
         if (heartbeatLost)
         {
             return Task.FromResult(HealthCheckResult.Unhealthy("One or more PgBolt servers have lost heartbeat.", data: data));
@@ -76,14 +96,26 @@ public sealed class PgBoltWorkerHealthCheck : IHealthCheck
             return Task.FromResult(HealthCheckResult.Unhealthy("Today's PgBolt partitions are missing.", data: data));
         }
 
-        if (horizonDays is { } days && days < MinHealthyHorizonDays)
+        if (horizonDays is { } days && days < _minHealthyHorizonDays)
         {
             return Task.FromResult(HealthCheckResult.Degraded($"PgBolt partition horizon is low ({days} day(s)).", data: data));
         }
 
-        if (servers.Count > 0 && _processingOptions.RunMaintenance && !_cluster.TryGetFresh(out _))
+        if (ignoredCancellations > 0)
         {
-            return Task.FromResult(HealthCheckResult.Degraded("PgBolt cluster queue stats are stale.", data: data));
+            return Task.FromResult(HealthCheckResult.Degraded(
+                $"One or more PgBolt jobs ({ignoredCancellations}) are ignoring cancellation.", data: data));
+        }
+
+        if (servers.Count > 0 && !_cluster.TryGetFresh(out _))
+        {
+            // Allow startup grace before the first snapshot arrives so fresh pods are not reported Degraded.
+            var inStartupGrace = !_cluster.HasSnapshot
+                && _service.IsInStartupGrace(_processingOptions.StatsSnapshotInterval * 2);
+            if (!inStartupGrace)
+            {
+                return Task.FromResult(HealthCheckResult.Degraded("PgBolt cluster queue stats are stale.", data: data));
+            }
         }
 
         return Task.FromResult(HealthCheckResult.Healthy("PgBolt workers are healthy.", data));

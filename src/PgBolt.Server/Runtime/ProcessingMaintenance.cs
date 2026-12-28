@@ -33,6 +33,7 @@ internal sealed partial class ProcessingMaintenance(IServerStore store, IWakeupS
     internal static readonly TimeSpan MaxErrorBackoff = TimeSpan.FromMinutes(1);
 
     private readonly LogThrottle _statsErrors = new(clock, StatsErrorLogPeriod);
+    private int _statsReadFailed;
 
     private readonly AsyncAutoResetEvent _resolverWake = new();
     private IDisposable? _completionSubscription;
@@ -63,7 +64,8 @@ internal sealed partial class ProcessingMaintenance(IServerStore store, IWakeupS
             loops.Add(Task.Run(() => LoopAsync("resolver", ResolveOnceAsync, options.ResolverInterval, _resolverWake,
                 ResolveOnTimerAsync, recordRun: true)));
         }
-        loops.Add(Task.Run(() => LoopAsync("stats", StatsOnceAsync, options.StatsSnapshotInterval, errorLog: _statsErrors)));
+        loops.Add(Task.Run(() => LoopAsync("stats", StatsOnceAsync, options.StatsSnapshotInterval, errorLog: _statsErrors,
+            hasFailed: () => Interlocked.Exchange(ref _statsReadFailed, 0) != 0)));
         if (options.RunScheduler)
             loops.Add(Task.Run(() => LoopAsync("scheduler", TickOnceAsync, options.SchedulerInterval, recordRun: true)));
         if (recurring is { HasSync: true })
@@ -92,7 +94,10 @@ internal sealed partial class ProcessingMaintenance(IServerStore store, IWakeupS
         return result.Promoted;
     }
 
-    /// <summary>Calls SweepExpiredLeasesAsync(1000, retryDelay) until a batch is smaller than the limit.</summary>
+    /// <summary>
+    /// Calls SweepExpiredLeasesAsync(1000, retryDelay) and CancelExpiredBatchesAsync(1000) until each batch is smaller
+    /// than the limit.
+    /// </summary>
     internal async Task<int> SweepOnceAsync(CancellationToken ct)
     {
         var total = 0;
@@ -101,7 +106,18 @@ internal sealed partial class ProcessingMaintenance(IServerStore store, IWakeupS
             var swept = await store.SweepExpiredLeasesAsync(BatchSize, options.SweeperRetryDelay, ct);
             total += swept;
             if (swept < BatchSize)
+            {
+                break;
+            }
+        }
+        while (true)
+        {
+            var cancelled = await store.CancelExpiredBatchesAsync(BatchSize, ct);
+            total += cancelled;
+            if (cancelled < BatchSize)
+            {
                 return total;
+            }
         }
     }
 
@@ -231,7 +247,14 @@ internal sealed partial class ProcessingMaintenance(IServerStore store, IWakeupS
     {
         var ran = 0;
         if (await RunTaskAsync("partitions", options.PartitionsInterval, EnsurePartitionsAsync, HousekeepingRetryDelay, ct))
+        {
             ran++;
+        }
+        else
+        {
+            // Another pod owns the partitions claim; clear any stale unhealthy state after our retry window.
+            metrics.ClearPartitionsStatusIfMissing(HousekeepingRetryDelay);
+        }
         if (await RunTaskAsync("servers", options.ServersCleanupInterval, RemoveDeadServersAsync, HousekeepingRetryDelay, ct))
             ran++;
         if (await RunTaskAsync("retention", options.RetentionInterval, ApplyRetentionAsync, errorRetryDelay: null, ct))
@@ -259,20 +282,21 @@ internal sealed partial class ProcessingMaintenance(IServerStore store, IWakeupS
         {
             if (!ct.IsCancellationRequested)
             {
-                await PublishQueueStatsAsync(ct);
-                await PublishTableStatsAsync(ct);
+                var queueOk = await PublishQueueStatsAsync(ct);
+                var tableOk = await PublishTableStatsAsync(ct);
+                Interlocked.Exchange(ref _statsReadFailed, !queueOk || !tableOk ? 1 : 0);
             }
         }
         return ran;
     }
 
     /// <summary>A failed read preserves the previous snapshot. Its original timestamp lets it expire and disappear.</summary>
-    private Task PublishQueueStatsAsync(CancellationToken ct) =>
+    private Task<bool> PublishQueueStatsAsync(CancellationToken ct) =>
         ReadStatsAsync("queue", StorageOperations.StatsRead, Log.QueueStatsReadFailed,
             async () => cluster.Publish(await store.ReadQueueStatsAsync(ct)), ct);
 
     /// <summary>A failed read preserves the previous values until they expire and disappear.</summary>
-    private Task PublishTableStatsAsync(CancellationToken ct) =>
+    private Task<bool> PublishTableStatsAsync(CancellationToken ct) =>
         ReadStatsAsync("table", StorageOperations.TableStatsRead, Log.TableStatsReadFailed,
             async () => tables.Update(await store.ReadTableStatsAsync(ct)), ct);
 
@@ -280,12 +304,13 @@ internal sealed partial class ProcessingMaintenance(IServerStore store, IWakeupS
     /// Reads gauge data. Shutdown cancellation propagates <see cref="OperationCanceledException"/> without recording a
     /// metric or log. Other failures record a metric and log at most once per minute.
     /// </summary>
-    private async Task ReadStatsAsync(string what, string operation, Action<ILogger, Exception> logFailure, Func<Task> read,
+    private async Task<bool> ReadStatsAsync(string what, string operation, Action<ILogger, Exception> logFailure, Func<Task> read,
         CancellationToken ct)
     {
         try
         {
             await read();
+            return true;
         }
         catch (Exception e) when (ct.IsCancellationRequested)
         {
@@ -296,6 +321,7 @@ internal sealed partial class ProcessingMaintenance(IServerStore store, IWakeupS
             metrics.StorageError(operation);
             if (_statsErrors.TryEnter())
                 logFailure(logger, e);
+            return false;
         }
     }
 
@@ -394,9 +420,10 @@ internal sealed partial class ProcessingMaintenance(IServerStore store, IWakeupS
     /// </param>
     /// <param name="errorLog">Iteration error log rate limiter. Null logs every error.</param>
     /// <param name="recordRun">When true, records maintenance run count and duration metrics per iteration.</param>
+    /// <param name="hasFailed">Optional check for non-throwing iteration failures that should still trigger backoff.</param>
     private async Task LoopAsync(string name, Func<CancellationToken, Task<int>> once, TimeSpan interval,
         AsyncAutoResetEvent? wake = null, Func<CancellationToken, Task<int>>? onTimer = null, LogThrottle? errorLog = null,
-        bool recordRun = false)
+        bool recordRun = false, Func<bool>? hasFailed = null)
     {
         var ct = _stop.Token;
         var timedOut = false;
@@ -408,7 +435,14 @@ internal sealed partial class ProcessingMaintenance(IServerStore store, IWakeupS
             try
             {
                 await (timedOut && onTimer is not null ? onTimer(ct) : once(ct));
-                consecutiveFailures = 0;
+                if (hasFailed?.Invoke() == true)
+                {
+                    consecutiveFailures++;
+                }
+                else
+                {
+                    consecutiveFailures = 0;
+                }
                 if (recordRun)
                 {
                     metrics.MaintenanceRun(name, MaintenanceResults.Ok, clock.Elapsed(started));

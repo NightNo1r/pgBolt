@@ -20,6 +20,12 @@ internal static partial class RetentionReport
         ArgumentNullException.ThrowIfNull(metrics);
 
         var max = core.RetentionCompactionMaxLiveJobs;
+        var summary = Aggregate(result);
+        Emit(logger, result, core, metrics, max, summary);
+    }
+
+    private static RetentionSummary Aggregate(RetentionResult result)
+    {
         Dictionary<DeferReason, int>? reasonCounts = null;
         var tooManyCount = 0;
         var replicatedCount = 0;
@@ -90,9 +96,26 @@ internal static partial class RetentionReport
             }
         }
 
-        if (reasonCounts is not null)
+        return new RetentionSummary(
+            reasonCounts,
+            tooManyCount,
+            replicatedCount,
+            oldReplicatedCount,
+            oldReplicatedMinDay,
+            deferredLive,
+            oldestDeferredDay,
+            tooManyWarnings,
+            holdTimeouts,
+            lockTimeouts,
+            dropFailures);
+    }
+
+    private static void Emit(ILogger logger, RetentionResult result, PgBoltOptions core, PgBoltMetrics metrics, int max,
+        RetentionSummary summary)
+    {
+        if (summary.ReasonCounts is not null)
         {
-            foreach (var (reason, count) in reasonCounts)
+            foreach (var (reason, count) in summary.ReasonCounts)
             {
                 metrics.RetentionDeferred(reason.ToString(), count);
             }
@@ -105,13 +128,13 @@ internal static partial class RetentionReport
         if (result.DeletedBatches > 0)
             Log.RetentionBatchesDeleted(logger, result.DeletedBatches);
 
-        var pinned = result.Pinned.Count + tooManyCount + replicatedCount;
+        var pinned = result.Pinned.Count + summary.TooManyCount + summary.ReplicatedCount;
         metrics.SetRetentionPartitions(result.AttachedJobsPartitions, pinned);
         if (pinned > 0)
         {
             var compacted = 0;
-            var live = deferredLive;
-            var oldest = oldestDeferredDay;
+            var live = summary.DeferredLive;
+            var oldest = summary.OldestDeferredDay;
             foreach (var p in result.Pinned)
             {
                 if (p.Compacted)
@@ -125,20 +148,20 @@ internal static partial class RetentionReport
                 }
             }
             Log.RetentionPinnedPartitions(logger, pinned, compacted, result.Pinned.Count - compacted,
-                tooManyCount, max, replicatedCount, live, Day(oldest));
+                summary.TooManyCount, max, summary.ReplicatedCount, live, Day(oldest));
         }
 
-        if (tooManyWarnings is not null)
+        if (summary.TooManyWarnings is not null)
         {
-            foreach (var d in tooManyWarnings)
+            foreach (var d in summary.TooManyWarnings)
             {
                 Log.RetentionPartitionTooManyLiveJobs(logger, Day(d.Day), LiveText(d.LiveJobs, max), max, d.OverdueDays);
             }
         }
 
-        if (oldReplicatedCount > 0)
+        if (summary.OldReplicatedCount > 0)
         {
-            Log.RetentionCompactionSkippedReplication(logger, oldReplicatedCount, Day(oldReplicatedMinDay));
+            Log.RetentionCompactionSkippedReplication(logger, summary.OldReplicatedCount, Day(summary.OldReplicatedMinDay));
         }
 
         if (core.JobsRetention is { } retention)
@@ -148,30 +171,43 @@ internal static partial class RetentionReport
                 Log.RetentionTooManyAttachedPartitions(logger, result.AttachedJobsPartitions, normal);
         }
 
-        if (holdTimeouts is not null)
+        if (summary.HoldTimeouts is not null)
         {
-            foreach (var (table, count) in holdTimeouts)
+            foreach (var (table, count) in summary.HoldTimeouts)
             {
                 Log.RetentionHoldTimeout(logger, table, count);
             }
         }
 
-        if (lockTimeouts is not null)
+        if (summary.LockTimeouts is not null)
         {
-            foreach (var (table, (count, overdue)) in lockTimeouts)
+            foreach (var (table, (count, overdue)) in summary.LockTimeouts)
             {
                 Log.RetentionDeferredByLockTimeout(logger, overdue >= 1 ? LogLevel.Warning : LogLevel.Debug, count, table, overdue);
             }
         }
 
-        if (dropFailures is not null)
+        if (summary.DropFailures is not null)
         {
-            foreach (var d in dropFailures)
+            foreach (var d in summary.DropFailures)
             {
                 Log.RetentionRemnantDropFailed(logger, d.Table, Day(d.Day), d.Error);
             }
         }
     }
+
+    private sealed record RetentionSummary(
+        Dictionary<DeferReason, int>? ReasonCounts,
+        int TooManyCount,
+        int ReplicatedCount,
+        int OldReplicatedCount,
+        DateOnly OldReplicatedMinDay,
+        long DeferredLive,
+        DateOnly OldestDeferredDay,
+        List<DeferredPartition>? TooManyWarnings,
+        Dictionary<string, int>? HoldTimeouts,
+        Dictionary<string, (int Count, int MaxOverdue)>? LockTimeouts,
+        List<DeferredPartition>? DropFailures);
 
     private static string Day(DateOnly day) => day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 

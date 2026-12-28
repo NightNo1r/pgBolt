@@ -32,7 +32,9 @@ internal sealed partial class PgBoltServer
     private int _draining;
     private int _dispatcherDone;
     private int _inFlight = 1; // sentinel for Dispatcher; decremented once WaitDispatcherAsync finishes
+    private int _stopInitiated;
     private long _stopStartedAt;
+    private readonly Action<Execution, Exception> _onCancelCallbackFailed;
     private IDisposable? _metricsRegistration;
 
     public PgBoltServer(ServerDefinition definition, IServerStore store, JobRegistry registry, IServiceScopeFactory scopes,
@@ -60,6 +62,7 @@ internal sealed partial class PgBoltServer
             metrics, Name, redactor);
         _dispatcher = dispatcher = new Dispatcher(Options, _slots, new DequeueFetchStrategy(store, Id, Options.LeaseDuration, () => settings.Current), _keeper, _sink,
             wakeup, clock, _logger, StartExecution, metrics);
+        _onCancelCallbackFailed = (_, e) => Log.CancellationCallbackFailed(_logger, e, Name);
     }
 
     public Guid Id { get; }
@@ -70,9 +73,25 @@ internal sealed partial class PgBoltServer
     /// For tests, executions with a recorded cancellation time. These drive warnings about canceled executions that have
     /// not finished.
     /// </summary>
-    internal int CancelledExecutions => _running.Keys.Count(e => e.CancelledAt != 0);
+    internal int CancelledExecutions
+    {
+        get
+        {
+            var count = 0;
+            foreach (var (execution, _) in _running)
+            {
+                if (execution.CancelledAt != 0)
+                {
+                    count++;
+                }
+            }
+            return count;
+        }
+    }
 
     internal bool HeartbeatLost => _keeper.HeartbeatLost;
+
+    internal bool IsDispatcherFaulted => _dispatcher.Completion.IsFaulted;
 
     internal int PendingOutcomes => _sink.PendingCount;
 
@@ -81,7 +100,7 @@ internal sealed partial class PgBoltServer
         get
         {
             var count = 0;
-            foreach (var execution in _running.Keys)
+            foreach (var (execution, _) in _running)
             {
                 var cancelledAt = execution.CancelledAt;
                 if (cancelledAt != 0 && _clock.Elapsed(cancelledAt) >= Options.HeartbeatInterval)
@@ -128,7 +147,7 @@ internal sealed partial class PgBoltServer
     /// </summary>
     public void BeginDrain()
     {
-        if (Interlocked.CompareExchange(ref _stopStartedAt, _clock.Now, 0) != 0)
+        if (!TryStartStop())
         {
             return;
         }
@@ -142,14 +161,24 @@ internal sealed partial class PgBoltServer
     /// </summary>
     public void BeginStop()
     {
-        Interlocked.CompareExchange(ref _stopStartedAt, _clock.Now, 0);
+        TryStartStop();
         Interlocked.Exchange(ref _draining, 0);
         Interlocked.Exchange(ref _stopping, 1);
         _dispatcher.SignalStop();
-        foreach (var execution in _running.Keys)
+        foreach (var (execution, _) in _running)
         {
             execution.Cancel(CancelReason.Shutdown);
         }
+    }
+
+    private bool TryStartStop()
+    {
+        if (Interlocked.CompareExchange(ref _stopInitiated, 1, 0) != 0)
+        {
+            return false;
+        }
+        Volatile.Write(ref _stopStartedAt, _clock.Now);
+        return true;
     }
 
     /// <summary>
@@ -190,7 +219,7 @@ internal sealed partial class PgBoltServer
         catch (TimeoutException)
         {
             // Executions that did not stop are abandoned; any outcome submitted later is discarded by the sink.
-            foreach (var execution in _running.Keys)
+            foreach (var (execution, _) in _running)
             {
                 execution.DisposeCancelSubscription();
                 if (_keeper.Unregister(execution, DropReasons.Abandoned))
@@ -282,6 +311,7 @@ internal sealed partial class PgBoltServer
     private void StartExecution(Execution execution)
     {
         execution.AttachClock(_clock);
+        execution.AttachCancelErrorCallback(_onCancelCallbackFailed);
         _running[execution] = 0;
         Interlocked.Increment(ref _inFlight);
         if (Volatile.Read(ref _stopping) != 0)
@@ -408,7 +438,7 @@ internal sealed partial class PgBoltServer
     /// <summary>Warns once per HeartbeatInterval about canceled executions that have not finished.</summary>
     private void WarnIgnoredCancellations()
     {
-        foreach (var execution in _running.Keys)
+        foreach (var (execution, _) in _running)
         {
             var cancelledAt = execution.CancelledAt;
             if (cancelledAt == 0)

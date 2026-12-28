@@ -34,6 +34,9 @@ internal sealed partial class PgBoltProcessingService : IHostedService
     private volatile PgBoltServer[] _serversSnapshot = [];
     private volatile bool _isRunning;
     private volatile Exception? _startFailure;
+    private MonoClock? _clock;
+    private long _startedAt;
+    private int _hasStartedAt;
     private readonly OutcomeStats _stats; // shared process-wide outcome counters
 
     public PgBoltProcessingService(IServiceProvider services)
@@ -60,6 +63,15 @@ internal sealed partial class PgBoltProcessingService : IHostedService
 
     internal Exception? StartFailure => _startFailure;
 
+    internal bool IsInStartupGrace(TimeSpan grace)
+    {
+        if (Volatile.Read(ref _hasStartedAt) == 0 || _clock is null)
+        {
+            return false;
+        }
+        return _clock.Elapsed(Volatile.Read(ref _startedAt)) < grace;
+    }
+
     /// <summary>For tests, null means there are no servers and outcome counter flushing never started.</summary>
     internal OutcomeStatsFlusher? Flusher { get; private set; }
 
@@ -79,6 +91,7 @@ internal sealed partial class PgBoltProcessingService : IHostedService
             var registry = _services.GetRequiredService<JobRegistry>();
             var wakeup = _services.GetRequiredService<IWakeupSignal>();
             var clock = _services.GetRequiredService<MonoClock>();
+            _clock = clock;
             var scopes = _services.GetRequiredService<IServiceScopeFactory>();
 
             var core = _services.GetRequiredService<PgBoltOptions>();
@@ -108,7 +121,13 @@ internal sealed partial class PgBoltProcessingService : IHostedService
                 var globalFilters = _services.GetServices<GlobalJobFilter>().Select(f => f.FilterType).ToArray();
                 metrics = _services.GetRequiredService<PgBoltMetrics>();
                 var cancelSignal = _services.GetService<ICancelSignal>();
-                var redactor = _services.GetService<IJobArgsRedactor>();
+                var redactors = _services.GetServices<IJobArgsRedactor>().ToArray();
+                IJobArgsRedactor? redactor = redactors.Length switch
+                {
+                    0 => null,
+                    1 => redactors[0],
+                    _ => new CompositeJobArgsRedactor(redactors),
+                };
                 foreach (var definition in definitions)
                     _servers.Add(new PgBoltServer(definition, store, registry, scopes, globalFilters, wakeup, clock, _loggers, _stats, settings,
                         metrics, cancelSignal, redactor));
@@ -144,6 +163,8 @@ internal sealed partial class PgBoltProcessingService : IHostedService
                 foreach (var server in _servers)
                     server.Start();
                 _startFailure = null;
+                Volatile.Write(ref _startedAt, clock.Now);
+                Volatile.Write(ref _hasStartedAt, 1);
                 _isRunning = true;
             }
             catch (Exception e)
@@ -167,6 +188,7 @@ internal sealed partial class PgBoltProcessingService : IHostedService
     public async Task StopAsync(CancellationToken cancellationToken)
     {
         _isRunning = false;
+        Volatile.Write(ref _hasStartedAt, 0);
         var maintenance = Maintenance?.StopAsync() ?? Task.CompletedTask;
         foreach (var server in _servers)
         {
@@ -202,10 +224,47 @@ internal sealed partial class PgBoltProcessingService : IHostedService
     private static bool IsTransientStartupError(Exception error) => error switch
     {
         TimeoutException => true,
-        PostgresException pg => pg.SqlState is "57P03" or "53300" || pg.SqlState.StartsWith("08", StringComparison.Ordinal),
+        PostgresException pg => pg.IsTransient || pg.SqlState is "57P03" or "53300" || pg.SqlState.StartsWith("08", StringComparison.Ordinal),
         NpgsqlException npg => npg.IsTransient,
         _ => false,
     };
+
+    private sealed class CompositeJobArgsRedactor(IJobArgsRedactor[] redactors) : IJobArgsRedactor
+    {
+        public string RedactArgs(string jobType, string argsJson)
+        {
+            var current = argsJson;
+            try
+            {
+                for (var i = 0; i < redactors.Length; i++)
+                {
+                    current = redactors[i].RedactArgs(jobType, current) ?? string.Empty;
+                }
+                return current;
+            }
+            catch
+            {
+                return "[REDACTED]";
+            }
+        }
+
+        public string RedactException(string jobType, string messageOrStackTrace)
+        {
+            var current = messageOrStackTrace;
+            try
+            {
+                for (var i = 0; i < redactors.Length; i++)
+                {
+                    current = redactors[i].RedactException(jobType, current) ?? string.Empty;
+                }
+                return current;
+            }
+            catch
+            {
+                return "[REDACTED]";
+            }
+        }
+    }
 
     private static async Task<T> RetryStartupAsync<T>(PgBoltOptions core, MonoClock clock, Func<CancellationToken, Task<T>> action,
         CancellationToken cancellationToken)

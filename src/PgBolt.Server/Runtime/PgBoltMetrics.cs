@@ -74,8 +74,12 @@ internal sealed class PgBoltMetrics
     private long _resolverLagBits = BitConverter.DoubleToInt64Bits(double.NaN);
     private int _todayPartitionsMissing;
     private int _partitionsHorizonDays = -1;
+    private int _partitionsUpdated;
+    private long _partitionsUpdatedAt;
     private int _attachedPartitions = -1;
     private int _pinnedPartitions = -1;
+    private int _retentionUpdated;
+    private long _retentionUpdatedAt;
 
     public PgBoltMetrics(PgBoltInstrumentation instrumentation, ClusterQueueStats cluster, ClusterTableStats tables)
     {
@@ -115,24 +119,49 @@ internal sealed class PgBoltMetrics
     /// <summary>Shared telemetry failure reporting for components that use both metrics and spans.</summary>
     public PgBoltInstrumentation Instrumentation => _instrumentation;
 
-    internal bool TodayPartitionsMissing => Volatile.Read(ref _todayPartitionsMissing) != 0;
+    internal bool TodayPartitionsMissing =>
+        IsPartitionsFresh() && Volatile.Read(ref _todayPartitionsMissing) != 0;
 
-    internal int? PartitionsHorizonDays => Volatile.Read(ref _partitionsHorizonDays) is var d && d >= 0 ? d : null;
+    internal int? PartitionsHorizonDays =>
+        IsPartitionsFresh() && Volatile.Read(ref _partitionsHorizonDays) is var d && d >= 0 ? d : null;
 
     internal void SetResolverLag(double seconds) =>
         Volatile.Write(ref _resolverLagBits, BitConverter.DoubleToInt64Bits(Math.Max(0, seconds)));
 
     internal void SetPartitionsStatus(bool todayPresent, int horizonDays)
     {
-        Volatile.Write(ref _todayPartitionsMissing, todayPresent ? 0 : 1);
+        Volatile.Write(ref _partitionsUpdatedAt, _cluster.Clock.Now);
         Volatile.Write(ref _partitionsHorizonDays, horizonDays);
+        Volatile.Write(ref _todayPartitionsMissing, todayPresent ? 0 : 1);
+        Volatile.Write(ref _partitionsUpdated, 1);
+    }
+
+    internal void ClearPartitionsStatusIfMissing(TimeSpan minAge)
+    {
+        if (Volatile.Read(ref _todayPartitionsMissing) != 0
+            && _cluster.Clock.Elapsed(Volatile.Read(ref _partitionsUpdatedAt)) >= minAge)
+        {
+            Volatile.Write(ref _todayPartitionsMissing, 0);
+            Volatile.Write(ref _partitionsHorizonDays, -1);
+            Volatile.Write(ref _partitionsUpdated, 0);
+        }
     }
 
     internal void SetRetentionPartitions(int attachedPartitions, int pinnedPartitions)
     {
         Volatile.Write(ref _attachedPartitions, attachedPartitions);
         Volatile.Write(ref _pinnedPartitions, pinnedPartitions);
+        Volatile.Write(ref _retentionUpdatedAt, _cluster.Clock.Now);
+        Volatile.Write(ref _retentionUpdated, 1);
     }
+
+    private bool IsPartitionsFresh() =>
+        Volatile.Read(ref _partitionsUpdated) != 0
+        && _cluster.Clock.Elapsed(Volatile.Read(ref _partitionsUpdatedAt)) <= _cluster.Options.PartitionsInterval * 2;
+
+    private bool IsRetentionFresh() =>
+        Volatile.Read(ref _retentionUpdated) != 0
+        && _cluster.Clock.Elapsed(Volatile.Read(ref _retentionUpdatedAt)) <= _cluster.Options.RetentionInterval * 2;
 
     /// <summary>Value of the <c>pgbolt.job.outcome</c> tag.</summary>
     public static string OutcomeName(JobOutcome outcome) => outcome switch
@@ -367,27 +396,45 @@ internal sealed class PgBoltMetrics
 
     private IEnumerable<Measurement<double>> ObserveResolverLag()
     {
+        if (Volatile.Read(ref _servers).Length == 0)
+        {
+            return [];
+        }
         var value = BitConverter.Int64BitsToDouble(Volatile.Read(ref _resolverLagBits));
         return double.IsNaN(value) ? [] : [new Measurement<double>(value)];
     }
 
     private IEnumerable<Measurement<int>> ObserveTodayPartitionsMissing() =>
-        Volatile.Read(ref _partitionsHorizonDays) < 0 ? [] : [new Measurement<int>(Volatile.Read(ref _todayPartitionsMissing))];
+        Volatile.Read(ref _servers).Length == 0 || !IsPartitionsFresh() || Volatile.Read(ref _partitionsHorizonDays) < 0
+            ? []
+            : [new Measurement<int>(Volatile.Read(ref _todayPartitionsMissing))];
 
     private IEnumerable<Measurement<int>> ObservePartitionsHorizonDays()
     {
+        if (Volatile.Read(ref _servers).Length == 0 || !IsPartitionsFresh())
+        {
+            return [];
+        }
         var days = Volatile.Read(ref _partitionsHorizonDays);
         return days < 0 ? [] : [new Measurement<int>(days)];
     }
 
     private IEnumerable<Measurement<int>> ObserveAttachedPartitions()
     {
+        if (Volatile.Read(ref _servers).Length == 0 || !IsRetentionFresh())
+        {
+            return [];
+        }
         var count = Volatile.Read(ref _attachedPartitions);
         return count < 0 ? [] : [new Measurement<int>(count)];
     }
 
     private IEnumerable<Measurement<int>> ObservePinnedPartitions()
     {
+        if (Volatile.Read(ref _servers).Length == 0 || !IsRetentionFresh())
+        {
+            return [];
+        }
         var count = Volatile.Read(ref _pinnedPartitions);
         return count < 0 ? [] : [new Measurement<int>(count)];
     }

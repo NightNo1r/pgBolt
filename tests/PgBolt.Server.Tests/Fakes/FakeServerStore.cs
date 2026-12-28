@@ -56,6 +56,8 @@ internal sealed class FakeServerStore : IServerStore
 
     public Func<int, TimeSpan, CancellationToken, Task<int>>? OnSweepWithDelay { get; set; }
 
+    public Func<int, CancellationToken, Task<int>> OnCancelExpiredBatches { get; set; } = (_, _) => Task.FromResult(0);
+
     public Func<IReadOnlyList<string>, CancellationToken, Task<IReadOnlyList<string>>> OnJobTypeNames { get; set; } =
         (_, _) => Task.FromResult<IReadOnlyList<string>>([]);
 
@@ -173,6 +175,12 @@ internal sealed class FakeServerStore : IServerStore
     {
         Calls.Enqueue(new StoreCall("Sweep", Detail: batchSize));
         return OnSweepWithDelay is not null ? OnSweepWithDelay(batchSize, retryDelay, ct) : OnSweep(batchSize, ct);
+    }
+
+    public Task<int> CancelExpiredBatchesAsync(int limit, CancellationToken ct)
+    {
+        Calls.Enqueue(new StoreCall("CancelExpiredBatches", Detail: limit));
+        return OnCancelExpiredBatches(limit, ct);
     }
 
     public Task<IReadOnlyList<string>> PublishJobTypesAsync(IReadOnlyList<JobTypeRecord> types, string publishedBy, CancellationToken ct)

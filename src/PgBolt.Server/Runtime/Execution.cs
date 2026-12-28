@@ -16,10 +16,13 @@ internal sealed class Execution
 {
     private readonly CancellationTokenSource _cts = new();
     private MonoClock? _clock;
+    private LeaseKeeper? _keeper;
+    private Action<Execution, Exception>? _onCancelCallbackFailed;
     private long _cancelledAt;
     private int _state;
     private int _firstReason;
     private long _validUntil;
+    private long _timeoutDeadline = long.MaxValue;
     private string? _cancelReasonMessage;
     private IDisposable? _cancelSubscription;
 
@@ -36,7 +39,7 @@ internal sealed class Execution
             throw new ArgumentOutOfRangeException(nameof(initialState), initialState, "An execution starts as Running or OutcomePending.");
         Job = job;
         Queue = queue;
-        Lease = new LeaseRef(job.Id, job.LeaseId);
+        Lease = new LeaseRef(job.Id, job.LeaseId, job.HasCooldown);
         _validUntil = validUntil;
         _state = (int)initialState;
         _clock = clock;
@@ -68,6 +71,9 @@ internal sealed class Execution
     /// <summary>Lower bound on lease_until on the monotonic clock (<see cref="MonoClock"/>).</summary>
     public long ValidUntil => Volatile.Read(ref _validUntil);
 
+    /// <summary>Job timeout deadline on the monotonic clock, or <see cref="long.MaxValue"/> when unset.</summary>
+    public long TimeoutDeadline => Volatile.Read(ref _timeoutDeadline);
+
     public ExecutionState State => (ExecutionState)Volatile.Read(ref _state);
 
     /// <summary>Set before the transition to OutcomePending. The transition's CAS barrier makes the value visible.</summary>
@@ -93,6 +99,39 @@ internal sealed class Execution
         }
     }
 
+    /// <summary>Attaches a callback invoked if an async cancellation callback throws.</summary>
+    public void AttachCancelErrorCallback(Action<Execution, Exception> callback)
+    {
+        Volatile.Write(ref _onCancelCallbackFailed, callback);
+    }
+
+    /// <summary>Attaches the owning <see cref="LeaseKeeper"/> so job timeouts coalesce onto its deadline timer.</summary>
+    internal void AttachKeeper(LeaseKeeper keeper)
+    {
+        Volatile.Write(ref _keeper, keeper);
+    }
+
+    /// <summary>
+    /// Schedules the job timeout on the owning <see cref="LeaseKeeper"/> deadline timer when active. Returns false if
+    /// no running <see cref="LeaseKeeper"/> manages this execution.
+    /// </summary>
+    public bool TrySetTimeout(long deadline)
+    {
+        var keeper = Volatile.Read(ref _keeper);
+        if (keeper is not { IsRunning: true })
+        {
+            return false;
+        }
+        Volatile.Write(ref _timeoutDeadline, deadline);
+        keeper.ArmAtMost(deadline);
+        return true;
+    }
+
+    public void ClearTimeout()
+    {
+        Volatile.Write(ref _timeoutDeadline, long.MaxValue);
+    }
+
     /// <summary>Stores the subscription to the local cancellation signal; disposed once when the entry finishes or is removed.</summary>
     public void AttachCancelSubscription(IDisposable subscription)
     {
@@ -115,20 +154,45 @@ internal sealed class Execution
     {
         if (reason == CancelReason.None)
             throw new ArgumentOutOfRangeException(nameof(reason), reason, "None is not a cancellation reason.");
-        var first = Interlocked.CompareExchange(ref _firstReason, (int)reason, (int)CancelReason.None) == (int)CancelReason.None;
-        if (first)
+        // Write message before _firstReason CAS so readers observing FirstReason see CancelReasonMessage immediately.
+        if (message is not null)
         {
-            if (message is not null)
+            Interlocked.CompareExchange(ref _cancelReasonMessage, message, null);
+        }
+        var first = Interlocked.CompareExchange(ref _firstReason, (int)reason, (int)CancelReason.None) == (int)CancelReason.None;
+        if (first && Volatile.Read(ref _clock) is { } clock)
+        {
+            Interlocked.CompareExchange(ref _cancelledAt, clock.Now, 0);
+        }
+        var cancelTask = _cts.CancelAsync();
+        if (!cancelTask.IsCompletedSuccessfully)
+        {
+            _ = ObserveCancelTaskAsync(cancelTask);
+        }
+        return first;
+    }
+
+    private async Task ObserveCancelTaskAsync(Task cancelTask)
+    {
+        try
+        {
+            await cancelTask.ConfigureAwait(false);
+        }
+        catch (Exception e)
+        {
+            var callback = Volatile.Read(ref _onCancelCallbackFailed);
+            if (callback is not null)
             {
-                Interlocked.CompareExchange(ref _cancelReasonMessage, message, null);
-            }
-            if (Volatile.Read(ref _clock) is { } clock)
-            {
-                Interlocked.CompareExchange(ref _cancelledAt, clock.Now, 0);
+                try
+                {
+                    callback(this, e);
+                }
+                catch
+                {
+                    // Logger failure must not leave an unobserved task exception.
+                }
             }
         }
-        _ = _cts.CancelAsync();
-        return first;
     }
 
     /// <summary>validUntil = max(validUntil, candidate).</summary>
