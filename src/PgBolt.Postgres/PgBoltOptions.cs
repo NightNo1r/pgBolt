@@ -8,34 +8,86 @@ using PgBolt.Postgres.Recurring;
 
 namespace PgBolt.Postgres;
 
+/// <summary>Configuration options for PgBolt storage, client, migrations, partitions, and retention.</summary>
 public sealed class PgBoltOptions
 {
     private readonly List<Action<IPgBoltJobsBuilder>> _jobRegistrations = [];
-    private readonly List<Action<IServiceCollection>> _serviceRegistrations = [];
+    private readonly List<Action<IServiceCollection, string?>> _serviceRegistrations = [];
     private readonly List<RecurringDeclaration> _recurring = [];
 
+    /// <summary>Caller-owned <see cref="NpgsqlDataSource"/>. Mutually exclusive with <see cref="ConnectionString"/>.</summary>
     public NpgsqlDataSource? DataSource { get; set; }
+
+    /// <summary>PostgreSQL connection string used to build an owned data source. Mutually exclusive with <see cref="DataSource"/>.</summary>
     public string? ConnectionString { get; set; }
+
+    /// <summary>PostgreSQL schema name containing PgBolt tables.</summary>
     public string Schema { get; set; } = "pgbolt";
+
+    /// <summary>Applies pending schema migrations automatically on startup.</summary>
     public bool AutoMigrate { get; set; } = true;
+
     /// <summary>Creates daily partitions on startup; set to <c>false</c> for DML-only producer roles.</summary>
     public bool EnsurePartitionsOnStartup { get; set; } = true;
+
+    /// <summary>Number of retry attempts for transient errors during startup initialization.</summary>
     public int StartupRetryAttempts { get; set; } = 3;
+
+    /// <summary>Initial exponential backoff delay between startup retries.</summary>
     public TimeSpan StartupRetryBaseDelay { get; set; } = TimeSpan.FromMilliseconds(500);
+
+    /// <summary>Maximum backoff delay between startup retries.</summary>
     public TimeSpan StartupRetryMaxDelay { get; set; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>Enables prepared statements on storage commands and batches.</summary>
     public bool UsePreparedStatements { get; set; }
+
     /// <summary>Fillfactor for jobs partitions (HOT update contract, §4.2).</summary>
     public int JobsFillFactor { get; set; } = 80;
+
+    /// <summary>Number of future daily partitions pre-created during startup and maintenance.</summary>
     public int PartitionDaysAhead { get; set; } = 7;
+
+    /// <summary>Lock timeout applied when creating and attaching daily partitions.</summary>
     public TimeSpan PartitionLockTimeout { get; set; } = TimeSpan.FromSeconds(2);
+
+    /// <summary>Optional extended retention for failed jobs; must be at least <see cref="JobsRetention"/> when both are set.</summary>
     public TimeSpan? FailedJobsRetention { get; set; }
+
+    /// <summary>Optional command timeout applied to PgBolt storage commands and batches.</summary>
     public TimeSpan? CommandTimeout { get; set; }
+
+    /// <summary>Optional PostgreSQL <c>lock_timeout</c> applied to hot-path statements.</summary>
     public TimeSpan? HotPathLockTimeout { get; set; }
+
+    /// <summary>Optional PostgreSQL <c>statement_timeout</c> applied to hot-path and runtime statements.</summary>
+    public TimeSpan? StatementTimeout { get; set; }
+
+    /// <summary>Optional PostgreSQL <c>idle_in_transaction_session_timeout</c> applied to hot-path and runtime statements.</summary>
+    public TimeSpan? IdleInTransactionTimeout { get; set; }
+
+    /// <summary>Maximum serialized UTF-8 byte length allowed for job headers (defaults to 16384).</summary>
+    public int MaxHeadersBytes { get; set; } = 16_384;
+
+    /// <summary>Optional unwrapper converting custom or EF Core <see cref="System.Data.Common.DbTransaction"/> wrappers into <see cref="NpgsqlTransaction"/>.</summary>
+    public IDbTransactionUnwrapper? TransactionUnwrapper { get; set; }
+
+    /// <summary>Optional maximum serialized UTF-8 byte length allowed for job arguments.</summary>
     public int? MaxArgsBytes { get; set; }
+
+    /// <summary>Optional maximum item count allowed in <c>EnqueueManyAsync</c>.</summary>
     public int? MaxBatchSize { get; set; }
+
+    /// <summary>Optional maximum total node count (jobs plus batches) allowed in a workflow.</summary>
     public int? MaxWorkflowNodes { get; set; }
+
+    /// <summary>Optional maximum dependency depth allowed in a workflow.</summary>
     public int? MaxWorkflowDepth { get; set; }
+
+    /// <summary>Optional custom <see cref="System.Text.Json.JsonSerializerOptions"/> overriding source-generated defaults.</summary>
     public JsonSerializerOptions? JsonSerializerOptions { get; set; }
+
+    /// <summary>Optional delay before re-enqueuing jobs whose lease expired (crash-loop protection).</summary>
     public TimeSpan SweeperRetryDelay { get; set; } = TimeSpan.Zero;
 
     internal static readonly TimeSpan MaxRetention = TimeSpan.FromDays(3650);
@@ -73,6 +125,7 @@ public sealed class PgBoltOptions
     /// schema.
     /// </summary>
     public int RetentionCompactionMaxLiveJobs { get; set; } = 1000;
+    /// <summary>Cache TTL for dynamically resolved <c>job_types</c> metadata.</summary>
     public TimeSpan JobTypesCacheTtl { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <summary>
@@ -83,7 +136,7 @@ public sealed class PgBoltOptions
     public TimeSpan? QueueSettingsCacheDuration { get; set; }
 
     internal IReadOnlyList<Action<IPgBoltJobsBuilder>> JobRegistrations => _jobRegistrations;
-    internal IReadOnlyList<Action<IServiceCollection>> ServiceRegistrations => _serviceRegistrations;
+    internal IReadOnlyList<Action<IServiceCollection, string?>> ServiceRegistrations => _serviceRegistrations;
 
     /// <summary>Registers an assembly's executors, e.g. o.AddJobs(My.Jobs.PgBoltJobRegistry.Register).</summary>
     public PgBoltOptions AddJobs(Action<IPgBoltJobsBuilder> register)
@@ -97,7 +150,17 @@ public sealed class PgBoltOptions
     public PgBoltOptions AddEnqueueFilter<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] T>()
         where T : class, IEnqueueFilter
     {
-        _serviceRegistrations.Add(static s => s.TryAddEnumerable(ServiceDescriptor.Singleton<IEnqueueFilter, T>()));
+        _serviceRegistrations.Add(static (s, key) =>
+        {
+            if (key is null)
+            {
+                s.TryAddEnumerable(ServiceDescriptor.Singleton<IEnqueueFilter, T>());
+            }
+            else
+            {
+                s.TryAddEnumerable(ServiceDescriptor.KeyedSingleton<IEnqueueFilter, T>(key));
+            }
+        });
         return this;
     }
 
@@ -105,7 +168,17 @@ public sealed class PgBoltOptions
     public PgBoltOptions AddArgsUpcaster<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] T>()
         where T : class, IJobArgsUpcaster
     {
-        _serviceRegistrations.Add(static s => s.TryAddEnumerable(ServiceDescriptor.Singleton<IJobArgsUpcaster, T>()));
+        _serviceRegistrations.Add(static (s, key) =>
+        {
+            if (key is null)
+            {
+                s.TryAddEnumerable(ServiceDescriptor.Singleton<IJobArgsUpcaster, T>());
+            }
+            else
+            {
+                s.TryAddEnumerable(ServiceDescriptor.KeyedSingleton<IJobArgsUpcaster, T>(key));
+            }
+        });
         return this;
     }
 
@@ -113,7 +186,17 @@ public sealed class PgBoltOptions
     public PgBoltOptions AddArgsRedactor<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] T>()
         where T : class, IJobArgsRedactor
     {
-        _serviceRegistrations.Add(static s => s.TryAddEnumerable(ServiceDescriptor.Singleton<IJobArgsRedactor, T>()));
+        _serviceRegistrations.Add(static (s, key) =>
+        {
+            if (key is null)
+            {
+                s.TryAddEnumerable(ServiceDescriptor.Singleton<IJobArgsRedactor, T>());
+            }
+            else
+            {
+                s.TryAddEnumerable(ServiceDescriptor.KeyedSingleton<IJobArgsRedactor, T>(key));
+            }
+        });
         return this;
     }
 
@@ -210,6 +293,12 @@ public sealed class PgBoltOptions
             throw new InvalidOperationException("PgBolt: CommandTimeout must be positive when set.");
         if (HotPathLockTimeout is { } hpTimeout && hpTimeout <= TimeSpan.Zero)
             throw new InvalidOperationException("PgBolt: HotPathLockTimeout must be positive when set.");
+        if (StatementTimeout is { } stmtTimeout && stmtTimeout <= TimeSpan.Zero)
+            throw new InvalidOperationException("PgBolt: StatementTimeout must be positive when set.");
+        if (IdleInTransactionTimeout is { } idleTimeout && idleTimeout <= TimeSpan.Zero)
+            throw new InvalidOperationException("PgBolt: IdleInTransactionTimeout must be positive when set.");
+        if (MaxHeadersBytes < 0)
+            throw new InvalidOperationException("PgBolt: MaxHeadersBytes must be non-negative.");
         if (MaxArgsBytes is <= 0)
             throw new InvalidOperationException("PgBolt: MaxArgsBytes must be positive when set.");
         if (MaxBatchSize is <= 0)

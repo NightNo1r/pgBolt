@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using Cronos;
 
 namespace PgBolt.Postgres.Recurring;
@@ -10,7 +9,11 @@ namespace PgBolt.Postgres.Recurring;
 internal sealed class CronSchedule
 {
     private const int MaxCacheEntries = 512;
-    private static readonly ConcurrentDictionary<(string Cron, string TimeZoneId), CronSchedule> Cache = new();
+    private static readonly Lock CacheLock = new();
+    private static readonly Dictionary<(string Cron, string TimeZoneId), LinkedListNode<CacheEntry>> Cache = new();
+    private static readonly LinkedList<CacheEntry> LruOrder = new();
+
+    private readonly record struct CacheEntry((string Cron, string TimeZoneId) Key, CronSchedule Value);
 
     private readonly CronExpression _expression;
 
@@ -30,12 +33,36 @@ internal sealed class CronSchedule
     {
         ArgumentNullException.ThrowIfNull(cron);
         var key = (cron, timeZoneId);
-        if (Cache.TryGetValue(key, out var cached))
-            return cached;
+        lock (CacheLock)
+        {
+            if (Cache.TryGetValue(key, out var existing))
+            {
+                LruOrder.Remove(existing);
+                LruOrder.AddFirst(existing);
+                return existing.Value.Value;
+            }
+        }
 
         var parsed = new CronSchedule(CronExpression.Parse(cron.Trim(), FormatOf(cron)), TimeZoneInfo.FindSystemTimeZoneById(timeZoneId));
-        if (Cache.Count < MaxCacheEntries)
-            Cache.TryAdd(key, parsed);
+        lock (CacheLock)
+        {
+            if (Cache.TryGetValue(key, out var existing))
+            {
+                LruOrder.Remove(existing);
+                LruOrder.AddFirst(existing);
+                return existing.Value.Value;
+            }
+
+            if (Cache.Count >= MaxCacheEntries && LruOrder.Last is { } oldest)
+            {
+                LruOrder.RemoveLast();
+                Cache.Remove(oldest.Value.Key);
+            }
+
+            var node = LruOrder.AddFirst(new CacheEntry(key, parsed));
+            Cache[key] = node;
+        }
+
         return parsed;
     }
 

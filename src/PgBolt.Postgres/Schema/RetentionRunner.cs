@@ -1,4 +1,5 @@
 using System.Data;
+using System.Diagnostics;
 using System.Globalization;
 using Npgsql;
 
@@ -35,6 +36,8 @@ internal sealed partial class RetentionRunner
     private string HoldIdleTimeoutSql => field ??= $"SET LOCAL idle_in_transaction_session_timeout = '{Ms(_tuning.HoldIdleTimeout)}ms'";
     private string CountAttachedJobsSql =>
         field ??= $"SELECT count(*)::int FROM pg_inherits WHERE inhparent = '{_schema}.jobs'::regclass";
+    private string CountAttachedEventsSql =>
+        field ??= $"SELECT count(*)::int FROM pg_inherits WHERE inhparent = '{_schema}.job_events'::regclass";
     private string JobsLockTableSql => field ??= $"LOCK TABLE ONLY {_schema}.jobs IN ACCESS EXCLUSIVE MODE";
     private string EventsLockTableSql => field ??= $"LOCK TABLE ONLY {_schema}.job_events IN ACCESS EXCLUSIVE MODE";
     private string JobsDetachCheckSql => field ??= $"""
@@ -87,24 +90,35 @@ internal sealed partial class RetentionRunner
 
         // Часть 5 §7.1: строки batches — по JobsRetention, сверху вниз; при null не удаляются.
         var deletedBatches = _options.JobsRetention is { } retention ? await DeleteBatchesAsync(retention, ct) : 0;
-        return acc.ToResult(await CountAttachedJobsAsync(ct), deletedBatches);
+        var attachedJobs = await CountAttachedJobsAsync(ct);
+        var attachedEvents = await CountAttachedEventsAsync(ct);
+        return acc.ToResult(attachedJobs, deletedBatches, attachedEvents);
     }
 
     internal const int CooldownDeleteBatchSize = 10_000;
-    internal const int CooldownDeleteMaxBatches = 100;
+    internal const int CooldownDeleteMaxBatches = int.MaxValue;
+    internal static readonly TimeSpan CooldownDeleteBudget = TimeSpan.FromSeconds(30);
 
     internal async Task<int> DeleteExpiredCooldownsAsync(
         CancellationToken ct,
         int batchSize = CooldownDeleteBatchSize,
-        int maxBatches = CooldownDeleteMaxBatches)
+        int maxBatches = CooldownDeleteMaxBatches,
+        TimeSpan? budget = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(batchSize);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxBatches);
 
+        var timeBudget = budget ?? CooldownDeleteBudget;
+        var started = Stopwatch.GetTimestamp();
         var totalDeleted = 0;
         for (var pass = 0; pass < maxBatches; pass++)
         {
             ct.ThrowIfCancellationRequested();
+            if (pass > 0 && Stopwatch.GetElapsedTime(started) >= timeBudget)
+            {
+                break;
+            }
+
             await using var conn = await _dataSource.OpenConnectionAsync(ct);
             await using var tx = await conn.BeginTransactionAsync(ct);
             try
@@ -219,6 +233,15 @@ internal sealed partial class RetentionRunner
     /// </summary>
     private async Task<GroupResult> DetachGroupAsync(string parent, IReadOnlyList<Candidate> group, CancellationToken ct)
     {
+        if (_tuning.UseConcurrentDetach && parent == "job_events")
+        {
+            var concurrent = await DetachGroupConcurrentlyAsync(parent, group, ct);
+            if (concurrent is not null)
+            {
+                return concurrent;
+            }
+        }
+
         var count = group.Count;
         var oids = new long[count];
         var names = new string[count];
@@ -405,9 +428,209 @@ internal sealed partial class RetentionRunner
         }
     }
 
+    private enum FinalizeOutcome { Finalized, NotAttached, LockTimeout }
+
+    private async Task<GroupResult?> DetachGroupConcurrentlyAsync(string parent, IReadOnlyList<Candidate> group, CancellationToken ct)
+    {
+        var days = group.Select(static c => c.Day).ToArray();
+        var toDetach = new List<Candidate>(group.Count);
+        var detachedSoFar = new List<Candidate>(group.Count);
+        var notAttached = new List<Candidate>();
+        var commandTimeout = Math.Max(1, (int)Math.Ceiling((_tuning.HoldStatementTimeout + _options.RetentionLockTimeout).TotalSeconds));
+
+        // Do NOT issue session-level SET lock_timeout/statement_timeout on autocommit connections:
+        // PgBouncer transaction pooling can route SET, DETACH, and RESET to different server backends and leak timeouts.
+        await using var conn = await _dataSource.OpenConnectionAsync(ct);
+        try
+        {
+            // Recheck attachment and pending detach state before calling CONCURRENTLY.
+            foreach (var c in group)
+            {
+                bool attached;
+                bool pendingDetach;
+                await using (var stateCmd = new NpgsqlCommand($"""
+                    SELECT i.inhdetachpending
+                    FROM pg_inherits i
+                    WHERE i.inhrelid = $1::oid
+                      AND i.inhparent = '{_schema}.{parent}'::regclass
+                      AND to_regclass($2) = $1::oid
+                    """, conn) { CommandTimeout = commandTimeout })
+                {
+                    stateCmd.Parameters.Add(Arg(c.Table.Oid));
+                    stateCmd.Parameters.Add(Arg(Qualified(c.Table.Name)));
+                    var scalar = await stateCmd.ExecuteScalarAsync(ct);
+                    if (scalar is bool pending)
+                    {
+                        attached = true;
+                        pendingDetach = pending;
+                    }
+                    else
+                    {
+                        attached = false;
+                        pendingDetach = false;
+                    }
+                }
+
+                if (!attached)
+                {
+                    notAttached.Add(c);
+                    continue;
+                }
+
+                if (pendingDetach)
+                {
+                    var finalized = await TryFinalizeDetachAsync(conn, parent, c, commandTimeout, ct);
+                    if (finalized == FinalizeOutcome.LockTimeout)
+                    {
+                        return new GroupResult(LockedOutcome.LockTimeout, detachedSoFar, notAttached);
+                    }
+
+                    if (finalized == FinalizeOutcome.NotAttached)
+                    {
+                        notAttached.Add(c);
+                    }
+                    else
+                    {
+                        detachedSoFar.Add(c);
+                    }
+
+                    continue;
+                }
+
+                toDetach.Add(c);
+            }
+
+            await HookAsync(RetentionStep.BatchA, parent, days, ct);
+            if (toDetach.Count == 0)
+            {
+                if (detachedSoFar.Count > 0)
+                {
+                    await HookAsync(RetentionStep.Committed, parent, days, ct);
+                    return new GroupResult(LockedOutcome.Committed, detachedSoFar, notAttached);
+                }
+
+                return new GroupResult(LockedOutcome.RolledBack, [], notAttached);
+            }
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(_tuning.HoldStatementTimeout + _options.RetentionLockTimeout);
+
+            foreach (var c in toDetach)
+            {
+                if (_tuning.BatchBTestPrefix is { } prefix)
+                {
+                    await using var prefixCmd = new NpgsqlCommand(prefix, conn) { CommandTimeout = commandTimeout };
+                    await prefixCmd.ExecuteNonQueryAsync(timeoutCts.Token);
+                }
+
+                try
+                {
+                    await using var detachCmd = new NpgsqlCommand(
+                        $"ALTER TABLE {_schema}.{parent} DETACH PARTITION {Qualified(c.Table.Name)} CONCURRENTLY", conn)
+                    {
+                        CommandTimeout = commandTimeout,
+                    };
+                    await detachCmd.ExecuteNonQueryAsync(timeoutCts.Token);
+                    detachedSoFar.Add(c);
+                }
+                catch (PostgresException e) when (e.SqlState == PostgresErrorCodes.UndefinedTable)
+                {
+                    // Another pod already detached or dropped this partition.
+                    notAttached.Add(c);
+                }
+                catch (PostgresException e) when (e.SqlState == PostgresErrorCodes.ObjectNotInPrerequisiteState)
+                {
+                    // Pending detach left by an earlier aborted run; finalize it cleanly.
+                    var finalized = await TryFinalizeDetachAsync(conn, parent, c, commandTimeout, timeoutCts.Token);
+                    if (finalized == FinalizeOutcome.LockTimeout)
+                    {
+                        return new GroupResult(LockedOutcome.LockTimeout, detachedSoFar, notAttached);
+                    }
+
+                    if (finalized == FinalizeOutcome.NotAttached)
+                    {
+                        notAttached.Add(c);
+                    }
+                    else
+                    {
+                        detachedSoFar.Add(c);
+                    }
+                }
+                catch (PostgresException e) when (e.SqlState is PostgresErrorCodes.LockNotAvailable or PostgresErrorCodes.DeadlockDetected)
+                {
+                    return new GroupResult(LockedOutcome.LockTimeout, detachedSoFar, notAttached);
+                }
+                catch (PostgresException e) when (e.SqlState is PostgresErrorCodes.ActiveSqlTransaction or PostgresErrorCodes.FeatureNotSupported)
+                {
+                    // Server or pooler forbids DETACH CONCURRENTLY; fall back to transactional detach for the remaining group.
+                    if (detachedSoFar.Count == 0)
+                    {
+                        return null;
+                    }
+
+                    break;
+                }
+            }
+
+            await HookAsync(RetentionStep.BatchB, parent, days, ct);
+            await HookAsync(RetentionStep.Committed, parent, days, ct);
+            return new GroupResult(LockedOutcome.Committed, detachedSoFar, notAttached);
+        }
+        catch (Exception e) when (IsCancellation(e, ct))
+        {
+            if (e is NpgsqlException)
+            {
+                throw new OperationCanceledException(ct);
+            }
+
+            throw;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return new GroupResult(LockedOutcome.LockTimeout, detachedSoFar, notAttached);
+        }
+        catch (PostgresException e) when (e.SqlState is PostgresErrorCodes.LockNotAvailable or PostgresErrorCodes.DeadlockDetected)
+        {
+            return new GroupResult(LockedOutcome.LockTimeout, detachedSoFar, notAttached);
+        }
+        catch (NpgsqlException e) when (IsHoldTimeout(e, conn))
+        {
+            return new GroupResult(LockedOutcome.HoldTimeout, detachedSoFar, notAttached);
+        }
+    }
+
+    private async Task<FinalizeOutcome> TryFinalizeDetachAsync(
+        NpgsqlConnection conn, string parent, Candidate c, int commandTimeout, CancellationToken ct)
+    {
+        try
+        {
+            await using var finCmd = new NpgsqlCommand(
+                $"ALTER TABLE {_schema}.{parent} DETACH PARTITION {Qualified(c.Table.Name)} FINALIZE", conn)
+            {
+                CommandTimeout = commandTimeout,
+            };
+            await finCmd.ExecuteNonQueryAsync(ct);
+            return FinalizeOutcome.Finalized;
+        }
+        catch (PostgresException e) when (e.SqlState == PostgresErrorCodes.UndefinedTable)
+        {
+            return FinalizeOutcome.NotAttached;
+        }
+        catch (PostgresException e) when (e.SqlState is PostgresErrorCodes.LockNotAvailable or PostgresErrorCodes.DeadlockDetected)
+        {
+            return FinalizeOutcome.LockTimeout;
+        }
+    }
+
     private async Task<int> CountAttachedJobsAsync(CancellationToken ct)
     {
         await using var cmd = _dataSource.CreateCommand(CountAttachedJobsSql);
+        return (int)(await cmd.ExecuteScalarAsync(ct))!;
+    }
+
+    private async Task<int> CountAttachedEventsAsync(CancellationToken ct)
+    {
+        await using var cmd = _dataSource.CreateCommand(CountAttachedEventsSql);
         return (int)(await cmd.ExecuteScalarAsync(ct))!;
     }
 
@@ -543,7 +766,8 @@ internal sealed partial class RetentionRunner
             }
         }
 
-        public RetentionResult ToResult(int attachedJobs, int deletedBatches) =>
-            new([.. DroppedJobs], [.. DroppedEvents], RemnantsDropped, [.. Pinned], [.. Deferred], attachedJobs, deletedBatches);
+        public RetentionResult ToResult(int attachedJobs, int deletedBatches, int attachedEvents) =>
+            new([.. DroppedJobs], [.. DroppedEvents], RemnantsDropped, [.. Pinned], [.. Deferred],
+                attachedJobs, deletedBatches, attachedEvents);
     }
 }

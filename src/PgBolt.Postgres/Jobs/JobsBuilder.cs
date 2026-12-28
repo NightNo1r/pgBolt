@@ -7,7 +7,8 @@ using PgBolt.Postgres.Client;
 
 namespace PgBolt.Postgres.Jobs;
 
-internal sealed class JobsBuilder(IServiceCollection? services, JobRegistry registry, PgBoltOptions? options = null) : IPgBoltJobsBuilder
+internal sealed class JobsBuilder(IServiceCollection? services, JobRegistry registry, PgBoltOptions? options = null,
+    string? serviceKey = null) : IPgBoltJobsBuilder
 {
     public IPgBoltJobsBuilder AddExecutor<TArgs, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TJob>(
         JobDescriptor descriptor, JsonTypeInfo<TArgs> argsTypeInfo)
@@ -32,7 +33,13 @@ internal sealed class JobsBuilder(IServiceCollection? services, JobRegistry regi
             TArgs value;
             try
             {
-                var payload = ApplyUpcasters(sp, persistedType, args);
+                var protector = serviceKey is not null
+                    ? sp.GetKeyedService<IJobPayloadProtector>(serviceKey)
+                    : sp.GetService<IJobPayloadProtector>();
+                var unprotected = protector is not null
+                    ? PgBoltPayloadEnvelope.Unwrap(args, protector, persistedType)
+                    : args;
+                var payload = ApplyUpcasters(sp, persistedType, unprotected, serviceKey);
                 value = JsonSerializer.Deserialize(payload.Span, resolvedTypeInfo)
                         ?? throw new JobArgumentsException($"Arguments of job '{persistedType}' deserialized to null.");
             }
@@ -59,9 +66,11 @@ internal sealed class JobsBuilder(IServiceCollection? services, JobRegistry regi
     private static ObjectFactory GetFactory<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TJob>()
         where TJob : class => FactoryCache<TJob>.Instance;
 
-    private static ReadOnlyMemory<byte> ApplyUpcasters(IServiceProvider sp, string jobName, ReadOnlyMemory<byte> args)
+    private static ReadOnlyMemory<byte> ApplyUpcasters(IServiceProvider sp, string jobName, ReadOnlyMemory<byte> args, string? serviceKey)
     {
-        var resolved = sp.GetServices<IJobArgsUpcaster>();
+        var resolved = serviceKey is not null
+            ? sp.GetKeyedServices<IJobArgsUpcaster>(serviceKey)
+            : sp.GetServices<IJobArgsUpcaster>();
         if (resolved is IJobArgsUpcaster[] arr)
         {
             if (arr.Length == 0)

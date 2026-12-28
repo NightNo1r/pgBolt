@@ -6,8 +6,19 @@ using PgBolt.Postgres.Storage;
 
 namespace PgBolt.Postgres.Jobs;
 
+/// <summary>Invokes a registered job executor with UTF-8 serialized arguments and execution context.</summary>
+/// <param name="services">Scoped service provider for resolving dependencies.</param>
+/// <param name="argsUtf8">UTF-8 encoded JSON job arguments.</param>
+/// <param name="context">Current execution context.</param>
+/// <param name="ct">Token for cancelling job execution.</param>
 public delegate Task JobInvoker(IServiceProvider services, ReadOnlyMemory<byte> argsUtf8, JobContext context, CancellationToken ct);
 
+/// <summary>Metadata and invocation delegate for a registered job executor.</summary>
+/// <param name="Descriptor">Job descriptor metadata.</param>
+/// <param name="ArgsType">Argument CLR type.</param>
+/// <param name="JobType">Executor CLR type.</param>
+/// <param name="ArgsTypeInfo">JSON serializer metadata for <paramref name="ArgsType"/>.</param>
+/// <param name="Invoke">Compiled invocation delegate.</param>
 public sealed record JobExecutorRegistration(
     JobDescriptor Descriptor, Type ArgsType, Type JobType, JsonTypeInfo ArgsTypeInfo, JobInvoker Invoke);
 
@@ -19,8 +30,13 @@ public sealed class JobRegistry
     private readonly Dictionary<string, JobExecutorRegistration> _byAlias = new(StringComparer.Ordinal);
     private volatile FrozenDictionary<string, JobExecutorRegistration>? _frozen;
 
+    /// <summary>All registered job executors keyed by canonical job name.</summary>
     public IReadOnlyCollection<JobExecutorRegistration> All => _byName.Values;
 
+    /// <summary>Looks up a job executor registration by canonical name or alias.</summary>
+    /// <param name="name">Canonical job name or alias.</param>
+    /// <param name="registration">Resolved registration when found.</param>
+    /// <returns><see langword="true"/> if found; otherwise <see langword="false"/>.</returns>
     public bool TryGet(string name, [MaybeNullWhen(false)] out JobExecutorRegistration registration)
     {
         var map = _frozen;

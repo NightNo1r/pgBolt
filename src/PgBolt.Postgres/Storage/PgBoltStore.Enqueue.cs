@@ -7,7 +7,7 @@ namespace PgBolt.Postgres.Storage;
 public sealed partial class PgBoltStore
 {
     private const string QueueInsertColumns =
-        "job_id, queue, priority, run_at, ready, max_attempts, unique_key, unique_cooldown";
+        "job_id, queue, priority, run_at, ready, max_attempts, unique_key, unique_cooldown, unique_cooldown_trigger";
 
     private const string JobsInsertColumns =
         "id, type, queue, priority, args, state, max_attempts, retry_delays, unique_key, trace_parent, trace_state, baggage, headers, created_at";
@@ -21,7 +21,7 @@ public sealed partial class PgBoltStore
         ),
         q AS (
             INSERT INTO {schema}.queue ({{QueueInsertColumns}})
-            SELECT @id, @queue, @priority, r.run_at, r.run_at <= now(), @max_attempts, @unique_key, @unique_cooldown
+            SELECT @id, @queue, @priority, r.run_at, r.run_at <= now(), @max_attempts, @unique_key, @unique_cooldown, @unique_cooldown_trigger
             FROM (SELECT COALESCE(@run_at::timestamptz, now() + @delay) AS run_at) r
             WHERE NOT EXISTS (SELECT 1 FROM existing)
             ON CONFLICT DO NOTHING
@@ -43,7 +43,7 @@ public sealed partial class PgBoltStore
         ),
         q AS (
             INSERT INTO {schema}.queue ({{QueueInsertColumns}})
-            SELECT @id, @queue, @priority, r.run_at, r.run_at <= now(), @max_attempts, @unique_key, @unique_cooldown
+            SELECT @id, @queue, @priority, r.run_at, r.run_at <= now(), @max_attempts, @unique_key, @unique_cooldown, @unique_cooldown_trigger
             FROM (SELECT COALESCE(@run_at::timestamptz, now() + @delay) AS run_at) r
             WHERE NOT EXISTS (SELECT 1 FROM existing)
               AND NOT EXISTS (SELECT 1 FROM {schema}.unique_cooldowns
@@ -69,7 +69,8 @@ public sealed partial class PgBoltStore
                 run_at = COALESCE(@run_at::timestamptz, now() + @delay),
                 ready = COALESCE(@run_at::timestamptz, now() + @delay) <= now(),
                 max_attempts = @max_attempts,
-                unique_cooldown = @unique_cooldown
+                unique_cooldown = @unique_cooldown,
+                unique_cooldown_trigger = @unique_cooldown_trigger
             WHERE q.job_id = @existing_id
               AND q.lease_owner IS NULL
               AND q.await_condition IS NULL
@@ -113,7 +114,7 @@ public sealed partial class PgBoltStore
     private const string EnqueueQueueCte = $$"""
         q AS (
             INSERT INTO {schema}.queue ({{QueueInsertColumns}})
-            SELECT id, @queue, @priority, r.run_at, r.run_at <= now(), @max_attempts, unique_key, @unique_cooldown
+            SELECT id, @queue, @priority, r.run_at, r.run_at <= now(), @max_attempts, unique_key, @unique_cooldown, @unique_cooldown_trigger
             FROM input CROSS JOIN LATERAL (SELECT COALESCE(input.run_at, now() + @delay) AS run_at) r
             ORDER BY unique_key, id
             ON CONFLICT DO NOTHING
@@ -178,9 +179,9 @@ public sealed partial class PgBoltStore
         {{EnqueueQueueCte}}
         j AS (
             INSERT INTO {schema}.jobs (id, type, queue, priority, args, state, max_attempts, retry_delays,
-                                       unique_key, trace_parent, created_at, recurring_id, scheduled_at)
+                                       unique_key, trace_parent, trace_state, baggage, created_at, recurring_id, scheduled_at)
             SELECT i.id, @type, @queue, @priority, i.args, 0, @max_attempts, @retry_delays,
-                   i.unique_key, @trace_parent, now(), i.recurring_id, COALESCE(i.scheduled_at, now())
+                   i.unique_key, @trace_parent, @trace_state, @baggage, now(), i.recurring_id, COALESCE(i.scheduled_at, now())
             FROM input i JOIN q ON q.job_id = i.id
         )
         {{EnqueueResultSelect}}
@@ -201,12 +202,18 @@ public sealed partial class PgBoltStore
         ),
         {{EnqueueInputCtes}}
         q AS (
-            INSERT INTO {schema}.queue ({{QueueInsertColumns}}, parent_id, await_condition, batch_id, notify)
+            INSERT INTO {schema}.queue ({{QueueInsertColumns}}, parent_id, await_condition, batch_id, notify, deadline_at)
             SELECT id, @queue, @priority, r.run_at, input.continuation IS NULL AND r.run_at <= now(), @max_attempts, unique_key,
-                   @unique_cooldown, parent_id, continuation, batch_id, notify
+                   @unique_cooldown, @unique_cooldown_trigger, parent_id, continuation, batch_id, notify,
+                   CASE WHEN input.continuation IS NULL AND @deadline_timeout::interval IS NOT NULL THEN now() + @deadline_timeout::interval ELSE NULL END
             FROM input CROSS JOIN LATERAL (
                 SELECT CASE WHEN input.continuation IS NULL THEN COALESCE(input.run_at, now() + @delay)
                             ELSE 'infinity'::timestamptz END AS run_at) r
+            WHERE input.unique_key IS NULL
+               OR NOT EXISTS (
+                   SELECT 1 FROM {schema}.unique_cooldowns cd
+                   WHERE cd.unique_key = input.unique_key AND cd.expires_at > now()
+               )
             ORDER BY unique_key, id
             ON CONFLICT DO NOTHING
             RETURNING job_id
@@ -312,7 +319,8 @@ public sealed partial class PgBoltStore
         UniqueConflictPolicy uniqueConflict,
         TimeSpan? uniqueCooldown,
         NpgsqlTransaction? transaction,
-        CancellationToken ct)
+        CancellationToken ct,
+        UniqueCooldownTrigger uniqueCooldownTrigger = UniqueCooldownTrigger.OnSucceeded)
     {
         ArgumentNullException.ThrowIfNull(argsUtf8);
         if (delay < TimeSpan.Zero)
@@ -341,10 +349,9 @@ public sealed partial class PgBoltStore
             return await EnqueueSingleOnceAsync(
                 conn, transaction, id, type, queue, priority, maxAttempts, retryDelaysSeconds,
                 traceParent, traceState, baggage, headersUtf8, delay, argsUtf8, runAtUtc, uniqueKey,
-                uniqueConflict, uniqueCooldown, ct);
+                uniqueConflict, uniqueCooldown, uniqueCooldownTrigger, ct);
         }
 
-        var transientRetried = false;
         for (var attempt = 1; ; attempt++)
         {
             try
@@ -353,18 +360,14 @@ public sealed partial class PgBoltStore
                 return await EnqueueSingleOnceAsync(
                     conn, null, id, type, queue, priority, maxAttempts, retryDelaysSeconds,
                     traceParent, traceState, baggage, headersUtf8, delay, argsUtf8, runAtUtc, uniqueKey,
-                    uniqueConflict, uniqueCooldown, ct);
+                    uniqueConflict, uniqueCooldown, uniqueCooldownTrigger, ct);
             }
-            catch (PostgresException e) when (attempt < MaxStatementAttempts
-                                              && (IsJobsPrimaryKeyViolation(e) || (_retryOnConflict && DbRetry.IsRetryable(e))))
+            catch (Exception e) when (attempt < MaxStatementAttempts && !ct.IsCancellationRequested
+                                      && ((e is PostgresException pg && IsJobsPrimaryKeyViolation(pg))
+                                          || (_retryOnConflict && DbRetry.IsRetryable(e))))
             {
-                OnRetry?.Invoke(e.SqlState);
+                OnRetry?.Invoke(DbRetry.GetReason(e));
                 await Task.Delay(DbRetry.GetDelay(attempt), ct);
-            }
-            catch (NpgsqlException e) when (e is not PostgresException && e.IsTransient && !transientRetried)
-            {
-                OnRetry?.Invoke("transient");
-                transientRetried = true;
             }
         }
     }
@@ -388,10 +391,11 @@ public sealed partial class PgBoltStore
         string? uniqueKey,
         UniqueConflictPolicy uniqueConflict,
         TimeSpan? uniqueCooldown,
+        UniqueCooldownTrigger uniqueCooldownTrigger,
         CancellationToken ct)
     {
         var useCooldown = uniqueCooldown is { } cd && cd > TimeSpan.Zero && uniqueKey is not null;
-        var useLockTimeout = tx is null && _lockTimeoutText is not null;
+        var useLockTimeout = tx is null && HasSessionTimeouts;
         var sql = useCooldown ? EnqueueSingleCooldownSql : EnqueueSingleSql;
         bool created;
         bool existed;
@@ -414,7 +418,7 @@ public sealed partial class PgBoltStore
 
             var insertCmd = new NpgsqlBatchCommand(sql);
             BindSingleEnqueue(insertCmd.Parameters, id, type, queue, priority, maxAttempts, retryDelaysSeconds,
-                traceParent, traceState, baggage, headersUtf8, delay, argsUtf8, runAtUtc, uniqueKey, uniqueCooldown);
+                traceParent, traceState, baggage, headersUtf8, delay, argsUtf8, runAtUtc, uniqueKey, uniqueCooldown, uniqueCooldownTrigger);
             batch.BatchCommands.Add(insertCmd);
             await PrepareAsync(batch, ct);
 
@@ -433,7 +437,7 @@ public sealed partial class PgBoltStore
         {
             await using var cmd = CreateCommand(sql, conn, tx);
             BindSingleEnqueue(cmd.Parameters, id, type, queue, priority, maxAttempts, retryDelaysSeconds,
-                traceParent, traceState, baggage, headersUtf8, delay, argsUtf8, runAtUtc, uniqueKey, uniqueCooldown);
+                traceParent, traceState, baggage, headersUtf8, delay, argsUtf8, runAtUtc, uniqueKey, uniqueCooldown, uniqueCooldownTrigger);
             await PrepareAsync(cmd, ct);
 
             await using var r = await cmd.ExecuteReaderAsync(CommandBehavior.SingleRow, ct);
@@ -485,6 +489,7 @@ public sealed partial class PgBoltStore
             P.AddNullable(ps, "baggage", baggage, NpgsqlDbType.Text);
             P.AddNullable(ps, "headers", headersUtf8, NpgsqlDbType.Jsonb);
             P.AddValue(ps, "unique_cooldown", uniqueCooldown, NpgsqlDbType.Interval);
+            P.Add(ps, "unique_cooldown_trigger", (short)uniqueCooldownTrigger, NpgsqlDbType.Smallint);
             await PrepareAsync(replace, ct);
 
             replaced = await replace.ExecuteNonQueryAsync(ct) > 0;
@@ -509,7 +514,8 @@ public sealed partial class PgBoltStore
         byte[] argsUtf8,
         DateTime? runAtUtc,
         string? uniqueKey,
-        TimeSpan? uniqueCooldown)
+        TimeSpan? uniqueCooldown,
+        UniqueCooldownTrigger uniqueCooldownTrigger)
     {
         P.Add(ps, "id", id);
         P.Add(ps, "args", argsUtf8, NpgsqlDbType.Jsonb);
@@ -525,9 +531,15 @@ public sealed partial class PgBoltStore
         P.AddNullable(ps, "baggage", baggage, NpgsqlDbType.Text);
         P.AddNullable(ps, "headers", headersUtf8, NpgsqlDbType.Jsonb);
         P.AddValue(ps, "unique_cooldown", uniqueCooldown, NpgsqlDbType.Interval);
+        P.Add(ps, "unique_cooldown_trigger", (short)uniqueCooldownTrigger, NpgsqlDbType.Smallint);
         P.Add(ps, "delay", delay);
     }
 
+    /// <summary>Enqueues a batch of jobs in one statement, optionally inside a caller-supplied transaction.</summary>
+    /// <param name="batch">Batch payload containing shared scalars and per-row arrays.</param>
+    /// <param name="transaction">Optional READ COMMITTED transaction to enlist in.</param>
+    /// <param name="ct">Token for cancelling the operation.</param>
+    /// <returns>One <see cref="EnqueueRowResult"/> per input row, in order.</returns>
     public async Task<IReadOnlyList<EnqueueRowResult>> EnqueueAsync(EnqueueBatch batch, NpgsqlTransaction? transaction, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(batch);
@@ -540,7 +552,6 @@ public sealed partial class PgBoltStore
             return await EnqueueOnceAsync(conn, transaction, batch, ct);
         }
 
-        var transientRetried = false;
         for (var attempt = 1; ; attempt++)
         {
             try
@@ -548,17 +559,13 @@ public sealed partial class PgBoltStore
                 await using var conn = await _dataSource.OpenConnectionAsync(ct);
                 return await EnqueueOnceAsync(conn, null, batch, ct);
             }
-            catch (PostgresException e) when (attempt < MaxStatementAttempts
-                                              && (IsJobsPrimaryKeyViolation(e) || (_retryOnConflict && DbRetry.IsRetryable(e))))
+            catch (Exception e) when (attempt < MaxStatementAttempts && !ct.IsCancellationRequested
+                                      && ((e is PostgresException pg && IsJobsPrimaryKeyViolation(pg))
+                                          || (_retryOnConflict && DbRetry.IsRetryable(e))))
             {
                 // 23505 по PK jobs: исходная попытка закоммитилась между снимком existing и вставкой — повтор увидит её (§5.1).
-                OnRetry?.Invoke(e.SqlState);
+                OnRetry?.Invoke(DbRetry.GetReason(e));
                 await Task.Delay(DbRetry.GetDelay(attempt), ct);
-            }
-            catch (NpgsqlException e) when (e is not PostgresException && e.IsTransient && !transientRetried)
-            {
-                OnRetry?.Invoke("transient");
-                transientRetried = true;
             }
         }
     }
@@ -576,7 +583,7 @@ public sealed partial class PgBoltStore
         var resolved = 0;
 
         // Populate directly by unnest ordinality — no Dictionary<Guid, int> or intermediate bool[] buffers.
-        if (tx is null && _lockTimeoutText is not null)
+        if (tx is null && HasSessionTimeouts)
         {
             await using var batch = CreateBatch(conn);
             AddLockTimeoutCommand(batch);
@@ -710,6 +717,12 @@ public sealed partial class PgBoltStore
         P.AddNullable(ps, "trace_state", b.TraceState, NpgsqlDbType.Text);
         P.AddNullable(ps, "baggage", b.Baggage, NpgsqlDbType.Text);
         P.AddValue(ps, "unique_cooldown", b.UniqueCooldown, NpgsqlDbType.Interval);
+        P.Add(ps, "unique_cooldown_trigger", (short)b.UniqueCooldownTrigger, NpgsqlDbType.Smallint);
+        if (b.ParentIds is not null)
+        {
+            P.AddValue(ps, "deadline_timeout", b.DeadlineTimeout, NpgsqlDbType.Interval);
+        }
+
         P.Add(ps, "delay", b.Delay);
     }
 

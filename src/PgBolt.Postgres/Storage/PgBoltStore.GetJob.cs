@@ -7,7 +7,8 @@ public sealed partial class PgBoltStore
     private const string JobInfoBaseColumns = """
         j.id, j.type, j.queue, j.priority, j.args, j.state, j.attempt, j.max_attempts, j.created_at,
                j.started_at, j.finished_at, j.server_id, j.unique_key,
-               j.recurring_id, j.scheduled_at, j.parent_id, j.batch_id, j.continuation, j.headers
+               j.recurring_id, j.scheduled_at, j.parent_id, j.batch_id, j.continuation, j.headers,
+               j.progress, j.progress_message
         """;
 
     private const string JobInfoQueueColumns = """
@@ -33,6 +34,10 @@ public sealed partial class PgBoltStore
     private string GetJobSql => field ??= Render(GetJobTemplate);
     private string GetEventsSql => field ??= Render(GetEventsTemplate);
 
+    /// <summary>Fetches job details and recent lifecycle events for <paramref name="jobId"/>.</summary>
+    /// <param name="jobId">Identifier of the job to fetch.</param>
+    /// <param name="ct">Token for cancelling the operation.</param>
+    /// <returns>The job view, or <see langword="null"/> if not found.</returns>
     public Task<JobInfo?> GetJobAsync(Guid jobId, CancellationToken ct) =>
         RunAsync<JobInfo?>(async c =>
         {
@@ -78,32 +83,34 @@ public sealed partial class PgBoltStore
     private static JobInfo ReadJobInfoWithQueue(NpgsqlDataReader r)
     {
         var stored = r.GetInt16(5);
-        var inQueue = r.GetBoolean(19);
-        var ready = inQueue && r.GetBoolean(21);
-        var leaseOwner = r.GetNullableValue<Guid>(22);
-        var awaiting = inQueue && !r.IsDBNull(26);
+        var inQueue = r.GetBoolean(21);
+        var ready = inQueue && r.GetBoolean(23);
+        var leaseOwner = r.GetNullableValue<Guid>(24);
+        var awaiting = inQueue && !r.IsDBNull(28);
         var state = Derive(stored, inQueue, ready, leaseOwner, awaiting);
         using var args = System.Text.Json.JsonDocument.Parse(r.GetFieldValue<byte[]>(4));
         var parentId = r.GetNullableValue<Guid>(15);
         var batchId = r.GetNullableValue<Guid>(16);
         var continuation = r.GetNullableValue<short>(17);
         var headers = ReadHeaders(r, 18);
-        var cancelReason = inQueue ? r.GetNullable<string>(27) : null;
+        var progress = r.GetNullableValue<short>(19);
+        var progressMessage = r.GetNullable<string>(20);
+        var cancelReason = inQueue ? r.GetNullable<string>(29) : null;
         return new JobInfo(
             new JobId(r.GetGuid(0)),
             r.GetString(1),
             r.GetString(2),
             r.GetInt16(3),
             state,
-            inQueue ? r.GetInt32(23) : r.GetInt32(6),
+            inQueue ? r.GetInt32(25) : r.GetInt32(6),
             r.GetInt32(7),
             r.GetFieldValue<DateTimeOffset>(8),
-            inQueue && !awaiting ? r.GetFieldValue<DateTimeOffset>(20) : null,
-            state == JobState.Processing ? r.GetNullableValue<DateTimeOffset>(24) : r.GetNullableValue<DateTimeOffset>(9),
+            inQueue && !awaiting ? r.GetFieldValue<DateTimeOffset>(22) : null,
+            state == JobState.Processing ? r.GetNullableValue<DateTimeOffset>(26) : r.GetNullableValue<DateTimeOffset>(9),
             r.GetNullableValue<DateTimeOffset>(10),
             state == JobState.Processing ? leaseOwner : r.GetNullableValue<Guid>(11),
             r.GetNullable<string>(12),
-            inQueue && r.GetBoolean(25),
+            inQueue && r.GetBoolean(27),
             args.RootElement.Clone(),
             [],
             r.GetNullable<string>(13),
@@ -113,7 +120,9 @@ public sealed partial class PgBoltStore
             batchId is { } b ? new BatchId(b) : null,
             WorkflowCodes.Condition(continuation),
             headers,
-            cancelReason);
+            cancelReason,
+            progress is { } p ? (int)p : null,
+            progressMessage);
     }
 
     /// <summary>Reads <see cref="JobInfoBaseColumns"/> for terminal jobs with no queue join.</summary>
@@ -124,6 +133,8 @@ public sealed partial class PgBoltStore
         var batchId = r.GetNullableValue<Guid>(16);
         var continuation = r.GetNullableValue<short>(17);
         var headers = ReadHeaders(r, 18);
+        var progress = r.GetNullableValue<short>(19);
+        var progressMessage = r.GetNullable<string>(20);
         return new JobInfo(
             new JobId(r.GetGuid(0)),
             r.GetString(1),
@@ -147,7 +158,10 @@ public sealed partial class PgBoltStore
             WorkflowCodes.ParentBatch(continuation, parentId),
             batchId is { } b ? new BatchId(b) : null,
             WorkflowCodes.Condition(continuation),
-            headers);
+            headers,
+            null,
+            progress is { } p ? (int)p : null,
+            progressMessage);
     }
 
     /// <summary>

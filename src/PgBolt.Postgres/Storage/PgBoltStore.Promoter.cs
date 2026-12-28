@@ -38,7 +38,8 @@ public sealed partial class PgBoltStore
                     await r.ReadAsync(c);
                     return (r.GetInt32(0), r.GetFieldValue<string[]>(1));
                 },
-                ct);
+                ct,
+                applyLockTimeout: true);
             total += promoted;
             queues.UnionWith(names);
             if (promoted < batchSize)

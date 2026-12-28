@@ -31,8 +31,8 @@ internal sealed class JobNode(Guid id, WorkflowScope scope, WorkflowNode? parent
     public JobDescriptor? Descriptor { get; } = descriptor;
 
     public string? JobName { get; } = jobName;
-    public string ArgsJson { get; } = argsJson;
-    public StepOptions? Options { get; } = options;
+    public string ArgsJson { get; set; } = argsJson;
+    public StepOptions? Options { get; set; } = options;
     public override bool IsBatch => false;
 }
 

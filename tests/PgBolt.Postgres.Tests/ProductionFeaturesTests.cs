@@ -1307,11 +1307,13 @@ public sealed class WaveF2ATests(PostgresFixture pg) : IAsyncLifetime
         Assert.Equal(3L, partCount);
 
         var applied = await runner.MigrateAsync(Ct);
-        Assert.Equal(2, applied); // V004 + V005
+        Assert.Equal(4, applied); // V004 + V005 + V006 + V007
 
         Assert.True(await db.ScalarAsync<bool>("SELECT to_regprocedure('{schema}.read_jobs(uuid[])') IS NOT NULL"));
         Assert.True(await db.ScalarAsync<bool>("SELECT to_regprocedure('{schema}.read_jobs_v2(uuid[])') IS NOT NULL"));
+        Assert.True(await db.ScalarAsync<bool>("SELECT to_regprocedure('{schema}.read_jobs_v3(uuid[])') IS NOT NULL"));
         Assert.True(await db.ScalarAsync<bool>("SELECT to_regclass('{schema}.batches_deadline') IS NOT NULL"));
+        Assert.True(await db.ScalarAsync<bool>("SELECT to_regclass('{schema}.queue_deadline') IS NOT NULL"));
         Assert.True(await db.ScalarAsync<bool>("SELECT pg_get_indexdef(to_regclass('{schema}.jobs_parent')) LIKE '%ARRAY[1, 2, 3, 4, 6, 7, 8, 9]%'"));
 
         // Every child partition has a valid attached jobs_parent index.
@@ -1417,8 +1419,7 @@ public sealed class WaveF2ATests(PostgresFixture pg) : IAsyncLifetime
         await using var sp = BuildProvider(o => o.AddEnqueueFilter<SetUniqueKeyFilter>());
         await sp.GetRequiredService<PgBoltInitializer>().StartAsync(Ct);
         var client = sp.GetRequiredService<IJobClient>();
-        var wf = await client.Workflow().StartBatch(b => b.Enqueue(new ProdTestArgs("seed"))).SubmitAsync(Ct);
-        var batchId = Assert.Single(wf.Batches);
+        var batchId = await client.CreateOpenBatchAsync(ct: Ct);
 
         await Assert.ThrowsAsync<ArgumentException>(() =>
             client.AddToBatchAsync(batchId, new ProdTestArgs("bad"), ct: Ct).AsTask());
@@ -1479,7 +1480,7 @@ public sealed class WaveF2ATests(PostgresFixture pg) : IAsyncLifetime
                 )
                 """);
 
-            Assert.Equal(1, await runner.MigrateAsync(Ct));
+            Assert.Equal(3, await runner.MigrateAsync(Ct)); // V005 + V006 + V007
 
             foreach (var name in new[] { "queue_await_jobs", "batches_await_jobs", "batches_deadline", "jobs_parent" })
             {

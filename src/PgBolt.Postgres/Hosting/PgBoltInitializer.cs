@@ -41,6 +41,7 @@ public sealed partial class PgBoltInitializer : IHostedService
     /// </summary>
     internal Task Ready => _ready.Task;
 
+    /// <inheritdoc />
     public async Task StartAsync(CancellationToken cancellationToken)
     {
         try
@@ -91,6 +92,7 @@ public sealed partial class PgBoltInitializer : IHostedService
         }
     }
 
+    /// <inheritdoc />
     public async Task StopAsync(CancellationToken cancellationToken)
     {
         if (_stop is null || BackgroundRetry is null)

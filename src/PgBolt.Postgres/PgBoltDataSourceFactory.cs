@@ -17,8 +17,16 @@ internal static class PgBoltDataSourceFactory
         var builder = new NpgsqlSlimDataSourceBuilder(csb.ConnectionString);
         builder.EnableArrays();
         builder.EnableTransportSecurity();
+        if (IsMultiHost(csb.Host))
+        {
+            return builder.BuildMultiHost();
+        }
+
         return builder.Build();
     }
+
+    internal static bool IsMultiHost(string? host) =>
+        host is not null && host.Contains(',', StringComparison.Ordinal);
 }
 
 internal sealed class PgBoltDataSource(NpgsqlDataSource value, bool owned) : IAsyncDisposable

@@ -19,7 +19,7 @@ public sealed partial class PgBoltStore
             SET cancel_requested = true,
                 cancel_reason = COALESCE(@reason, t.cancel_reason)
             FROM b
-            WHERE t.id = b.id AND b.state IN (0, 1) AND NOT b.cancel_requested
+            WHERE t.id = b.id AND b.state IN (0, 1, 5) AND NOT b.cancel_requested
             RETURNING t.id
         ),
         s AS (INSERT INTO {schema}.completions (node_id, kind) SELECT id, 6 FROM u RETURNING 1)
@@ -30,7 +30,7 @@ public sealed partial class PgBoltStore
         WITH expired AS MATERIALIZED (
             SELECT id FROM {schema}.batches
             WHERE deadline_at IS NOT NULL AND state <> 2 AND deadline_at <= now()
-              AND state IN (0, 1) AND NOT cancel_requested
+              AND state IN (0, 1, 5) AND NOT cancel_requested
             ORDER BY deadline_at, id
             LIMIT @lim
             FOR NO KEY UPDATE SKIP LOCKED
@@ -129,7 +129,7 @@ public sealed partial class PgBoltStore
             SELECT cancel_requested, cancel_reason FROM {schema}.batches WHERE id = @node
         ),
         c AS MATERIALIZED (
-            SELECT id, state IN (0, 1) AND NOT cancel_requested AS open FROM {schema}.batches
+            SELECT id, state IN (0, 1, 5) AND NOT cancel_requested AS open FROM {schema}.batches
             WHERE parent_batch_id = @node AND parent_batch_id IS NOT NULL AND id > @cursor AND (SELECT cancel_requested FROM b)
             ORDER BY id
             LIMIT @lim
@@ -144,7 +144,7 @@ public sealed partial class PgBoltStore
             UPDATE {schema}.batches t
             SET cancel_requested = true,
                 cancel_reason = COALESCE((SELECT cancel_reason FROM b), t.cancel_reason)
-            FROM lk WHERE t.id = lk.id AND lk.state IN (0, 1) AND NOT lk.cancel_requested
+            FROM lk WHERE t.id = lk.id AND lk.state IN (0, 1, 5) AND NOT lk.cancel_requested
             RETURNING t.id
         ),
         s AS (
@@ -178,22 +178,88 @@ public sealed partial class PgBoltStore
         FROM {schema}.jobs j LEFT JOIN {schema}.queue q ON q.job_id = j.id
         WHERE j.batch_id = @batch_id AND j.batch_id IS NOT NULL
           AND (@after_id::uuid IS NULL OR j.id > @after_id)
+          AND (
+              @state::smallint IS NULL
+              OR (@state = 0 AND j.state = 0 AND q.job_id IS NOT NULL AND q.ready AND q.lease_owner IS NULL AND q.await_condition IS NULL)
+              OR (@state = 1 AND j.state = 0 AND q.job_id IS NOT NULL AND NOT q.ready AND q.lease_owner IS NULL AND q.await_condition IS NULL)
+              OR (@state = 2 AND j.state = 0 AND q.lease_owner IS NOT NULL)
+              OR (@state = 3 AND j.state = 2)
+              OR (@state = 4 AND j.state = 3)
+              OR (@state = 5 AND j.state = 4)
+              OR (@state = 6 AND j.state = 0 AND q.await_condition IS NOT NULL)
+          )
         ORDER BY j.id
         LIMIT @lim
         """;
 
-    private const string AddToBatchLockTemplate = """
-        UPDATE {schema}.batches
-        SET total = total + 1
-        WHERE id = @batch_id AND state IN (0, 1) AND NOT cancel_requested
-        RETURNING state
+    private const string CreateOpenBatchTemplate = """
+        INSERT INTO {schema}.batches (id, parent_batch_id, state, total, created_at, deadline_at)
+        VALUES (@id, NULL, 5, 0, now(),
+                CASE WHEN @timeout::interval IS NOT NULL THEN now() + @timeout::interval ELSE NULL END)
+        ON CONFLICT (id) DO NOTHING
         """;
 
-    private const string BatchExistsTemplate = "SELECT state, cancel_requested FROM {schema}.batches WHERE id = @batch_id";
+    private const string CreateNestedOpenBatchTemplate = """
+        WITH ins AS (
+            INSERT INTO {schema}.batches (id, parent_batch_id, state, total, created_at, deadline_at)
+            VALUES (@id, @parent_batch_id, 5, 0, now(),
+                    CASE WHEN @timeout::interval IS NOT NULL THEN now() + @timeout::interval ELSE NULL END)
+            ON CONFLICT (id) DO NOTHING
+            RETURNING id
+        )
+        UPDATE {schema}.batches
+        SET total = total + 1
+        WHERE id = @parent_batch_id AND EXISTS (SELECT 1 FROM ins)
+        """;
+
+    private const string SealBatchTemplate = """
+        WITH b AS MATERIALIZED (
+            SELECT id, parent_batch_id, total, succeeded, failed, cancelled, cancel_requested
+            FROM {schema}.batches
+            WHERE id = @id AND state = 5
+            FOR NO KEY UPDATE
+        ),
+        n AS (
+            SELECT id, parent_batch_id,
+                   CASE
+                       WHEN total = 0 AND cancel_requested THEN 4::smallint
+                       WHEN total = 0 THEN 2::smallint
+                       WHEN succeeded + failed + cancelled = total THEN
+                           CASE WHEN cancelled > 0 THEN 4::smallint WHEN failed > 0 THEN 3::smallint ELSE 2::smallint END
+                       ELSE 0::smallint
+                   END AS new_state
+            FROM b
+        ),
+        u AS (
+            UPDATE {schema}.batches t
+            SET state = n.new_state,
+                finished_at = CASE WHEN n.new_state IN (2, 3, 4) THEN now() ELSE NULL END
+            FROM n
+            WHERE t.id = n.id
+            RETURNING t.id, n.new_state, n.parent_batch_id
+        ),
+        s AS (
+            INSERT INTO {schema}.completions (node_id, kind, batch_id)
+            SELECT id, new_state, parent_batch_id FROM u WHERE new_state IN (2, 3, 4)
+            RETURNING 1
+        )
+        SELECT EXISTS (SELECT 1 FROM u) AS sealed, (SELECT count(*) FROM s) AS signals
+        """;
+
+    private const string LockBatchForAddTemplate = """
+        SELECT state, cancel_requested FROM {schema}.batches WHERE id = @batch_id FOR NO KEY UPDATE
+        """;
+
+    private const string IncrementBatchTotalTemplate = """
+        UPDATE {schema}.batches SET total = total + @inserted WHERE id = @batch_id
+        """;
 
     private string ListBatchJobsSql => field ??= Render(ListBatchJobsTemplate);
-    private string AddToBatchLockSql => field ??= Render(AddToBatchLockTemplate);
-    private string BatchExistsSql => field ??= Render(BatchExistsTemplate);
+    private string CreateOpenBatchSql => field ??= Render(CreateOpenBatchTemplate);
+    private string CreateNestedOpenBatchSql => field ??= Render(CreateNestedOpenBatchTemplate);
+    private string SealBatchSql => field ??= Render(SealBatchTemplate);
+    private string LockBatchForAddSql => field ??= Render(LockBatchForAddTemplate);
+    private string IncrementBatchTotalSql => field ??= Render(IncrementBatchTotalTemplate);
 
     /// <summary>
     /// Returns NotFound for a missing batch, AlreadyFinished for a terminal batch, and CancellationRequested otherwise. A repeated request sends no
@@ -239,20 +305,273 @@ public sealed partial class PgBoltStore
             CommandBehavior.SingleRow);
     }
 
-    internal Task<IReadOnlyList<JobInfo>> ListBatchJobsAsync(Guid batchId, int limit, Guid? afterId, CancellationToken ct)
+    internal Task<IReadOnlyList<JobInfo>> ListBatchJobsAsync(Guid batchId, int limit, Guid? afterId, CancellationToken ct) =>
+        ListBatchJobsAsync(batchId, state: null, limit, afterId, ct);
+
+    internal Task<IReadOnlyList<JobInfo>> ListBatchJobsAsync(Guid batchId, JobState? state, int limit, Guid? afterId, CancellationToken ct)
     {
         var clamped = Math.Clamp(limit, 1, 1000);
+        short? stateFilter = state switch
+        {
+            null => null,
+            JobState.Enqueued => 0,
+            JobState.Scheduled => 1,
+            JobState.Processing => 2,
+            JobState.Succeeded => 3,
+            JobState.Failed => 4,
+            JobState.Cancelled => 5,
+            JobState.Awaiting => 6,
+            _ => throw new ArgumentOutOfRangeException(nameof(state), state, "Unknown job state."),
+        };
+
         return QueryAsync(
             ListBatchJobsSql,
-            (BatchId: batchId, Limit: clamped, AfterId: afterId),
+            (BatchId: batchId, State: stateFilter, Limit: clamped, AfterId: afterId),
             static (ps, s) =>
             {
                 P.Add(ps, "batch_id", s.BatchId);
                 P.AddValue(ps, "after_id", s.AfterId, NpgsqlTypes.NpgsqlDbType.Uuid);
+                P.AddValue(ps, "state", s.State, NpgsqlTypes.NpgsqlDbType.Smallint);
                 P.Add(ps, "lim", s.Limit);
             },
             static (r, s, c) => r.ReadListAsync(ReadJobInfoWithQueue, c, s.Limit),
             ct);
+    }
+
+    internal Task<Guid> CreateOpenBatchAsync(TimeSpan? timeout, Guid? parentBatchId, CancellationToken ct) =>
+        CreateOpenBatchAsync(Guid.CreateVersion7(), timeout, parentBatchId, ct);
+
+    internal async Task<Guid> CreateOpenBatchAsync(Guid id, TimeSpan? timeout, Guid? parentBatchId, CancellationToken ct)
+    {
+        if (timeout is { } t && t <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(timeout), t, "Batch timeout must be positive.");
+        }
+
+        if (parentBatchId is not { } parentId)
+        {
+            await NonQueryAsync(
+                CreateOpenBatchSql,
+                (Id: id, Timeout: timeout),
+                static (ps, s) =>
+                {
+                    P.Add(ps, "id", s.Id);
+                    P.AddValue(ps, "timeout", s.Timeout, NpgsqlTypes.NpgsqlDbType.Interval);
+                },
+                ct);
+            return id;
+        }
+
+        await RunAsync(async c =>
+        {
+            await using var conn = await _dataSource.OpenConnectionAsync(c);
+            await using var tx = await conn.BeginTransactionAsync(IsolationLevel.ReadCommitted, c);
+
+            short parentState;
+            bool cancelRequested;
+            await using (var lockCmd = CreateCommand(LockBatchForAddSql, conn, tx))
+            {
+                P.Add(lockCmd.Parameters, "batch_id", parentId);
+                await using var r = await lockCmd.ExecuteReaderAsync(CommandBehavior.SingleRow, c);
+                if (!await r.ReadAsync(c))
+                {
+                    throw new ParentNotFoundException(parentId);
+                }
+
+                parentState = r.GetInt16(0);
+                cancelRequested = r.GetBoolean(1);
+            }
+
+            if (cancelRequested)
+            {
+                throw new InvalidOperationException(
+                    $"Cannot create nested batch under batch '{parentId}' because cancellation has been requested.");
+            }
+
+            if (parentState is not (0 or 1 or 5))
+            {
+                throw new InvalidOperationException(
+                    $"Cannot create nested batch under batch '{parentId}' in state {(BatchState)parentState}.");
+            }
+
+            await using (var insertCmd = CreateCommand(CreateNestedOpenBatchSql, conn, tx))
+            {
+                P.Add(insertCmd.Parameters, "id", id);
+                P.Add(insertCmd.Parameters, "parent_batch_id", parentId);
+                P.AddValue(insertCmd.Parameters, "timeout", timeout, NpgsqlTypes.NpgsqlDbType.Interval);
+                await PrepareAsync(insertCmd, c);
+                await insertCmd.ExecuteNonQueryAsync(c);
+            }
+
+            await tx.CommitAsync(c);
+            return id;
+        }, ct);
+
+        return id;
+    }
+
+    internal Task<bool> SealBatchAsync(Guid batchId, CancellationToken ct) =>
+        QueryAndSignalAsync(
+            SealBatchSql,
+            batchId,
+            static (ps, id) => P.Add(ps, "id", id),
+            static async (r, _, c) =>
+            {
+                await r.ReadAsync(c);
+                return (r.GetBoolean(0), r.GetInt64(1));
+            },
+            ct,
+            CommandBehavior.SingleRow,
+            applyLockTimeout: true);
+
+    internal Task<(IReadOnlyList<EnqueueRowResult> Rows, bool Activated)> AddManyToBatchAsync(
+        Guid batchId,
+        string type,
+        string queue,
+        short priority,
+        int maxAttempts,
+        int[]? retryDelaysSeconds,
+        string? traceParent,
+        string? traceState,
+        string? baggage,
+        byte[]?[]? headersUtf8,
+        TimeSpan delay,
+        Guid[] jobIds,
+        byte[][] argsUtf8,
+        DateTime?[] runAtUtc,
+        NpgsqlTransaction? transaction,
+        CancellationToken ct)
+    {
+        if (transaction is not null)
+        {
+            var conn = transaction.Connection ?? throw new InvalidOperationException("The transaction is already completed.");
+            return AddManyToBatchCoreAsync(conn, transaction, batchId, type, queue, priority, maxAttempts,
+                retryDelaysSeconds, traceParent, traceState, baggage, headersUtf8, delay, jobIds, argsUtf8, runAtUtc, ct);
+        }
+
+        return RunAsync(async c =>
+        {
+            await using var conn = await _dataSource.OpenConnectionAsync(c);
+            await using var tx = await conn.BeginTransactionAsync(IsolationLevel.ReadCommitted, c);
+            var res = await AddManyToBatchCoreAsync(conn, tx, batchId, type, queue, priority, maxAttempts,
+                retryDelaysSeconds, traceParent, traceState, baggage, headersUtf8, delay, jobIds, argsUtf8, runAtUtc, c);
+            await tx.CommitAsync(c);
+            return res;
+        }, ct);
+    }
+
+    private async Task<short> LockOpenBatchAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Guid batchId, CancellationToken ct)
+    {
+        await using var check = CreateCommand(LockBatchForAddSql, conn, tx);
+        P.Add(check.Parameters, "batch_id", batchId);
+        await using var r = await check.ExecuteReaderAsync(CommandBehavior.SingleRow, ct);
+        if (!await r.ReadAsync(ct))
+        {
+            throw new InvalidOperationException($"Batch '{batchId}' does not exist.");
+        }
+
+        var state = r.GetInt16(0);
+        var cancelReq = r.GetBoolean(1);
+        if (cancelReq)
+        {
+            throw new InvalidOperationException(
+                $"Cannot add jobs to batch '{batchId}' because cancellation has been requested.");
+        }
+
+        if (state is not (0 or 1 or 5))
+        {
+            throw new InvalidOperationException(
+                $"Cannot add jobs to batch '{batchId}' in state {(BatchState)state}.");
+        }
+
+        return state;
+    }
+
+    private async Task IncrementBatchTotalAsync(
+        NpgsqlConnection conn, NpgsqlTransaction tx, Guid batchId, int inserted, CancellationToken ct)
+    {
+        if (inserted <= 0)
+        {
+            return;
+        }
+
+        await using var cmd = CreateCommand(IncrementBatchTotalSql, conn, tx);
+        P.Add(cmd.Parameters, "batch_id", batchId);
+        P.Add(cmd.Parameters, "inserted", inserted);
+        await PrepareAsync(cmd, ct);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    private async Task<(IReadOnlyList<EnqueueRowResult> Rows, bool Activated)> AddManyToBatchCoreAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction tx,
+        Guid batchId,
+        string type,
+        string queue,
+        short priority,
+        int maxAttempts,
+        int[]? retryDelaysSeconds,
+        string? traceParent,
+        string? traceState,
+        string? baggage,
+        byte[]?[]? headersUtf8,
+        TimeSpan delay,
+        Guid[] jobIds,
+        byte[][] argsUtf8,
+        DateTime?[] runAtUtc,
+        CancellationToken ct)
+    {
+        var batchState = await LockOpenBatchAsync(conn, tx, batchId, ct);
+
+        var count = jobIds.Length;
+        var awaiting = batchState == WorkflowCodes.BatchAwaiting;
+        var parentIds = new Guid?[count];
+        var continuations = new short?[count];
+        var notify = new bool[count];
+        var batchIds = new Guid?[count];
+        Array.Fill(notify, true);
+        Array.Fill(batchIds, batchId);
+        if (awaiting)
+        {
+            Array.Fill(parentIds, batchId);
+            Array.Fill(continuations, WorkflowCodes.Activation);
+        }
+
+        var batch = new EnqueueBatch(type, queue, priority, maxAttempts, retryDelaysSeconds, traceParent, delay,
+            jobIds, [], runAtUtc, new string?[count])
+        {
+            ArgsUtf8 = argsUtf8,
+            ParentIds = parentIds,
+            Continuations = continuations,
+            Notify = notify,
+            BatchIds = batchIds,
+            TraceState = traceState,
+            Baggage = baggage,
+            HeadersUtf8 = headersUtf8,
+        };
+
+        var results = new EnqueueRowResult[count];
+        var insertedCount = 0;
+        await using (var cmd = CreateCommand(EnqueueSqlFor(batch), conn, tx))
+        {
+            BindEnqueue(cmd.Parameters, batch);
+            await PrepareAsync(cmd, ct);
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+            {
+                var idx = (int)reader.GetInt64(3) - 1;
+                var created = reader.GetBoolean(1);
+                var existed = reader.GetBoolean(2);
+                results[idx] = new EnqueueRowResult(jobIds[idx], created || existed);
+                if (created)
+                {
+                    insertedCount++;
+                }
+            }
+        }
+
+        await IncrementBatchTotalAsync(conn, tx, batchId, insertedCount, ct);
+        return (results, !awaiting && insertedCount > 0);
     }
 
     internal Task<(EnqueueRowResult Row, bool Activated)> AddToBatchAsync(
@@ -310,31 +629,9 @@ public sealed partial class PgBoltStore
         DateTime? runAtUtc,
         CancellationToken ct)
     {
-        short? batchState;
-        await using (var lockCmd = CreateCommand(AddToBatchLockSql, conn, tx))
-        {
-            P.Add(lockCmd.Parameters, "batch_id", batchId);
-            batchState = await lockCmd.ExecuteScalarAsync(ct) as short?;
-        }
+        var batchState = await LockOpenBatchAsync(conn, tx, batchId, ct);
 
-        if (batchState is null)
-        {
-            await using var check = CreateCommand(BatchExistsSql, conn, tx);
-            P.Add(check.Parameters, "batch_id", batchId);
-            await using var r = await check.ExecuteReaderAsync(CommandBehavior.SingleRow, ct);
-            if (!await r.ReadAsync(ct))
-            {
-                throw new InvalidOperationException($"Batch '{batchId}' does not exist.");
-            }
-
-            var st = (BatchState)r.GetInt16(0);
-            var cancelReq = r.GetBoolean(1);
-            throw new InvalidOperationException(cancelReq
-                ? $"Cannot add jobs to batch '{batchId}' because cancellation has been requested."
-                : $"Cannot add jobs to batch '{batchId}' in state {st}.");
-        }
-
-        var awaiting = batchState.Value == WorkflowCodes.BatchAwaiting;
+        var awaiting = batchState == WorkflowCodes.BatchAwaiting;
         var batch = new EnqueueBatch(type, queue, priority, maxAttempts, retryDelaysSeconds, traceParent, delay,
             [jobId], [argsJson], [runAtUtc], [null])
         {
@@ -347,13 +644,24 @@ public sealed partial class PgBoltStore
             HeadersJson = headersJson is null ? null : [headersJson],
         };
 
-        await using var cmd = CreateCommand(EnqueueSqlFor(batch), conn, tx);
-        BindEnqueue(cmd.Parameters, batch);
-        await PrepareAsync(cmd, ct);
-        await using var reader = await cmd.ExecuteReaderAsync(CommandBehavior.SingleRow, ct);
-        await reader.ReadAsync(ct);
-        var created = reader.GetBoolean(1);
-        return (new EnqueueRowResult(jobId, created), !awaiting && created);
+        bool created;
+        bool existed;
+        await using (var cmd = CreateCommand(EnqueueSqlFor(batch), conn, tx))
+        {
+            BindEnqueue(cmd.Parameters, batch);
+            await PrepareAsync(cmd, ct);
+            await using var reader = await cmd.ExecuteReaderAsync(CommandBehavior.SingleRow, ct);
+            await reader.ReadAsync(ct);
+            created = reader.GetBoolean(1);
+            existed = reader.GetBoolean(2);
+        }
+
+        if (created)
+        {
+            await IncrementBatchTotalAsync(conn, tx, batchId, 1, ct);
+        }
+
+        return (new EnqueueRowResult(jobId, created || existed), !awaiting && created);
     }
 
     /// <summary>

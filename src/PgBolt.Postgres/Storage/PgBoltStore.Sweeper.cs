@@ -29,6 +29,7 @@ public sealed partial class PgBoltStore
                 notify = j.notify OR fin.notify
             FROM fin
             WHERE j.id = fin.job_id
+              AND j.id = ANY(ARRAY(SELECT job_id FROM fin))
             RETURNING j.id, j.batch_id, j.state, fin.notify
         ),
         s AS (
@@ -77,6 +78,7 @@ public sealed partial class PgBoltStore
                 return ((int)r.GetInt64(0), r.GetInt64(1));
             },
             ct,
-            CommandBehavior.SingleRow);
+            CommandBehavior.SingleRow,
+            applyLockTimeout: true);
     }
 }

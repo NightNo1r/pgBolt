@@ -60,6 +60,7 @@ public sealed partial class PgBoltStore
     private string RequeueSql => field ??= Render(RequeueTemplate);
 
     private const int RequeueBatchSize = 50;
+    private const int PurgeBatchSize = 500;
 
     // Drive from partial index job_events_failed (kind IN (2, 3, 7)) to avoid any index on mutable jobs.state.
     private const string ListFailedEventsCte = """
@@ -81,6 +82,7 @@ public sealed partial class PgBoltStore
         WHERE j.state = 3
           AND (@queue::text IS NULL OR j.queue = @queue)
           AND (@type::text IS NULL OR j.type = @type)
+          AND (@batch_id::uuid IS NULL OR j.batch_id = @batch_id)
           AND (@from_utc::timestamptz IS NULL OR j.finished_at >= @from_utc)
           AND (@to_utc::timestamptz IS NULL OR j.finished_at <= @to_utc)
         ORDER BY j.id DESC
@@ -95,15 +97,23 @@ public sealed partial class PgBoltStore
         WHERE j.state = 3
           AND (@queue::text IS NULL OR j.queue = @queue)
           AND (@type::text IS NULL OR j.type = @type)
+          AND (@batch_id::uuid IS NULL OR j.batch_id = @batch_id)
           AND (@from_utc::timestamptz IS NULL OR j.finished_at >= @from_utc)
           AND (@to_utc::timestamptz IS NULL OR j.finished_at <= @to_utc)
         ORDER BY j.id DESC
         LIMIT @lim
         """;
 
+    private const string PurgeFailedChunkTemplate = "DELETE FROM {schema}.jobs WHERE id = ANY(@ids) AND state = 3";
+
     internal string ListFailedSql => field ??= Render(ListFailedTemplate);
     private string ListFailedIdsSql => field ??= Render(ListFailedIdsTemplate);
+    private string PurgeFailedChunkSql => field ??= Render(PurgeFailedChunkTemplate);
 
+    /// <summary>Lists failed jobs matching <paramref name="filter"/> using the partial <c>job_events_failed</c> index.</summary>
+    /// <param name="filter">Optional filter criteria and cursor.</param>
+    /// <param name="ct">Token for cancelling the operation.</param>
+    /// <returns>Matching failed jobs.</returns>
     public Task<IReadOnlyList<JobInfo>> ListFailedAsync(FailedJobFilter? filter, CancellationToken ct)
     {
         var f = filter ?? new FailedJobFilter();
@@ -115,6 +125,7 @@ public sealed partial class PgBoltStore
             {
                 P.AddNullable(ps, "queue", s.Filter.Queue, NpgsqlTypes.NpgsqlDbType.Text);
                 P.AddNullable(ps, "type", s.Filter.Type, NpgsqlTypes.NpgsqlDbType.Text);
+                P.AddValue(ps, "batch_id", s.Filter.BatchId?.Value, NpgsqlTypes.NpgsqlDbType.Uuid);
                 P.AddValue(ps, "from_utc", s.Filter.FromUtc?.UtcDateTime, NpgsqlTypes.NpgsqlDbType.TimestampTz);
                 P.AddValue(ps, "to_utc", s.Filter.ToUtc?.UtcDateTime, NpgsqlTypes.NpgsqlDbType.TimestampTz);
                 P.AddValue(ps, "after_id", s.Filter.After?.Value, NpgsqlTypes.NpgsqlDbType.Uuid);
@@ -124,6 +135,10 @@ public sealed partial class PgBoltStore
             ct);
     }
 
+    /// <summary>Requeues failed jobs matching <paramref name="filter"/> in deterministic lock order and returns affected queues.</summary>
+    /// <param name="filter">Filter selecting failed jobs to requeue.</param>
+    /// <param name="ct">Token for cancelling the operation.</param>
+    /// <returns>Bulk requeue counts and queues containing newly requeued jobs.</returns>
     public async Task<(BulkRequeueResult Result, IReadOnlyCollection<string> Queues)> RequeueManyAsync(FailedJobFilter filter,
         CancellationToken ct)
     {
@@ -136,6 +151,7 @@ public sealed partial class PgBoltStore
             {
                 P.AddNullable(ps, "queue", s.Filter.Queue, NpgsqlTypes.NpgsqlDbType.Text);
                 P.AddNullable(ps, "type", s.Filter.Type, NpgsqlTypes.NpgsqlDbType.Text);
+                P.AddValue(ps, "batch_id", s.Filter.BatchId?.Value, NpgsqlTypes.NpgsqlDbType.Uuid);
                 P.AddValue(ps, "from_utc", s.Filter.FromUtc?.UtcDateTime, NpgsqlTypes.NpgsqlDbType.TimestampTz);
                 P.AddValue(ps, "to_utc", s.Filter.ToUtc?.UtcDateTime, NpgsqlTypes.NpgsqlDbType.TimestampTz);
                 P.AddValue(ps, "after_id", s.Filter.After?.Value, NpgsqlTypes.NpgsqlDbType.Uuid);
@@ -210,6 +226,48 @@ public sealed partial class PgBoltStore
         return (new BulkRequeueResult(requeued, skipped), queues);
     }
 
+    /// <summary>Deletes failed jobs matching <paramref name="filter"/> up to <paramref name="limit"/> in chunks.</summary>
+    internal async Task<int> PurgeFailedAsync(FailedJobFilter? filter, int limit, CancellationToken ct)
+    {
+        var f = filter ?? new FailedJobFilter();
+        var clamped = Math.Clamp(limit, 1, 10_000);
+        var ids = await QueryAsync(
+            ListFailedIdsSql,
+            (Filter: f, Limit: clamped),
+            static (ps, s) =>
+            {
+                P.AddNullable(ps, "queue", s.Filter.Queue, NpgsqlTypes.NpgsqlDbType.Text);
+                P.AddNullable(ps, "type", s.Filter.Type, NpgsqlTypes.NpgsqlDbType.Text);
+                P.AddValue(ps, "batch_id", s.Filter.BatchId?.Value, NpgsqlTypes.NpgsqlDbType.Uuid);
+                P.AddValue(ps, "from_utc", s.Filter.FromUtc?.UtcDateTime, NpgsqlTypes.NpgsqlDbType.TimestampTz);
+                P.AddValue(ps, "to_utc", s.Filter.ToUtc?.UtcDateTime, NpgsqlTypes.NpgsqlDbType.TimestampTz);
+                P.AddValue(ps, "after_id", s.Filter.After?.Value, NpgsqlTypes.NpgsqlDbType.Uuid);
+                P.Add(ps, "lim", s.Limit);
+            },
+            static (r, s, c) => r.ReadListAsync(static r => r.GetGuid(0), c, s.Limit),
+            ct);
+
+        if (ids.Count == 0)
+        {
+            return 0;
+        }
+
+        var deleted = 0;
+        for (var offset = 0; offset < ids.Count; offset += PurgeBatchSize)
+        {
+            var count = Math.Min(PurgeBatchSize, ids.Count - offset);
+            var chunk = new Guid[count];
+            for (var i = 0; i < count; i++)
+            {
+                chunk[i] = ids[offset + i];
+            }
+
+            deleted += await NonQueryAsync(PurgeFailedChunkSql, chunk, static (ps, c) => P.Add(ps, "ids", c), ct);
+        }
+
+        return deleted;
+    }
+
     /// <summary>
     /// Moves Failed or Cancelled jobs to Pending (core §5.9). Sets queue.notify from jobs.notify or batch membership and copies jobs.batch_id to
     /// queue.batch_id. For a batch member, synchronously decrements the counters of its batch and terminal enclosing batches in the same
@@ -237,5 +295,6 @@ public sealed partial class PgBoltStore
                     : RequeueResult.Conflict;
                 return (result, queue);
             },
-            ct);
+            ct,
+            applyLockTimeout: true);
 }

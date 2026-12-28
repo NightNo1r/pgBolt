@@ -53,6 +53,11 @@ public sealed partial class PgBoltStore
         SELECT EXISTS (SELECT 1 FROM {schema}.batches WHERE id = @id) OR EXISTS (SELECT 1 FROM {schema}.jobs WHERE id = @id)
         """;
 
+    private const string WorkflowCooldownLockTemplate = """
+        SELECT pg_advisory_xact_lock(hashtextextended('pgbolt:{schema}:cd:' || s.k, 0))
+        FROM (SELECT DISTINCT k FROM unnest(@keys::text[]) AS t(k) ORDER BY k) s
+        """;
+
     private string InsertBatchesSql => field ??= Render(InsertBatchesTemplate);
     private string SubscribeQueueSql => field ??= Render(SubscribeQueueTemplate);
     private string SubscribeTerminalSql => field ??= Render(SubscribeTerminalTemplate);
@@ -61,6 +66,7 @@ public sealed partial class PgBoltStore
     private string SubscribeJobsBatchSql => field ??= Render(SubscribeJobsBatchTemplate);
     private string SyntheticSignalsSql => field ??= Render(SyntheticSignalsTemplate);
     private string GraphWrittenSql => field ??= Render(GraphWrittenTemplate);
+    private string WorkflowCooldownLockSql => field ??= Render(WorkflowCooldownLockTemplate);
 
     /// <summary>
     /// In a caller-provided transaction, creates SAVEPOINT pgbolt_workflow, rolls back to it on any exception, and rethrows without retries or
@@ -105,13 +111,13 @@ public sealed partial class PgBoltStore
             }
         }
 
-        var transientRetried = false;
         for (var attempt = 1; ; attempt++)
         {
             try
             {
                 await using var conn = await _dataSource.OpenConnectionAsync(ct);
                 await using var tx = await conn.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+                await ApplyTransactionTimeoutsAsync(conn, tx, ct);
                 var written = await WriteWorkflowAsync(conn, tx, plan, ct);
                 await tx.CommitAsync(ct);
                 if (written.SignalResolver)
@@ -134,14 +140,9 @@ public sealed partial class PgBoltStore
                 }
                 continue;
             }
-            catch (PostgresException e) when (attempt < MaxStatementAttempts && _retryOnConflict && DbRetry.IsRetryable(e))
+            catch (Exception e) when (attempt < MaxStatementAttempts && !ct.IsCancellationRequested && _retryOnConflict && DbRetry.IsRetryable(e))
             {
-                OnRetry?.Invoke(e.SqlState);
-            }
-            catch (NpgsqlException e) when (e is not PostgresException && e.IsTransient && !transientRetried)
-            {
-                OnRetry?.Invoke("transient");
-                transientRetried = true;
+                OnRetry?.Invoke(DbRetry.GetReason(e));
             }
 
             // Перед повтором: ответ на COMMIT мог потеряться после фиксации (§6.1 «Повтор»).
@@ -178,6 +179,30 @@ public sealed partial class PgBoltStore
     private async Task<WorkflowWriteResult> WriteWorkflowAsync(NpgsqlConnection conn, NpgsqlTransaction tx, WorkflowPlan plan,
         CancellationToken ct)
     {
+        // 0. Lock distinct unique keys in ascending order in a separate command so the subsequent
+        //    WorkflowEnqueue statements observe a fresh READ COMMITTED snapshot after any concurrent Ack/Fail/Cancel.
+        List<string>? uniqueKeys = null;
+        for (var g = 0; g < plan.Jobs.Count; g++)
+        {
+            var keys = plan.Jobs[g].UniqueKeys;
+            for (var i = 0; i < keys.Length; i++)
+            {
+                if (keys[i] is { } key)
+                {
+                    (uniqueKeys ??= []).Add(key);
+                }
+            }
+        }
+
+        if (uniqueKeys is not null)
+        {
+            uniqueKeys.Sort(StringComparer.Ordinal);
+            await using var lockCmd = CreateCommand(WorkflowCooldownLockSql, conn, tx);
+            P.Add(lockCmd.Parameters, "keys", uniqueKeys.ToArray(), NpgsqlDbType.Array | NpgsqlDbType.Text);
+            await PrepareAsync(lockCmd, ct);
+            await lockCmd.ExecuteNonQueryAsync(ct);
+        }
+
         // 1–2. Batches и задачи — одним NpgsqlBatch.
         var totalJobs = 0;
         for (var i = 0; i < plan.Jobs.Count; i++)

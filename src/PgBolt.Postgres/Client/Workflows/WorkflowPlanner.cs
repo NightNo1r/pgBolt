@@ -16,10 +16,11 @@ internal static class WorkflowPlanner
     internal const int MaxRowsPerCommand = 10_000;
 
     private sealed record JobRow(Guid Id, string Type, string Queue, short Priority, int MaxAttempts, int[]? RetryDelays,
-        string ArgsJson, DateTime? RunAtUtc, TimeSpan Delay, string? UniqueKey, Guid? ParentId, short? Continuation, bool Notify,
-        Guid? BatchId, string? HeadersJson);
+        string ArgsJson, DateTime? RunAtUtc, TimeSpan Delay, string? UniqueKey, TimeSpan? UniqueCooldown,
+        Guid? ParentId, short? Continuation, bool Notify, Guid? BatchId, string? HeadersJson);
 
-    private readonly record struct GroupKey(string Type, string Queue, short Priority, int MaxAttempts, RetryDelaysKey Retry, TimeSpan Delay);
+    private readonly record struct GroupKey(string Type, string Queue, short Priority, int MaxAttempts, RetryDelaysKey Retry,
+        TimeSpan Delay, TimeSpan? UniqueCooldown);
 
     public static (WorkflowPlan Plan, IReadOnlyCollection<string> ReadyQueues) Build(IReadOnlyList<BatchNode> batches,
         IReadOnlyList<JobNode> jobs, IReadOnlyList<ExternalNode> external, IReadOnlyDictionary<string, JobDescriptor> dynamic,
@@ -36,12 +37,14 @@ internal static class WorkflowPlanner
 
         var buckets = new Dictionary<GroupKey, List<JobRow>>();
         var ready = new HashSet<string>(StringComparer.Ordinal);
+        var jobOnlyTimeout = batches.Count == 0 ? timeout : null;
         for (var i = 0; i < jobs.Count; i++)
         {
             var row = Row(jobs[i], dynamic);
             if (row.Continuation is null && row.RunAtUtc is null && row.Delay == TimeSpan.Zero)
                 ready.Add(row.Queue);
-            var key = new GroupKey(row.Type, row.Queue, row.Priority, row.MaxAttempts, new RetryDelaysKey(row.RetryDelays), row.Delay);
+            var key = new GroupKey(row.Type, row.Queue, row.Priority, row.MaxAttempts, new RetryDelaysKey(row.RetryDelays),
+                row.Delay, row.UniqueCooldown);
             if (!buckets.TryGetValue(key, out var list))
             {
                 list = [];
@@ -93,6 +96,8 @@ internal static class WorkflowPlanner
                     HeadersJson = headersJson,
                     TraceState = traceState,
                     Baggage = baggage,
+                    UniqueCooldown = key.UniqueCooldown,
+                    DeadlineTimeout = jobOnlyTimeout,
                 });
             }
         }
@@ -130,8 +135,8 @@ internal static class WorkflowPlanner
                 retryDelays[i] = EnqueueOptionsResolver.ToSeconds(delays[i]);
         }
         return new JobRow(job.Id, d.Name, o?.Queue ?? d.Queue, o?.Priority ?? d.Priority, o?.MaxAttempts ?? d.MaxAttempts,
-            retryDelays, job.ArgsJson, o?.RunAt?.UtcDateTime, o?.Delay ?? TimeSpan.Zero, o?.UniqueKey, parentId, continuation,
-            Notify: job.Scope.Batch is not null || job.HasChildren, job.Scope.Batch?.Id,
+            retryDelays, job.ArgsJson, o?.RunAt?.UtcDateTime, o?.Delay ?? TimeSpan.Zero, o?.UniqueKey, o?.UniqueCooldown,
+            parentId, continuation, Notify: job.Scope.Batch is not null || job.HasChildren, job.Scope.Batch?.Id,
             HeadersJson: SerializeHeaders(o?.Headers));
     }
 

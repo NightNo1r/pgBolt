@@ -368,15 +368,8 @@ public sealed partial class PgBoltStore
 
     private Task<T> QuerySingleRowAsync<T>(string sql, Action<NpgsqlParameterCollection> bind,
         Func<NpgsqlDataReader, CancellationToken, Task<T>> read, CancellationToken ct) =>
-        RunAsync(async c =>
-        {
-            await using var conn = await _dataSource.OpenConnectionAsync(c);
-            await using var cmd = CreateCommand(sql, conn);
-            bind(cmd.Parameters);
-            await PrepareAsync(cmd, c);
-            await using var reader = await cmd.ExecuteReaderAsync(CommandBehavior.SingleRow, c);
-            return await read(reader, c);
-        }, ct);
+        QuerySingleAsync(sql, (Bind: bind, Read: read), static (ps, s) => s.Bind(ps), static (r, s, c) => s.Read(r, c), ct,
+            applyLockTimeout: true);
 
     private sealed class WalkNode(long id, Guid node, short kind, short stage, Guid? cursor)
     {
@@ -409,6 +402,7 @@ public sealed partial class PgBoltStore
         {
             await using var conn = await _dataSource.OpenConnectionAsync(c);
             await using var tx = await conn.BeginTransactionAsync(c);
+            await ApplyTransactionTimeoutsAsync(conn, tx, c);
             var nodes = await CaptureWalkAsync(conn, tx, batchSize, c);
             if (nodes.Count == 0)
             {

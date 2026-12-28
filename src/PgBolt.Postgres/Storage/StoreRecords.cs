@@ -3,6 +3,17 @@ using System.Text;
 namespace PgBolt.Postgres.Storage;
 
 /// <summary>Batch of jobs of one type (§5.1), with per-row arrays and shared scalar values.</summary>
+/// <param name="Type">Registered job type name.</param>
+/// <param name="Queue">Target queue name.</param>
+/// <param name="Priority">Job priority.</param>
+/// <param name="MaxAttempts">Maximum allowed execution attempts.</param>
+/// <param name="RetryDelaysSeconds">Optional retry backoff schedule in seconds.</param>
+/// <param name="TraceParent">Optional W3C <c>traceparent</c> header value.</param>
+/// <param name="Delay">Relative delay from database <c>now()</c> when <paramref name="RunAtUtc"/> entries are null.</param>
+/// <param name="Ids">Client-generated job IDs.</param>
+/// <param name="ArgsJson">Serialized JSON argument strings per row.</param>
+/// <param name="RunAtUtc">Per-row UTC run timestamps, or null to use <paramref name="Delay"/>.</param>
+/// <param name="UniqueKeys">Optional per-row deduplication keys.</param>
 public sealed record EnqueueBatch(
     string Type,
     string Queue,
@@ -42,10 +53,23 @@ public sealed record EnqueueBatch(
     /// <summary>Containing batch per member row in both queue and jobs (Part 5).</summary>
     public Guid?[]? BatchIds { get; internal init; }
 
+    /// <summary>Optional W3C <c>tracestate</c> header propagated to all rows in the batch.</summary>
     public string? TraceState { get; init; }
+
+    /// <summary>Optional serialized W3C baggage propagated to all rows in the batch.</summary>
     public string? Baggage { get; init; }
+
+    /// <summary>Optional per-row JSON-serialized metadata headers.</summary>
     public string?[]? HeadersJson { get; init; }
+
+    /// <summary>Optional deduplication cooldown window applied to rows with a unique key.</summary>
     public TimeSpan? UniqueCooldown { get; init; }
+
+    /// <summary>Completion outcome that starts <see cref="UniqueCooldown"/> suppression.</summary>
+    public UniqueCooldownTrigger UniqueCooldownTrigger { get; init; }
+
+    /// <summary>Optional relative deadline applied to root workflow jobs on job-only workflows.</summary>
+    internal TimeSpan? DeadlineTimeout { get; init; }
 
     /// <summary>Direct UTF-8 serialized job arguments (skips UTF-16 string allocation when provided).</summary>
     internal byte[][]? ArgsUtf8 { get; init; }
@@ -98,13 +122,34 @@ public sealed record EnqueueBatch(
     }
 }
 
+/// <summary>Per-row result from an enqueue statement.</summary>
+/// <param name="Id">Created or existing conflicting job identifier, or null if unavailable.</param>
+/// <param name="Created">True when the row was created or already existed by client-supplied ID.</param>
 public readonly record struct EnqueueRowResult(Guid? Id, bool Created);
 
+/// <summary>A job leased from PostgreSQL for execution by a worker.</summary>
 public sealed record LeasedJob
 {
     private volatile string? _argsJson;
     private volatile byte[]? _argsUtf8;
 
+    /// <summary>Initializes a leased job instance with JSON string arguments.</summary>
+    /// <param name="Id">Job identifier.</param>
+    /// <param name="LeaseId">Fencing lease identifier.</param>
+    /// <param name="Type">Registered job type name.</param>
+    /// <param name="ArgsJson">Serialized JSON arguments string.</param>
+    /// <param name="Attempt">Current attempt number.</param>
+    /// <param name="MaxAttempts">Maximum allowed execution attempts.</param>
+    /// <param name="RetryDelaysSeconds">Optional retry backoff schedule in seconds.</param>
+    /// <param name="ParentId">Optional parent node identifier for continuations.</param>
+    /// <param name="BatchId">Optional containing batch identifier.</param>
+    /// <param name="TraceParent">Optional W3C <c>traceparent</c> value.</param>
+    /// <param name="RecurringId">Optional recurring schedule identifier.</param>
+    /// <param name="ScheduledAtUtc">Optional recurring occurrence UTC timestamp.</param>
+    /// <param name="Continuation">Optional continuation condition code.</param>
+    /// <param name="WaitSeconds">Queue wait time in seconds measured at dequeue.</param>
+    /// <param name="HasCooldown">True when the job has a <c>unique_cooldown</c> configured.</param>
+    /// <param name="CheckpointUtf8">Optional UTF-8 JSON checkpoint bytes persisted by an earlier attempt.</param>
     public LeasedJob(
         Guid Id,
         Guid LeaseId,
@@ -120,7 +165,8 @@ public sealed record LeasedJob
         DateTime? ScheduledAtUtc = null,
         short? Continuation = null,
         double WaitSeconds = 0,
-        bool HasCooldown = false)
+        bool HasCooldown = false,
+        ReadOnlyMemory<byte> CheckpointUtf8 = default)
     {
         this.Id = Id;
         this.LeaseId = LeaseId;
@@ -137,6 +183,7 @@ public sealed record LeasedJob
         this.Continuation = Continuation;
         this.WaitSeconds = WaitSeconds;
         this.HasCooldown = HasCooldown;
+        this.CheckpointUtf8 = CheckpointUtf8;
     }
 
     internal LeasedJob(
@@ -154,7 +201,8 @@ public sealed record LeasedJob
         DateTime? scheduledAtUtc = null,
         short? continuation = null,
         double waitSeconds = 0,
-        bool hasCooldown = false)
+        bool hasCooldown = false,
+        ReadOnlyMemory<byte> checkpointUtf8 = default)
     {
         Id = id;
         LeaseId = leaseId;
@@ -171,12 +219,19 @@ public sealed record LeasedJob
         Continuation = continuation;
         WaitSeconds = waitSeconds;
         HasCooldown = hasCooldown;
+        CheckpointUtf8 = checkpointUtf8;
     }
 
+    /// <summary>Job identifier.</summary>
     public Guid Id { get; init; }
+
+    /// <summary>Fencing lease identifier.</summary>
     public Guid LeaseId { get; init; }
+
+    /// <summary>Registered job type name.</summary>
     public string Type { get; init; }
 
+    /// <summary>Serialized JSON arguments string (lazily decoded from UTF-8 bytes when leased from PostgreSQL).</summary>
     public string ArgsJson
     {
         get
@@ -217,22 +272,57 @@ public sealed record LeasedJob
         }
     }
 
+    /// <summary>Current attempt number.</summary>
     public int Attempt { get; init; }
+
+    /// <summary>Maximum allowed execution attempts.</summary>
     public int MaxAttempts { get; init; }
+
+    /// <summary>Optional retry backoff schedule in seconds.</summary>
     public int[]? RetryDelaysSeconds { get; init; }
+
+    /// <summary>Optional parent node identifier for continuations.</summary>
     public Guid? ParentId { get; init; }
+
+    /// <summary>Optional containing batch identifier.</summary>
     public Guid? BatchId { get; init; }
+
+    /// <summary>Optional W3C <c>traceparent</c> value.</summary>
     public string? TraceParent { get; init; }
+
+    /// <summary>Optional recurring schedule identifier.</summary>
     public string? RecurringId { get; init; }
+
+    /// <summary>Optional recurring occurrence UTC timestamp.</summary>
     public DateTime? ScheduledAtUtc { get; init; }
+
+    /// <summary>Optional continuation condition code.</summary>
     public short? Continuation { get; init; }
+
+    /// <summary>Queue wait time in seconds measured at dequeue.</summary>
     public double WaitSeconds { get; init; }
+
+    /// <summary>Optional W3C <c>tracestate</c> value.</summary>
     public string? TraceState { get; init; }
+
+    /// <summary>Optional serialized W3C baggage.</summary>
     public string? Baggage { get; init; }
+
+    /// <summary>Optional custom metadata headers attached at enqueue time.</summary>
     public IReadOnlyDictionary<string, string>? Headers { get; init; }
+
+    /// <summary>Optional cancellation reason already recorded on the queue row.</summary>
     public string? CancelReason { get; init; }
+
+    /// <summary>True when the job has a <c>unique_cooldown</c> configured.</summary>
     public bool HasCooldown { get; init; }
 
+    /// <summary>Optional UTF-8 JSON checkpoint bytes persisted by an earlier attempt.</summary>
+    public ReadOnlyMemory<byte> CheckpointUtf8 { get; init; }
+
+    /// <summary>Value-based equality comparing payload content and lease metadata.</summary>
+    /// <param name="other">Other leased job to compare against.</param>
+    /// <returns><see langword="true"/> if equal; otherwise <see langword="false"/>.</returns>
     public bool Equals(LeasedJob? other)
     {
         if (ReferenceEquals(this, other))
@@ -271,6 +361,7 @@ public sealed record LeasedJob
                && WaitSeconds.Equals(other.WaitSeconds);
     }
 
+    /// <inheritdoc />
     public override int GetHashCode()
     {
         var hash = new HashCode();
@@ -293,22 +384,69 @@ public sealed record LeasedJob
 }
 
 /// <summary>Dequeue result for a queue with a cluster-wide limit. LimitReached means no capacity remains after dequeue.</summary>
+/// <param name="Jobs">Jobs leased in this dequeue call.</param>
+/// <param name="LimitReached">True when no cluster concurrency or rate capacity remains.</param>
 public sealed record LimitedDequeueResult(IReadOnlyList<LeasedJob> Jobs, bool LimitReached);
 
+/// <summary>Fencing reference identifying a leased job.</summary>
+/// <param name="JobId">Job identifier.</param>
+/// <param name="LeaseId">Lease fencing token.</param>
+/// <param name="HasCooldown">True when acknowledging the job must upsert a cooldown entry.</param>
 public readonly record struct LeaseRef(Guid JobId, Guid LeaseId, bool HasCooldown = false);
 
+/// <summary>Per-lease status returned by a heartbeat.</summary>
+/// <param name="JobId">Job identifier.</param>
+/// <param name="LeaseId">Lease fencing token.</param>
+/// <param name="CancelRequested">True if cancellation has been requested for the job.</param>
+/// <param name="CancelReason">Optional cancellation reason.</param>
 public readonly record struct HeartbeatLease(Guid JobId, Guid LeaseId, bool CancelRequested, string? CancelReason = null);
 
 /// <summary>Heartbeat response (Part 2 §9.2) indicating whether the server row was updated and which listed leases remain live.</summary>
+/// <param name="ServerPresent">False if the server row was cleaned up and must be re-registered.</param>
+/// <param name="Leases">Leases that were renewed successfully.</param>
 public sealed record HeartbeatResult(bool ServerPresent, IReadOnlyList<HeartbeatLease> Leases);
 
-public enum FailOutcome { LeaseLost, Retried, Cancelled, Failed }
+/// <summary>Outcome of failing or retrying a leased job.</summary>
+public enum FailOutcome
+{
+    /// <summary>The lease was already lost or expired.</summary>
+    LeaseLost,
+
+    /// <summary>The job was scheduled for another attempt.</summary>
+    Retried,
+
+    /// <summary>The job was finalized as cancelled.</summary>
+    Cancelled,
+
+    /// <summary>The job reached final failure.</summary>
+    Failed,
+}
 
 /// <summary>Release outcome (Part 3 §7.1): returned without consuming an attempt, finalized as cancelled, or lease lost.</summary>
-public enum ReleaseOutcome { LeaseLost, Released, Cancelled }
+public enum ReleaseOutcome
+{
+    /// <summary>The lease was already lost or expired.</summary>
+    LeaseLost,
 
+    /// <summary>The job was returned to the queue without consuming an attempt.</summary>
+    Released,
+
+    /// <summary>The job was finalized as cancelled.</summary>
+    Cancelled,
+}
+
+/// <summary>Summary of a promoter sweep moving scheduled jobs to ready.</summary>
+/// <param name="Promoted">Number of jobs made ready.</param>
+/// <param name="Queues">Distinct queues that received ready jobs.</param>
 public sealed record PromoteResult(int Promoted, IReadOnlyCollection<string> Queues);
 
+/// <summary>Persisted metadata record for a registered job type.</summary>
+/// <param name="Name">Registered job type name.</param>
+/// <param name="ArgsSchemaJson">JSON Schema describing the argument payload.</param>
+/// <param name="DefaultQueue">Default queue name.</param>
+/// <param name="DefaultMaxAttempts">Default maximum attempts.</param>
+/// <param name="DefaultPriority">Default priority.</param>
+/// <param name="DefaultRetryDelaysSeconds">Optional default retry backoff delays in seconds.</param>
 public sealed record JobTypeRecord(
     string Name,
     string ArgsSchemaJson,

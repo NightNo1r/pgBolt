@@ -140,15 +140,28 @@ internal readonly struct ProducerSpan : IDisposable
         catch (Exception e) { _instrumentation.ReportFailure(e); }
     }
 
-    public void Fail(Exception error)
+    public void Fail(Exception error, string? jobType = null, IJobArgsRedactor? redactor = null)
     {
         if (_activity is null)
+        {
             return;
+        }
+
         try
         {
             _activity.SetStatus(ActivityStatusCode.Error);
             _activity.SetTag(Attr.ErrorType, error.GetType().FullName);
-            _activity.AddException(error);
+            if (redactor is not null && jobType is not null)
+            {
+                var redacted = redactor.RedactException(jobType, error.Message);
+                _activity.SetStatus(ActivityStatusCode.Error, redacted);
+                _activity.SetTag("exception.type", error.GetType().FullName);
+                _activity.SetTag("exception.message", redacted);
+            }
+            else
+            {
+                _activity.AddException(error);
+            }
         }
         catch (Exception e) { _instrumentation.ReportFailure(e); }
     }

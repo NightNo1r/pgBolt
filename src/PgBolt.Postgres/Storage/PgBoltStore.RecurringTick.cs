@@ -1,5 +1,7 @@
+using System.Diagnostics;
 using Npgsql;
 using NpgsqlTypes;
+using PgBolt.Postgres.Diagnostics;
 using PgBolt.Postgres.Recurring;
 
 namespace PgBolt.Postgres.Storage;
@@ -103,14 +105,23 @@ public sealed partial class PgBoltStore
     /// </summary>
     internal Func<CancellationToken, Task>? TickBeforeCommit { get; set; }
 
+    private static readonly TimeSpan TimeZoneRetryDelay = TimeSpan.FromSeconds(1);
+
     internal Task<RecurringTickResult> TickRecurringAsync(int batchSize, int maxFires, TimeSpan misfireThreshold, CancellationToken ct)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(batchSize);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxFires);
         return RunAsync(async c =>
         {
+            using var activity = PgBoltTelemetry.Source.HasListeners()
+                ? PgBoltTelemetry.Source.StartActivity("recurring tick", ActivityKind.Producer)
+                : null;
+            activity?.SetTag(PgBoltTelemetry.Attr.MessagingSystem, PgBoltTelemetry.System);
+            activity?.SetTag(PgBoltTelemetry.Attr.MessagingOperationType, "send");
+
             await using var conn = await _dataSource.OpenConnectionAsync(c);
             await using var tx = await conn.BeginTransactionAsync(c);
+            await ApplyTransactionTimeoutsAsync(conn, tx, c);
 
             var (rows, dbNow) = await ClaimRecurringAsync(conn, tx, batchSize, c);
             if (rows.Count == 0)
@@ -136,9 +147,22 @@ public sealed partial class PgBoltStore
                     input = new PlanInput(CronSchedule.Parse(row.Cron, row.TimeZone), row.Misfire, row.CatchUpWindow, row.Overlap, row.NextFireAt);
                     plan = RecurringPlanner.Plan(input, dbNow, misfireThreshold);
                 }
+                catch (TimeZoneNotFoundException e)
+                {
+                    var raw = $"{e.GetType().Name}: {e.Message}";
+                    var redacted = ArgsRedactor?.RedactException(claimed.Type, raw) ?? raw;
+                    var error = TextSanitizer.SanitizeAndTruncate(redacted)!;
+                    errors.Add(new RecurringRowError(claimed.Id, error));
+                    // Avoid poisoning wake_at for 60s on a pod missing TZ data so healthy pods can claim it quickly.
+                    updates.Add(new CursorUpdate(claimed.Id, claimed.NextFireAt,
+                        claimed.NextFireAt is null ? null : dbNow + TimeZoneRetryDelay, null, null, error));
+                    continue;
+                }
                 catch (Exception e) when (e is not OperationCanceledException)
                 {
-                    var error = TextSanitizer.SanitizeAndTruncate($"{e.GetType().Name}: {e.Message}")!;
+                    var raw = $"{e.GetType().Name}: {e.Message}";
+                    var redacted = ArgsRedactor?.RedactException(claimed.Type, raw) ?? raw;
+                    var error = TextSanitizer.SanitizeAndTruncate(redacted)!;
                     errors.Add(new RecurringRowError(claimed.Id, error));
                     updates.Add(new CursorUpdate(claimed.Id, claimed.NextFireAt,
                         claimed.NextFireAt is null ? null : dbNow + RecurringPlanner.RowErrorDelay, null, null, error));

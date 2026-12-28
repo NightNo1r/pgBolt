@@ -14,7 +14,16 @@ public sealed partial class PgBoltStore
     private readonly bool _retryOnConflict;
     private readonly TimeSpan? _hotPathLockTimeout;
     private readonly string? _lockTimeoutText;
+    private readonly TimeSpan? _statementTimeout;
+    private readonly string? _statementTimeoutText;
+    private readonly TimeSpan? _idleInTransactionTimeout;
+    private readonly string? _idleInTransactionTimeoutText;
+    private readonly string? _sessionTimeoutsSql;
 
+    /// <summary>Initializes a new <see cref="PgBoltStore"/> targeting <paramref name="schema"/>.</summary>
+    /// <param name="dataSource">PostgreSQL data source.</param>
+    /// <param name="schema">Schema containing the PgBolt tables.</param>
+    /// <param name="usePreparedStatements">Whether to prepare storage statements.</param>
     public PgBoltStore(NpgsqlDataSource dataSource, string schema, bool usePreparedStatements)
         : this(dataSource, schema, usePreparedStatements, retryOnConflict: true)
     {
@@ -32,12 +41,14 @@ public sealed partial class PgBoltStore
         _retryOnConflict = retryOnConflict;
     }
 
+    /// <summary>Validated PostgreSQL schema name targeted by this store.</summary>
     public string Schema { get; }
 
     // The load harness counts submitted commands and batches, including retries.
     internal Action? DequeueExecuting { get; set; }
     internal Action<string>? OnRetry { get; init; }
     internal TimeSpan? CommandTimeout { get; init; }
+    internal IJobArgsRedactor? ArgsRedactor { get; init; }
 
     internal TimeSpan? HotPathLockTimeout
     {
@@ -45,19 +56,78 @@ public sealed partial class PgBoltStore
         init
         {
             _hotPathLockTimeout = value;
-            _lockTimeoutText = value is { } t
-                ? Math.Max(1, (int)Math.Ceiling(t.TotalMilliseconds)) + "ms"
-                : null;
+            _lockTimeoutText = FormatTimeoutMs(value);
+            _sessionTimeoutsSql = BuildSessionTimeoutsSql(_lockTimeoutText, _statementTimeoutText, _idleInTransactionTimeoutText);
         }
     }
 
-    private const string SetLockTimeoutSql = "SELECT set_config('lock_timeout', @lock_timeout, true)";
+    internal TimeSpan? StatementTimeout
+    {
+        get => _statementTimeout;
+        init
+        {
+            _statementTimeout = value;
+            _statementTimeoutText = FormatTimeoutMs(value);
+            _sessionTimeoutsSql = BuildSessionTimeoutsSql(_lockTimeoutText, _statementTimeoutText, _idleInTransactionTimeoutText);
+        }
+    }
+
+    internal TimeSpan? IdleInTransactionTimeout
+    {
+        get => _idleInTransactionTimeout;
+        init
+        {
+            _idleInTransactionTimeout = value;
+            _idleInTransactionTimeoutText = FormatTimeoutMs(value);
+            _sessionTimeoutsSql = BuildSessionTimeoutsSql(_lockTimeoutText, _statementTimeoutText, _idleInTransactionTimeoutText);
+        }
+    }
+
+    private bool HasSessionTimeouts => _sessionTimeoutsSql is not null;
+
+    private static string? FormatTimeoutMs(TimeSpan? value) =>
+        value is { } t ? Math.Max(1, (int)Math.Ceiling(t.TotalMilliseconds)) + "ms" : null;
+
+    private static string? BuildSessionTimeoutsSql(string? lockMs, string? stmtMs, string? idleMs)
+    {
+        if (lockMs is null && stmtMs is null && idleMs is null)
+        {
+            return null;
+        }
+
+        var parts = new List<string>(3);
+        if (lockMs is not null)
+        {
+            parts.Add($"set_config('lock_timeout', '{lockMs}', true)");
+        }
+
+        if (stmtMs is not null)
+        {
+            parts.Add($"set_config('statement_timeout', '{stmtMs}', true)");
+        }
+
+        if (idleMs is not null)
+        {
+            parts.Add($"set_config('idle_in_transaction_session_timeout', '{idleMs}', true)");
+        }
+
+        return "SELECT " + string.Join(", ", parts);
+    }
 
     private void AddLockTimeoutCommand(NpgsqlBatch batch)
     {
-        var cmd = new NpgsqlBatchCommand(SetLockTimeoutSql);
-        P.Add(cmd.Parameters, "lock_timeout", _lockTimeoutText!);
-        batch.BatchCommands.Add(cmd);
+        batch.BatchCommands.Add(new NpgsqlBatchCommand(_sessionTimeoutsSql!));
+    }
+
+    private async Task ApplyTransactionTimeoutsAsync(NpgsqlConnection conn, NpgsqlTransaction tx, CancellationToken ct)
+    {
+        if (_sessionTimeoutsSql is null)
+        {
+            return;
+        }
+
+        await using var cmd = CreateCommand(_sessionTimeoutsSql, conn, tx);
+        await cmd.ExecuteNonQueryAsync(ct);
     }
 
     private NpgsqlCommand CreateCommand(string sql, NpgsqlConnection conn, NpgsqlTransaction? tx = null)
@@ -101,6 +171,9 @@ public sealed partial class PgBoltStore
     private Task<T> RunAsync<T>(Func<CancellationToken, Task<T>> op, CancellationToken ct) =>
         _retryOnConflict ? DbRetry.RunAsync(op, ct, OnRetry) : op(ct);
 
+    private Task<T> RunRollbackSafeAsync<T>(Func<CancellationToken, Task<T>> op, CancellationToken ct) =>
+        _retryOnConflict ? DbRetry.RunAsync(op, ct, OnRetry, rollbackSafeOnly: true) : op(ct);
+
     private Task<T> QueryAsync<T>(string sql, Action<NpgsqlParameterCollection> bind,
         Func<NpgsqlDataReader, CancellationToken, Task<T>> read, CancellationToken ct, Action? executing = null) =>
         RunAsync(async c =>
@@ -123,9 +196,10 @@ public sealed partial class PgBoltStore
         CancellationToken ct,
         CommandBehavior behavior = CommandBehavior.Default,
         Action? executing = null,
-        bool applyLockTimeout = false)
+        bool applyLockTimeout = false,
+        bool rollbackSafeOnly = false)
     {
-        var useLockTimeout = applyLockTimeout && _lockTimeoutText is not null;
+        var useLockTimeout = applyLockTimeout && HasSessionTimeouts;
         for (var attempt = 1; ; attempt++)
         {
             try
@@ -160,9 +234,10 @@ public sealed partial class PgBoltStore
                 await using var reader = await cmd.ExecuteReaderAsync(behavior, ct);
                 return await read(reader, state, ct);
             }
-            catch (PostgresException e) when (_retryOnConflict && attempt < MaxStatementAttempts && DbRetry.IsRetryable(e))
+            catch (Exception e) when (_retryOnConflict && attempt < MaxStatementAttempts && !ct.IsCancellationRequested
+                                      && (rollbackSafeOnly ? DbRetry.IsRollbackSafe(e) : DbRetry.IsRetryable(e)))
             {
-                OnRetry?.Invoke(e.SqlState);
+                OnRetry?.Invoke(DbRetry.GetReason(e));
                 await Task.Delay(DbRetry.GetDelay(attempt), ct);
             }
         }
@@ -173,8 +248,11 @@ public sealed partial class PgBoltStore
         TState state,
         Action<NpgsqlParameterCollection, TState> bind,
         Func<NpgsqlDataReader, TState, CancellationToken, Task<TResult>> read,
-        CancellationToken ct) =>
-        QueryAsync(sql, state, bind, read, ct, CommandBehavior.SingleRow);
+        CancellationToken ct,
+        bool applyLockTimeout = false,
+        bool rollbackSafeOnly = false) =>
+        QueryAsync(sql, state, bind, read, ct, CommandBehavior.SingleRow,
+            applyLockTimeout: applyLockTimeout, rollbackSafeOnly: rollbackSafeOnly);
 
     /// <summary>In-process resolver wakeup (Part 5 §6.3). Null disables signaling for stores without DI and in tests.</summary>
     internal ICompletionSignal? Completions { get; init; }
@@ -245,9 +323,9 @@ public sealed partial class PgBoltStore
 
                 return await cmd.ExecuteNonQueryAsync(ct);
             }
-            catch (PostgresException e) when (_retryOnConflict && attempt < MaxStatementAttempts && DbRetry.IsRetryable(e))
+            catch (Exception e) when (_retryOnConflict && attempt < MaxStatementAttempts && !ct.IsCancellationRequested && DbRetry.IsRetryable(e))
             {
-                OnRetry?.Invoke(e.SqlState);
+                OnRetry?.Invoke(DbRetry.GetReason(e));
                 await Task.Delay(DbRetry.GetDelay(attempt), ct);
             }
         }

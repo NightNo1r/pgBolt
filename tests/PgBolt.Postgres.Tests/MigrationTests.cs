@@ -48,13 +48,15 @@ public abstract class MigrationTests(PostgresFixture pg, ConnectionMode mode) : 
 
         Assert.EndsWith(
             ",cancel_requested:boolean:true,parent_id:uuid:false,await_condition:smallint:false,batch_id:uuid:false,notify:boolean:true," +
-            "cancel_reason:text:false,unique_cooldown:interval:false",
+            "cancel_reason:text:false,unique_cooldown:interval:false," +
+            "deadline_at:timestamp with time zone:false,unique_cooldown_trigger:smallint:true",
             await ColumnsAsync("queue"));
         Assert.EndsWith(
             ",recurring_id:text:false,scheduled_at:timestamp with time zone:false,continuation:smallint:false,notify:boolean:true," +
-            "headers:jsonb:false,trace_state:text:false,baggage:text:false",
+            "headers:jsonb:false,trace_state:text:false,baggage:text:false," +
+            "progress:smallint:false,progress_message:text:false,checkpoint:jsonb:false",
             await ColumnsAsync("jobs"));
-        Assert.Equal("queue_await_jobs,queue_awaiting,queue_awaiting_list,queue_delayed,queue_expiry,queue_fetch,queue_leased,queue_unique",
+        Assert.Equal("queue_await_jobs,queue_awaiting,queue_awaiting_list,queue_deadline,queue_delayed,queue_expiry,queue_fetch,queue_leased,queue_unique",
             await IndexesAsync("queue", "queue_pkey"));
         Assert.Equal("jobs_batch,jobs_parent,jobs_recurring", await IndexesAsync("jobs", "jobs_pkey"));
         Assert.True(await _db.ScalarAsync<bool>("""
@@ -311,7 +313,8 @@ public abstract class MigrationTests(PostgresFixture pg, ConnectionMode mode) : 
             "default_updated_at:timestamp with time zone:false,override_concurrency_set:boolean:true,override_max_concurrency:integer:false," +
             "override_concurrency_updated_by:text:false,override_concurrency_updated_at:timestamp with time zone:false," +
             "override_weight_set:boolean:true,override_weight:integer:false,override_weight_updated_by:text:false," +
-            "override_weight_updated_at:timestamp with time zone:false",
+            "override_weight_updated_at:timestamp with time zone:false," +
+            "paused:boolean:true,max_jobs_per_second:double precision:false",
             await ColumnsAsync("queue_settings"));
         foreach (var (columns, values) in new[]
         {
@@ -346,7 +349,8 @@ public abstract class MigrationTests(PostgresFixture pg, ConnectionMode mode) : 
         Assert.Contains("INSERT INTO my_schema.schema_version", script);
         Assert.StartsWith("BEGIN;", script);
         Assert.Contains("COMMIT;\n-- V005 online_indexes (no-transaction)", script);
-        Assert.EndsWith("INSERT INTO my_schema.schema_version (version, applied_at) VALUES (5, now());\n", script);
+        Assert.Contains("-- V007 enterprise_indexes (no-transaction)", script);
+        Assert.EndsWith("INSERT INTO my_schema.schema_version (version, applied_at) VALUES (7, now());\n", script);
     }
 }
 

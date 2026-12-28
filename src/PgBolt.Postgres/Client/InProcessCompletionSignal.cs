@@ -6,8 +6,10 @@ public sealed class InProcessCompletionSignal : ICompletionSignal
     private readonly Lock _gate = new();
     private Action[] _subscribers = [];
 
+    /// <inheritdoc />
     public void Signal() => SignalSubscribers.InvokeAll(Volatile.Read(ref _subscribers));
 
+    /// <inheritdoc />
     public IDisposable Subscribe(Action callback)
     {
         ArgumentNullException.ThrowIfNull(callback);

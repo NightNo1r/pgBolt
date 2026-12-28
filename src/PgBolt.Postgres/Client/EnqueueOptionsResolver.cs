@@ -9,7 +9,8 @@ internal readonly record struct ResolvedEnqueue(
 /// <summary>Merges [Job] defaults with EnqueueOptions. Each supplied option overrides its default (§6.2).</summary>
 internal static class EnqueueOptionsResolver
 {
-    public static ResolvedEnqueue Resolve(JobDescriptor descriptor, EnqueueOptions? options)
+    public static ResolvedEnqueue Resolve(JobDescriptor descriptor, EnqueueOptions? options,
+        IDbTransactionUnwrapper? unwrapper = null)
     {
         if (options is null)
             return new ResolvedEnqueue(descriptor.Queue, descriptor.Priority, descriptor.MaxAttempts,
@@ -17,12 +18,7 @@ internal static class EnqueueOptionsResolver
 
         ValidateValues(nameof(EnqueueOptions), options.RunAt, options.Delay, options.MaxAttempts, options.Queue, nameof(options));
 
-        var transaction = options.Transaction switch
-        {
-            null => null,
-            NpgsqlTransaction t => t,
-            _ => throw new ArgumentException("EnqueueOptions.Transaction must be an NpgsqlTransaction.", nameof(options)),
-        };
+        var transaction = UnwrapTransaction(options.Transaction, unwrapper, nameof(EnqueueOptions), nameof(options));
 
         return new ResolvedEnqueue(
             options.Queue ?? descriptor.Queue,
@@ -32,6 +28,54 @@ internal static class EnqueueOptionsResolver
             options.RunAt?.UtcDateTime,
             options.Delay ?? TimeSpan.Zero,
             transaction);
+    }
+
+    internal static NpgsqlTransaction? UnwrapTransaction(
+        System.Data.Common.DbTransaction? tx,
+        IDbTransactionUnwrapper? unwrapper,
+        string optionsType,
+        string paramName)
+    {
+        if (tx is null)
+        {
+            return null;
+        }
+
+        if (tx is NpgsqlTransaction npg)
+        {
+            return npg;
+        }
+
+        if (unwrapper?.Unwrap(tx) is { } unwrapped)
+        {
+            return unwrapped;
+        }
+
+        throw new ArgumentException($"{optionsType}.Transaction must be an NpgsqlTransaction.", paramName);
+    }
+
+    internal static string? ScopeUniqueKey(string? uniqueKey, UniqueKeyScope scope, string queue, string jobType)
+    {
+        if (uniqueKey is null)
+        {
+            return null;
+        }
+
+        return scope switch
+        {
+            UniqueKeyScope.Global => uniqueKey,
+            UniqueKeyScope.Queue => $"pgbolt:q:{queue.Length}:{queue}:{uniqueKey}",
+            UniqueKeyScope.JobType => $"pgbolt:t:{jobType.Length}:{jobType}:{uniqueKey}",
+            _ => throw new ArgumentOutOfRangeException(nameof(scope), scope, "Unknown unique key scope."),
+        };
+    }
+
+    internal static void ValidateHeadersSize(byte[]? headersUtf8, int maxBytes)
+    {
+        if (headersUtf8 is not null && headersUtf8.Length > maxBytes)
+        {
+            throw new ArgumentException($"Job headers exceed MaxHeadersBytes ({maxBytes} bytes).");
+        }
     }
 
     private static int[]? ToSecondsArray(IReadOnlyList<TimeSpan>? delays)

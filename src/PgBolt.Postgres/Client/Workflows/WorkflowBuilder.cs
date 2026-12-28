@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 using Npgsql;
@@ -14,8 +16,10 @@ namespace PgBolt.Postgres.Client.Workflows;
 /// </summary>
 internal sealed class WorkflowBuilder(PgBoltStore store, JobTypesCache jobTypes, IWakeupSignal wakeup, NpgsqlTransaction? transaction,
     PgBoltInstrumentation instrumentation, PgBoltClientMetrics metrics, PgBoltOptions? pgBoltOptions = null,
-    TimeSpan? timeout = null) : IWorkflow
+    TimeSpan? timeout = null, IReadOnlyList<IEnqueueFilter>? filters = null,
+    IJobPayloadProtector? payloadProtector = null, IJobArgsRedactor? argsRedactor = null) : IWorkflow
 {
+    private readonly IReadOnlyList<IEnqueueFilter> _filters = filters is { Count: > 0 } ? filters : [];
     private ConcurrentDictionary<Type, JsonTypeInfo>? _typeInfoCache;
     private readonly List<JobNode> _jobs = [];
     private readonly List<BatchNode> _batches = [];
@@ -156,6 +160,16 @@ internal sealed class WorkflowBuilder(PgBoltStore store, JobTypesCache jobTypes,
             nameof(options));
         if (options.RetryDelays is { } delays && delays.Any(d => d < TimeSpan.Zero))
             throw new ArgumentException("StepOptions.RetryDelays must be non-negative.", nameof(options));
+        if (options.UniqueCooldown is { } cooldown && cooldown < TimeSpan.Zero)
+            throw new ArgumentException("StepOptions.UniqueCooldown must be non-negative.", nameof(options));
+        if (options.Headers is { Count: > 0 } headers && pgBoltOptions is not null)
+        {
+            var headersJson = WorkflowPlanner.SerializeHeaders(headers);
+            if (headersJson is not null && Encoding.UTF8.GetByteCount(headersJson) > pgBoltOptions.MaxHeadersBytes)
+            {
+                throw new ArgumentException($"Job headers exceed MaxHeadersBytes ({pgBoltOptions.MaxHeadersBytes} bytes).", nameof(options));
+            }
+        }
         if ((options.RunAt is not null || options.Delay is not null) && (parent is not null || scope.Batch is { Awaiting: true }))
             throw new ArgumentException(
                 "StepOptions.RunAt and StepOptions.Delay are allowed only for root jobs and members of batches without a parent: " +
@@ -172,6 +186,7 @@ internal sealed class WorkflowBuilder(PgBoltStore store, JobTypesCache jobTypes,
 
     private async Task<WorkflowResult> SubmitCoreAsync(CancellationToken ct)
     {
+        var started = Stopwatch.GetTimestamp();
         using var span = ProducerSpan.Start(instrumentation, operation: "workflow submit", queue: null, jobType: null, _jobs.Count, recurringId: null);
         try
         {
@@ -195,6 +210,22 @@ internal sealed class WorkflowBuilder(PgBoltStore store, JobTypesCache jobTypes,
             if (transaction is not null)
                 await PgBoltJobClient.EnsureReadCommittedAsync(transaction, ct);
 
+            if (_filters.Count > 0)
+            {
+                await ApplyFiltersAsync(dynamic, ct);
+            }
+
+            if (payloadProtector is not null)
+            {
+                for (var i = 0; i < _jobs.Count; i++)
+                {
+                    var job = _jobs[i];
+                    var descriptor = job.Descriptor ?? dynamic[job.JobName!];
+                    var protectedBytes = payloadProtector.Protect(descriptor.Name, Encoding.UTF8.GetBytes(job.ArgsJson));
+                    job.ArgsJson = Encoding.UTF8.GetString(PgBoltPayloadEnvelope.Wrap(protectedBytes.Span));
+                }
+            }
+
             if (pgBoltOptions?.MaxWorkflowNodes is { } maxNodes && _jobs.Count + _batches.Count > maxNodes)
                 throw new ArgumentException($"Workflow exceeds MaxWorkflowNodes ({maxNodes}).");
             if (pgBoltOptions?.MaxWorkflowDepth is { } maxDepth)
@@ -202,6 +233,7 @@ internal sealed class WorkflowBuilder(PgBoltStore store, JobTypesCache jobTypes,
 
             var (plan, readyQueues) = WorkflowPlanner.Build(_batches, _jobs, _external, dynamic,
                 span.TraceParent, span.TraceState, span.Baggage, timeout);
+            string? singleQueue = null;
             if (plan.Jobs.Count > 0)
             {
                 var firstQueue = plan.Jobs[0].Queue;
@@ -215,7 +247,10 @@ internal sealed class WorkflowBuilder(PgBoltStore store, JobTypesCache jobTypes,
                     }
                 }
                 if (sameQueue)
+                {
+                    singleQueue = firstQueue;
                     span.SetQueue(firstQueue);
+                }
             }
             await store.SubmitWorkflowAsync(plan, transaction, ct);
             if (plan.Jobs.Count == 1)
@@ -235,6 +270,7 @@ internal sealed class WorkflowBuilder(PgBoltStore store, JobTypesCache jobTypes,
                 foreach (var ((queue, type), count) in counts)
                     metrics.Enqueued(queue, type, EnqueueResults.Created, count);
             }
+            metrics.EnqueueDuration(singleQueue ?? "workflow", "workflow", Stopwatch.GetElapsedTime(started).TotalSeconds);
             if (transaction is null)
                 foreach (var queue in readyQueues)
                     wakeup.Signal(queue);
@@ -247,7 +283,68 @@ internal sealed class WorkflowBuilder(PgBoltStore store, JobTypesCache jobTypes,
                 batchIds[i] = new BatchId(_batches[i].Id);
             return new WorkflowResult(jobIds, batchIds);
         }
-        catch (Exception e) { span.Fail(e); throw; }
+        catch (Exception e) { span.Fail(e, "workflow", argsRedactor); metrics.ClientError("workflow_submit", e); throw; }
+    }
+
+    private async Task ApplyFiltersAsync(Dictionary<string, JobDescriptor> dynamic, CancellationToken ct)
+    {
+        _uniqueKeys.Clear();
+        for (var i = 0; i < _jobs.Count; i++)
+        {
+            var job = _jobs[i];
+            var descriptor = job.Descriptor ?? dynamic[job.JobName!];
+            var o = job.Options;
+            var context = new JobEnqueuingContext(
+                descriptor.Name,
+                o?.Queue ?? descriptor.Queue,
+                o?.Priority ?? descriptor.Priority,
+                o?.RunAt,
+                o?.Delay,
+                o?.UniqueKey,
+                o?.MaxAttempts ?? descriptor.MaxAttempts,
+                o?.RetryDelays,
+                o?.Headers,
+                ct);
+
+            var proceeded = false;
+            await RunFilterChainAsync(0, context, () =>
+            {
+                proceeded = true;
+                return new ValueTask<EnqueueResult>(default(EnqueueResult));
+            });
+
+            if (!proceeded)
+            {
+                throw new InvalidOperationException(
+                    $"IEnqueueFilter skipped workflow step '{descriptor.Name}'; workflow steps cannot be suppressed by a filter.");
+            }
+
+            var updated = new StepOptions
+            {
+                Queue = context.Queue,
+                Priority = context.Priority,
+                RunAt = context.RunAt,
+                Delay = context.Delay,
+                UniqueKey = context.UniqueKey,
+                MaxAttempts = context.MaxAttempts,
+                RetryDelays = context.RetryDelays,
+                Headers = context.HasHeaders ? (IReadOnlyDictionary<string, string>)context.Headers : null,
+                UniqueConflict = o?.UniqueConflict ?? UniqueConflictPolicy.Skip,
+                UniqueCooldown = o?.UniqueCooldown,
+            };
+            ValidateOptions(job.Scope, job.Parent, updated);
+            job.Options = updated;
+        }
+    }
+
+    private ValueTask<EnqueueResult> RunFilterChainAsync(int index, JobEnqueuingContext context, JobEnqueueDelegate terminal)
+    {
+        if (index >= _filters.Count)
+        {
+            return terminal();
+        }
+
+        return _filters[index].InvokeAsync(context, () => RunFilterChainAsync(index + 1, context, terminal));
     }
 
     private void ValidateMaxDepth(int maxDepth)

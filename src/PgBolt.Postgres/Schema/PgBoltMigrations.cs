@@ -3,11 +3,17 @@ using System.Text.RegularExpressions;
 
 namespace PgBolt.Postgres.Schema;
 
+/// <summary>Embedded SQL migration definition.</summary>
+/// <param name="Version">Monotonic migration version number.</param>
+/// <param name="Name">Descriptive migration name.</param>
+/// <param name="Sql">SQL script body with <c>{schema}</c> placeholders.</param>
 public sealed record Migration(int Version, string Name, string Sql)
 {
+    /// <summary>True when the migration contains the <c>-- pgbolt: no-transaction</c> directive.</summary>
     public bool IsNonTransactional => PgBoltMigrations.IsNonTransactional(Sql);
 }
 
+/// <summary>Catalog of embedded PgBolt schema migrations and SQL script export helpers.</summary>
 public static partial class PgBoltMigrations
 {
     internal const string LockKeySql = "SELECT pg_advisory_xact_lock(hashtextextended('pgbolt:schema:' || @lock_key, 0))";
@@ -35,8 +41,10 @@ public static partial class PgBoltMigrations
     [GeneratedRegex(@"\.V(\d{3})__([a-z0-9_]+)\.sql$")]
     private static partial Regex ResourceName();
 
+    /// <summary>All embedded migrations ordered by ascending version.</summary>
     public static IReadOnlyList<Migration> All { get; } = Load();
 
+    /// <summary>Version number of the latest embedded migration.</summary>
     public static int LatestVersion => All[^1].Version;
 
     /// <summary>True if the schema is missing (null) or older than the code (§4). A newer schema does not need an upgrade.</summary>

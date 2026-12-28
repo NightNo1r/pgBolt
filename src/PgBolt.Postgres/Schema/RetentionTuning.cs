@@ -29,4 +29,10 @@ internal sealed record RetentionTuning(int PartitionsPerTransaction, TimeSpan Ho
 
     /// <summary>Test command inserted at the start of batch B, e.g. pg_sleep to exercise statement_timeout.</summary>
     public string? BatchBTestPrefix { get; init; }
+
+    /// <summary>
+    /// Uses non-blocking <c>ALTER TABLE ... DETACH PARTITION ... CONCURRENTLY</c> outside a transaction when detaching empty partitions.
+    /// Defaults to <see langword="true"/>; falls back to transactional detach when unsupported by the server or pooler.
+    /// </summary>
+    public bool UseConcurrentDetach { get; init; } = true;
 }

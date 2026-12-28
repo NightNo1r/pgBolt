@@ -21,11 +21,11 @@ public sealed partial class PgBoltStore
         coalesce(j.id, {schema}.missing_job(l.job_id)) AS id,
                    l.lease_id, j.type, j.args, l.attempt, j.max_attempts, j.retry_delays,
                    j.parent_id, j.batch_id, j.trace_parent, j.recurring_id, j.scheduled_at, j.continuation, l.wait_seconds,
-                   j.trace_state, j.baggage, j.headers, l.cancel_reason, l.has_cooldown
+                   j.trace_state, j.baggage, j.headers, l.cancel_reason, l.has_cooldown, j.checkpoint
         """;
 
     private const string JoinDefinitions = """
-        LEFT JOIN {schema}.read_jobs_v2((SELECT array_agg(job_id) FROM l)) j ON j.id = l.job_id
+        LEFT JOIN {schema}.read_jobs_v3((SELECT array_agg(job_id) FROM l)) j ON j.id = l.job_id
         """;
 
     private const string DequeueTemplate = $$"""
@@ -60,7 +60,8 @@ public sealed partial class PgBoltStore
             static (r, s, c) => r.ReadListAsync(static r => ReadLeasedJob(r, 0), c, s.Max),
             ct,
             executing: DequeueExecuting,
-            applyLockTimeout: true);
+            applyLockTimeout: true,
+            rollbackSafeOnly: true);
     }
 
     internal static void BindDequeue(NpgsqlParameterCollection ps, string queue, int max, Guid serverId, TimeSpan lease)
@@ -83,6 +84,7 @@ public sealed partial class PgBoltStore
         Headers = ReadHeaders(r, o + 16),
         CancelReason = r.GetNullable<string>(o + 17),
         HasCooldown = r.GetBoolean(o + 18),
+        CheckpointUtf8 = r.IsDBNull(o + 19) ? default : r.GetFieldValue<byte[]>(o + 19),
     };
 
     private static Dictionary<string, string>? ReadHeaders(NpgsqlDataReader r, int ordinal)

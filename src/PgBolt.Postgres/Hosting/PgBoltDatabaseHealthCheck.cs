@@ -16,6 +16,7 @@ public sealed class PgBoltDatabaseHealthCheck : IHealthCheck
         _dataSource = dataSource;
     }
 
+    /// <inheritdoc />
     public async Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default)
     {
         var ready = _initializer.Ready;
@@ -50,8 +51,16 @@ public sealed class PgBoltDatabaseHealthCheck : IHealthCheck
     }
 }
 
+/// <summary>Health check registration extensions for PgBolt.</summary>
 public static class PgBoltHealthChecksBuilderExtensions
 {
+    /// <summary>Registers <see cref="PgBoltDatabaseHealthCheck"/> verifying schema readiness and database connectivity.</summary>
+    /// <param name="builder">Health checks builder to configure.</param>
+    /// <param name="name">Health check name.</param>
+    /// <param name="failureStatus">Optional status reported when unhealthy.</param>
+    /// <param name="tags">Optional health check tags.</param>
+    /// <param name="timeout">Optional check timeout.</param>
+    /// <returns>The health checks builder for chaining.</returns>
     public static IHealthChecksBuilder AddPgBoltDatabaseHealthCheck(
         this IHealthChecksBuilder builder,
         string name = "pgbolt-db",

@@ -9,6 +9,7 @@ public sealed class InProcessCancelSignal : ICancelSignal
     private readonly Lock _allGate = new();
     private volatile Action<Guid, string?>[] _allSubscribers = [];
 
+    /// <inheritdoc />
     public void Signal(Guid jobId, string? reason)
     {
         var all = _allSubscribers;
@@ -77,6 +78,7 @@ public sealed class InProcessCancelSignal : ICancelSignal
         }
     }
 
+    /// <inheritdoc />
     public IDisposable Subscribe(Guid jobId, Action<string?> onCancel)
     {
         ArgumentNullException.ThrowIfNull(onCancel);

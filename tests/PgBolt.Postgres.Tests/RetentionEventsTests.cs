@@ -191,7 +191,8 @@ public abstract class RetentionEventsTests(PostgresFixture pg, ConnectionMode mo
             Then = (c, ct) => c.Step == step ? Task.Delay(TimeSpan.FromSeconds(1.5), ct) : Task.CompletedTask,
         };
 
-        var r = await Runner(o => o.EventsRetention = Days3, hooks.Tuning(k: 1, holdIdle: TimeSpan.FromMilliseconds(300))).ApplyAsync(Ct);
+        var r = await Runner(o => o.EventsRetention = Days3,
+            hooks.Tuning(k: 1, holdIdle: TimeSpan.FromMilliseconds(300)) with { UseConcurrentDetach = false }).ApplyAsync(Ct);
 
         Assert.Equal(new DeferredPartition("job_events", Ago(10), DeferReason.HoldTimeout, 6, null), Assert.Single(r.Deferred));
         Assert.True(await AttachedAsync(E(Ago(10))));
@@ -205,7 +206,8 @@ public abstract class RetentionEventsTests(PostgresFixture pg, ConnectionMode mo
     public async Task Statement_under_lock_is_cut_by_statement_timeout()
     {
         await CreatePartitionsAsync(Ago(10), jobs: false);
-        var tuning = new HookRecorder().Tuning(holdStatement: TimeSpan.FromMilliseconds(100), batchBPrefix: "SELECT pg_sleep(2)");
+        var tuning = new HookRecorder().Tuning(holdStatement: TimeSpan.FromMilliseconds(100), batchBPrefix: "SELECT pg_sleep(2)")
+            with { UseConcurrentDetach = false };
 
         var r = await Runner(o => o.EventsRetention = Days3, tuning).ApplyAsync(Ct);
 

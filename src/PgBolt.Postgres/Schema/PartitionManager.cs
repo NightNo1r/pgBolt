@@ -8,6 +8,10 @@ public sealed class PartitionManager(NpgsqlDataSource dataSource, string schema,
 {
     private readonly string _schema = SchemaName.Validate(schema);
 
+    /// <summary>Ensures daily <c>jobs</c> and <c>job_events</c> partitions exist through <paramref name="daysAhead"/> days ahead.</summary>
+    /// <param name="daysAhead">Number of future UTC days to pre-create.</param>
+    /// <param name="ct">Token for cancelling the operation.</param>
+    /// <returns>Summary of created partitions and whether a lock timeout occurred.</returns>
     public async Task<PartitionEnsureResult> EnsureAsync(int daysAhead, CancellationToken ct = default)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(daysAhead);

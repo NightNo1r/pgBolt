@@ -2,6 +2,10 @@ using Npgsql;
 
 namespace PgBolt.Postgres.Schema;
 
+/// <summary>Applies and inspects PgBolt schema migrations in PostgreSQL.</summary>
+/// <param name="dataSource">PostgreSQL data source used for migrations.</param>
+/// <param name="schema">Target schema name.</param>
+/// <param name="lockTimeout">Optional lock timeout applied to transactional migration statements.</param>
 public sealed class MigrationRunner(NpgsqlDataSource dataSource, string schema, TimeSpan? lockTimeout = null)
 {
     private readonly string _schema = SchemaName.Validate(schema);
@@ -120,6 +124,9 @@ public sealed class MigrationRunner(NpgsqlDataSource dataSource, string schema, 
         }
     }
 
+    /// <summary>Returns the highest applied migration version, or <see langword="null"/> if the schema is not initialized.</summary>
+    /// <param name="ct">Token for cancelling the operation.</param>
+    /// <returns>The current schema version, or <see langword="null"/>.</returns>
     public async Task<int?> GetCurrentVersionAsync(CancellationToken ct = default)
     {
         await using var conn = await dataSource.OpenConnectionAsync(ct);

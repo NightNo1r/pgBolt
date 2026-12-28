@@ -48,6 +48,11 @@ public sealed partial class PgBoltStore
     private string GetJobTypeSql => field ??= Render(GetJobTypeTemplate);
     private string JobTypeNamesByQueuesSql => field ??= Render(JobTypeNamesByQueuesTemplate);
 
+    /// <summary>Upserts job type descriptors and returns names whose published argument schemas differ from other recent publishers.</summary>
+    /// <param name="types">Job type records to publish.</param>
+    /// <param name="publishedBy">Identifier of the publishing server.</param>
+    /// <param name="ct">Token for cancelling the operation.</param>
+    /// <returns>Names of job types with schema mismatches.</returns>
     public Task<IReadOnlyList<string>> PublishJobTypesAsync(IReadOnlyList<JobTypeRecord> types, string publishedBy, CancellationToken ct)
     {
         if (types.Count == 0)
@@ -108,6 +113,10 @@ public sealed partial class PgBoltStore
         }, ct);
     }
 
+    /// <summary>Reads a single job type record by name.</summary>
+    /// <param name="name">Registered job type name.</param>
+    /// <param name="ct">Token for cancelling the operation.</param>
+    /// <returns>The job type record, or <see langword="null"/> if absent.</returns>
     public Task<JobTypeRecord?> GetJobTypeAsync(string name, CancellationToken ct) =>
         QuerySingleAsync(
             GetJobTypeSql,

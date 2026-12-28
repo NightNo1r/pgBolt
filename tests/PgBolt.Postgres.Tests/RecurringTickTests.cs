@@ -193,8 +193,16 @@ public abstract class RecurringTickTests(PostgresFixture pg, ConnectionMode mode
         Assert.Equal(1L, await JobsAsync("good"));
         foreach (var id in broken)
         {
-            Assert.True(await RowAsync(id, "last_error IS NOT NULL AND wake_at > now() + interval '50 seconds' " +
-                                           "AND wake_at <= now() + interval '1 minute' AND next_fire_at < now()"));
+            if (id == "tz")
+            {
+                // TimeZoneNotFoundException uses a short retry so healthy pods with TZ data can claim it promptly.
+                Assert.True(await RowAsync(id, "last_error IS NOT NULL AND wake_at <= now() + interval '5 seconds' AND next_fire_at < now()"));
+            }
+            else
+            {
+                Assert.True(await RowAsync(id, "last_error IS NOT NULL AND wake_at > now() + interval '50 seconds' " +
+                                               "AND wake_at <= now() + interval '1 minute' AND next_fire_at < now()"));
+            }
             Assert.Equal(0L, await JobsAsync(id));
         }
         Assert.Contains("nope", result.Errors.Single(e => e.Id == "unknown").Error);

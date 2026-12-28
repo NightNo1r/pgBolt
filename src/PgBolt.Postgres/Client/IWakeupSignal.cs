@@ -6,6 +6,8 @@ namespace PgBolt.Postgres.Client;
 /// </summary>
 public interface IWakeupSignal
 {
+    /// <summary>Wakes subscribed dispatchers polling <paramref name="queue"/>.</summary>
+    /// <param name="queue">Queue name with newly available work.</param>
     void Signal(string queue);
 
     /// <summary>Signal invokes the callback synchronously. Keep it lightweight and nonblocking.</summary>
