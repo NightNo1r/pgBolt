@@ -90,30 +90,56 @@ internal sealed partial class RetentionRunner
         return acc.ToResult(await CountAttachedJobsAsync(ct), deletedBatches);
     }
 
-    private async Task DeleteExpiredCooldownsAsync(CancellationToken ct)
+    internal const int CooldownDeleteBatchSize = 10_000;
+    internal const int CooldownDeleteMaxBatches = 100;
+
+    internal async Task<int> DeleteExpiredCooldownsAsync(
+        CancellationToken ct,
+        int batchSize = CooldownDeleteBatchSize,
+        int maxBatches = CooldownDeleteMaxBatches)
     {
-        const int maxRowsPerPass = 10_000;
-        await using var conn = await _dataSource.OpenConnectionAsync(ct);
-        await using var tx = await conn.BeginTransactionAsync(ct);
-        try
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(batchSize);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxBatches);
+
+        var totalDeleted = 0;
+        for (var pass = 0; pass < maxBatches; pass++)
         {
-            await using var batch = new NpgsqlBatch(conn, tx)
+            ct.ThrowIfCancellationRequested();
+            await using var conn = await _dataSource.OpenConnectionAsync(ct);
+            await using var tx = await conn.BeginTransactionAsync(ct);
+            try
             {
-                BatchCommands =
+                var delCmd = new NpgsqlBatchCommand(
+                    $"DELETE FROM {_schema}.unique_cooldowns " +
+                    $"WHERE ctid IN (SELECT ctid FROM {_schema}.unique_cooldowns WHERE expires_at <= now() LIMIT @lim)");
+                delCmd.Parameters.AddWithValue("lim", batchSize);
+
+                await using var batch = new NpgsqlBatch(conn, tx)
                 {
-                    new NpgsqlBatchCommand(LockTimeoutSql),
-                    new NpgsqlBatchCommand(
-                        $"DELETE FROM {_schema}.unique_cooldowns " +
-                        $"WHERE ctid IN (SELECT ctid FROM {_schema}.unique_cooldowns WHERE expires_at <= now() LIMIT {maxRowsPerPass})"),
-                },
-            };
-            await batch.ExecuteNonQueryAsync(ct);
-            await tx.CommitAsync(ct);
+                    BatchCommands =
+                    {
+                        new NpgsqlBatchCommand(LockTimeoutSql),
+                        delCmd,
+                    },
+                };
+                await batch.ExecuteNonQueryAsync(ct);
+                var deleted = delCmd.RecordsAffected;
+                await tx.CommitAsync(ct);
+                totalDeleted += deleted;
+
+                if (deleted < batchSize)
+                {
+                    break;
+                }
+            }
+            catch (PostgresException e) when (e.SqlState == PostgresErrorCodes.LockNotAvailable)
+            {
+                await SafeRollbackAsync(conn, tx);
+                break;
+            }
         }
-        catch (PostgresException e) when (e.SqlState == PostgresErrorCodes.LockNotAvailable)
-        {
-            await SafeRollbackAsync(conn, tx);
-        }
+
+        return totalDeleted;
     }
 
     // ---- job_events (§5.4) ----------------------------------------------------------------------

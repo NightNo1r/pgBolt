@@ -7,90 +7,115 @@ public sealed class MigrationRunner(NpgsqlDataSource dataSource, string schema, 
     private readonly string _schema = SchemaName.Validate(schema);
     private readonly TimeSpan? _lockTimeout = lockTimeout;
 
-    /// <summary>Applies missing migrations in one transaction under a 64-bit transaction-level advisory lock; non-tx migrations run outside a transaction under a session lock.</summary>
+    /// <summary>
+    /// Applies missing migrations in one transaction under a 64-bit transaction-level advisory lock;
+    /// non-tx migrations run outside a transaction under a session lock.
+    /// Non-transactional (<c>CONCURRENTLY</c>) migrations require a direct PostgreSQL connection
+    /// (not PgBouncer transaction pooling) when upgrading an existing schema.
+    /// </summary>
     public Task<int> MigrateAsync(CancellationToken ct = default) =>
         MigrateCoreAsync(PgBoltMigrations.All, ct);
 
     internal async Task<int> MigrateCoreAsync(IReadOnlyList<Migration> migrations, CancellationToken ct = default)
     {
         await using var conn = await dataSource.OpenConnectionAsync(ct);
+        var isFullCatalog = ReferenceEquals(migrations, PgBoltMigrations.All);
 
-        // Always start under xact lock so no-op and transactional-only startups stay PgBouncer transaction-pooling safe.
-        await using var initialTx = await conn.BeginTransactionAsync(ct);
-        await ExecAsync(conn, initialTx, PgBoltMigrations.LockKeySql, ct, ("lock_key", _schema));
-        await ApplyLockTimeoutAsync(conn, initialTx, ct);
-        await ExecAsync(conn, initialTx, PgBoltMigrations.Render(PgBoltMigrations.BootstrapSql, _schema), ct);
-        var applied = await ReadAppliedAsync(conn, initialTx, ct);
-
-        var needsNonTx = false;
-        for (var i = 0; i < migrations.Count; i++)
+        while (true)
         {
-            if (migrations[i].IsNonTransactional && !applied.Contains(migrations[i].Version))
+            // Use non-blocking pg_try_advisory_xact_lock so a waiting caller never holds a VirtualXID
+            // that would deadlock with CREATE INDEX CONCURRENTLY executed by a session-lock holder.
+            await using var initialTx = await conn.BeginTransactionAsync(ct);
+            var acquired = await ScalarAsync<bool>(conn, initialTx, PgBoltMigrations.TryLockKeySql, ct, ("lock_key", _schema));
+            if (!acquired)
             {
-                needsNonTx = true;
-                break;
+                await initialTx.RollbackAsync(ct);
+                // Release the VirtualXID before waiting so a session-lock holder running CONCURRENTLY never deadlocks.
+                await Task.Delay(25, ct);
+                continue;
             }
-        }
 
-        if (!needsNonTx)
-        {
-            var count = 0;
-            foreach (var m in migrations)
+            await ApplyLockTimeoutAsync(conn, initialTx, ct);
+            await ExecAsync(conn, initialTx, PgBoltMigrations.Render(PgBoltMigrations.BootstrapSql, _schema), ct);
+            var applied = await ReadAppliedAsync(conn, initialTx, ct);
+
+            // On a brand-new schema created in this transaction, online index replacement (V005)
+            // can run inline atomically without session locks or CONCURRENTLY snapshot waits.
+            var inlineFresh = isFullCatalog && applied.Count == 0;
+
+            var needsNonTx = false;
+            if (!inlineFresh)
             {
-                if (applied.Contains(m.Version))
+                for (var i = 0; i < migrations.Count; i++)
                 {
-                    continue;
+                    if (migrations[i].IsNonTransactional && !applied.Contains(migrations[i].Version))
+                    {
+                        needsNonTx = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!needsNonTx)
+            {
+                var count = 0;
+                foreach (var m in migrations)
+                {
+                    if (applied.Contains(m.Version))
+                    {
+                        continue;
+                    }
+
+                    await ApplyMigrationAsync(conn, initialTx, m, ct, stripConcurrently: inlineFresh && m.IsNonTransactional);
+                    count++;
                 }
 
-                await ApplyMigrationAsync(conn, initialTx, m, ct);
-                count++;
+                await initialTx.CommitAsync(ct);
+                return count;
             }
 
+            // Release xact lock before taking session-level lock for unapplied non-transactional migrations (e.g. CONCURRENTLY).
             await initialTx.CommitAsync(ct);
-            return count;
-        }
 
-        // Release xact lock before taking session-level lock for unapplied non-transactional migrations (e.g. CONCURRENTLY).
-        await initialTx.CommitAsync(ct);
-
-        await ExecAsync(conn, null, PgBoltMigrations.SessionLockSql, ct, ("lock_key", _schema));
-        try
-        {
-            applied = await ReadAppliedAsync(conn, null, ct);
-            var count = 0;
-            foreach (var m in migrations)
-            {
-                if (applied.Contains(m.Version))
-                {
-                    continue;
-                }
-
-                if (m.IsNonTransactional)
-                {
-                    await ApplyNonTxMigrationAsync(conn, m, ct);
-                }
-                else
-                {
-                    await using var tx = await conn.BeginTransactionAsync(ct);
-                    await ApplyLockTimeoutAsync(conn, tx, ct);
-                    await ApplyMigrationAsync(conn, tx, m, ct);
-                    await tx.CommitAsync(ct);
-                }
-
-                count++;
-            }
-
-            return count;
-        }
-        finally
-        {
+            await ExecAsync(conn, null, PgBoltMigrations.SessionLockSql, ct, ("lock_key", _schema));
             try
             {
-                await ExecAsync(conn, null, PgBoltMigrations.SessionUnlockSql, CancellationToken.None, ("lock_key", _schema));
+                applied = await ReadAppliedAsync(conn, null, ct);
+                var count = 0;
+                foreach (var m in migrations)
+                {
+                    if (applied.Contains(m.Version))
+                    {
+                        continue;
+                    }
+
+                    if (m.IsNonTransactional)
+                    {
+                        await ApplyNonTxMigrationAsync(conn, m, ct);
+                    }
+                    else
+                    {
+                        await using var tx = await conn.BeginTransactionAsync(ct);
+                        await ApplyLockTimeoutAsync(conn, tx, ct);
+                        await ApplyMigrationAsync(conn, tx, m, ct);
+                        await tx.CommitAsync(ct);
+                    }
+
+                    count++;
+                }
+
+                return count;
             }
-            catch
+            finally
             {
-                // Ignore unlock failure on broken connection; Postgres releases session locks on disconnect.
+                try
+                {
+                    await ExecAsync(conn, null, PgBoltMigrations.SessionUnlockSql, CancellationToken.None, ("lock_key", _schema));
+                }
+                catch
+                {
+                    // Ignore unlock failure on broken connection; Postgres releases session locks on disconnect.
+                }
             }
         }
     }
@@ -135,11 +160,20 @@ public sealed class MigrationRunner(NpgsqlDataSource dataSource, string schema, 
         return applied;
     }
 
-    private async Task ApplyMigrationAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Migration m, CancellationToken ct)
+    private async Task ApplyMigrationAsync(
+        NpgsqlConnection conn, NpgsqlTransaction tx, Migration m, CancellationToken ct, bool stripConcurrently = false)
     {
+        var sql = PgBoltMigrations.Render(m.Sql, _schema);
+        if (stripConcurrently)
+        {
+            sql = sql
+                .Replace("CREATE INDEX CONCURRENTLY", "CREATE INDEX", StringComparison.OrdinalIgnoreCase)
+                .Replace("DROP INDEX CONCURRENTLY", "DROP INDEX", StringComparison.OrdinalIgnoreCase);
+        }
+
         try
         {
-            await ExecAsync(conn, tx, PgBoltMigrations.Render(m.Sql, _schema), ct);
+            await ExecAsync(conn, tx, sql, ct);
         }
         catch (PostgresException e)
         {
@@ -164,6 +198,10 @@ public sealed class MigrationRunner(NpgsqlDataSource dataSource, string schema, 
             foreach (var stmt in statements)
             {
                 await ExecAsync(conn, null, stmt, ct);
+                if (IsJobsParentOnlyCreate(stmt))
+                {
+                    await AttachJobsParentPartitionsAsync(conn, ct);
+                }
             }
         }
         catch (PostgresException e)
@@ -187,6 +225,63 @@ public sealed class MigrationRunner(NpgsqlDataSource dataSource, string schema, 
 
         await ExecAsync(conn, null, PgBoltMigrations.Render("INSERT INTO {schema}.schema_version (version, applied_at) VALUES (@v, now())", _schema), ct, ("v", m.Version));
     }
+
+    private static bool IsJobsParentOnlyCreate(string stmt) =>
+        stmt.Contains("jobs_parent_v2 ON ONLY", StringComparison.OrdinalIgnoreCase);
+
+    private async Task AttachJobsParentPartitionsAsync(NpgsqlConnection conn, CancellationToken ct)
+    {
+        var partitions = new List<(string Schema, string Name)>();
+        await using (var cmd = new NpgsqlCommand(
+                         PgBoltMigrations.Render("""
+                             SELECT pn.nspname, pc.relname
+                             FROM pg_inherits i
+                             JOIN pg_class pc ON pc.oid = i.inhrelid
+                             JOIN pg_namespace pn ON pn.oid = pc.relnamespace
+                             WHERE i.inhparent = to_regclass('{schema}.jobs')
+                               AND NOT EXISTS (
+                                   SELECT 1 FROM pg_index x
+                                   JOIN pg_inherits pi ON pi.inhrelid = x.indexrelid
+                                   WHERE x.indrelid = pc.oid
+                                     AND pi.inhparent = to_regclass('{schema}.jobs_parent_v2')
+                                     AND x.indisvalid
+                               )
+                             ORDER BY pc.relname
+                             """, _schema), conn))
+        {
+            await using var r = await cmd.ExecuteReaderAsync(ct);
+            while (await r.ReadAsync(ct))
+            {
+                partitions.Add((r.GetString(0), r.GetString(1)));
+            }
+        }
+
+        foreach (var (partSchema, partName) in partitions)
+        {
+            var qSchema = QuoteIdent(partSchema);
+            var qTable = QuoteIdent(partName);
+            var idxName = $"{partName}_parent_v2";
+            var qIdx = QuoteIdent(idxName);
+            var isValid = await ScalarNullableAsync<bool>(conn, null, """
+                SELECT x.indisvalid
+                FROM pg_index x
+                JOIN pg_class c ON c.oid = x.indexrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = @schema AND c.relname = @idx
+                """, ct, ("schema", partSchema), ("idx", idxName));
+            if (isValid == false)
+            {
+                await ExecAsync(conn, null, $"DROP INDEX CONCURRENTLY IF EXISTS {qSchema}.{qIdx}", ct);
+            }
+
+            await ExecAsync(conn, null,
+                $"CREATE INDEX CONCURRENTLY IF NOT EXISTS {qIdx} ON {qSchema}.{qTable} (parent_id, id) WHERE continuation IN (1, 2, 3, 4, 6, 7, 8, 9)", ct);
+            await ExecAsync(conn, null,
+                $"ALTER INDEX {_schema}.jobs_parent_v2 ATTACH PARTITION {qSchema}.{qIdx}", ct);
+        }
+    }
+
+    private static string QuoteIdent(string ident) => $"\"{ident.Replace("\"", "\"\"", StringComparison.Ordinal)}\"";
 
     /// <summary>Splits SQL script into individual statements outside quotes, dollar quotes, double quotes, and nested comments.</summary>
     internal static List<string> SplitStatements(string sql)
@@ -369,6 +464,48 @@ public sealed class MigrationRunner(NpgsqlDataSource dataSource, string schema, 
 
     private static bool IsDollarTagChar(char c) =>
         IsDollarTagStart(c) || (c is >= '0' and <= '9');
+
+    private static Task<T> ScalarAsync<T>(NpgsqlConnection conn, NpgsqlTransaction? tx, string sql, CancellationToken ct,
+        params ReadOnlySpan<(string Name, object Value)> ps)
+    {
+        var cmd = new NpgsqlCommand(sql, conn, tx);
+        foreach (var (name, value) in ps)
+        {
+            cmd.Parameters.AddWithValue(name, value);
+        }
+
+        return ScalarAndDisposeAsync<T>(cmd, ct);
+    }
+
+    private static async Task<T> ScalarAndDisposeAsync<T>(NpgsqlCommand cmd, CancellationToken ct)
+    {
+        await using (cmd)
+        {
+            return (T)(await cmd.ExecuteScalarAsync(ct))!;
+        }
+    }
+
+    private static Task<T?> ScalarNullableAsync<T>(NpgsqlConnection conn, NpgsqlTransaction? tx, string sql, CancellationToken ct,
+        params ReadOnlySpan<(string Name, object Value)> ps)
+        where T : struct
+    {
+        var cmd = new NpgsqlCommand(sql, conn, tx);
+        foreach (var (name, value) in ps)
+        {
+            cmd.Parameters.AddWithValue(name, value);
+        }
+
+        return ScalarNullableAndDisposeAsync<T>(cmd, ct);
+    }
+
+    private static async Task<T?> ScalarNullableAndDisposeAsync<T>(NpgsqlCommand cmd, CancellationToken ct)
+        where T : struct
+    {
+        await using (cmd)
+        {
+            return await cmd.ExecuteScalarAsync(ct) is T v ? v : null;
+        }
+    }
 
     private static Task ExecAsync(NpgsqlConnection conn, NpgsqlTransaction? tx, string sql, CancellationToken ct,
         params ReadOnlySpan<(string Name, object Value)> ps)

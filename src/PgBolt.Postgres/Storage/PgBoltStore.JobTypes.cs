@@ -79,7 +79,7 @@ public sealed partial class PgBoltStore
             await using var tx = await conn.BeginTransactionAsync(c);
 
             IReadOnlyList<string> mismatches;
-            await using (var check = new NpgsqlCommand(JobTypeMismatchSql, conn, tx))
+            await using (var check = CreateCommand(JobTypeMismatchSql, conn, tx))
             {
                 P.Add(check.Parameters, "names", names);
                 P.Add(check.Parameters, "schemas", schemas, NpgsqlDbType.Array | NpgsqlDbType.Jsonb);
@@ -89,7 +89,7 @@ public sealed partial class PgBoltStore
                 mismatches = await r.ReadListAsync(static r => r.GetString(0), c);
             }
 
-            await using (var upsert = new NpgsqlCommand(JobTypeUpsertSql, conn, tx))
+            await using (var upsert = CreateCommand(JobTypeUpsertSql, conn, tx))
             {
                 var ps = upsert.Parameters;
                 P.Add(ps, "names", names);

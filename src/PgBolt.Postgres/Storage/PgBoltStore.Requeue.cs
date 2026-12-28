@@ -59,35 +59,49 @@ public sealed partial class PgBoltStore
 
     private string RequeueSql => field ??= Render(RequeueTemplate);
 
-    private const string ListFailedTemplate = """
-        SELECT j.id, j.type, j.queue, j.priority, j.args, j.state, j.attempt, j.max_attempts, j.created_at,
-               j.started_at, j.finished_at, j.server_id, j.unique_key,
-               j.recurring_id, j.scheduled_at, j.parent_id, j.batch_id, j.continuation
-        FROM {schema}.jobs j
+    private const int RequeueBatchSize = 50;
+
+    // Drive from partial index job_events_failed (kind IN (2, 3, 7)) to avoid any index on mutable jobs.state.
+    private const string ListFailedEventsCte = """
+        WITH failed_events AS (
+            SELECT DISTINCT e.job_id
+            FROM {schema}.job_events e
+            WHERE e.kind IN (2, 3, 7)
+              AND (@from_utc::timestamptz IS NULL OR e.at >= @from_utc)
+              AND (@to_utc::timestamptz IS NULL OR e.at <= @to_utc)
+              AND (@after_id::uuid IS NULL OR e.job_id < @after_id)
+        )
+        """;
+
+    private const string ListFailedTemplate = $$"""
+        {{ListFailedEventsCte}}
+        SELECT {{JobInfoBaseColumns}}
+        FROM failed_events fe
+        JOIN {schema}.jobs j ON j.id = fe.job_id
         WHERE j.state = 3
           AND (@queue::text IS NULL OR j.queue = @queue)
           AND (@type::text IS NULL OR j.type = @type)
           AND (@from_utc::timestamptz IS NULL OR j.finished_at >= @from_utc)
           AND (@to_utc::timestamptz IS NULL OR j.finished_at <= @to_utc)
-          AND (@after_id::uuid IS NULL OR j.id < @after_id)
         ORDER BY j.id DESC
         LIMIT @lim
         """;
 
-    private const string ListFailedIdsTemplate = """
+    private const string ListFailedIdsTemplate = $$"""
+        {{ListFailedEventsCte}}
         SELECT j.id
-        FROM {schema}.jobs j
+        FROM failed_events fe
+        JOIN {schema}.jobs j ON j.id = fe.job_id
         WHERE j.state = 3
           AND (@queue::text IS NULL OR j.queue = @queue)
           AND (@type::text IS NULL OR j.type = @type)
           AND (@from_utc::timestamptz IS NULL OR j.finished_at >= @from_utc)
           AND (@to_utc::timestamptz IS NULL OR j.finished_at <= @to_utc)
-          AND (@after_id::uuid IS NULL OR j.id < @after_id)
         ORDER BY j.id DESC
         LIMIT @lim
         """;
 
-    private string ListFailedSql => field ??= Render(ListFailedTemplate);
+    internal string ListFailedSql => field ??= Render(ListFailedTemplate);
     private string ListFailedIdsSql => field ??= Render(ListFailedIdsTemplate);
 
     public Task<IReadOnlyList<JobInfo>> ListFailedAsync(FailedJobFilter? filter, CancellationToken ct)
@@ -106,7 +120,7 @@ public sealed partial class PgBoltStore
                 P.AddValue(ps, "after_id", s.Filter.After?.Value, NpgsqlTypes.NpgsqlDbType.Uuid);
                 P.Add(ps, "lim", s.Limit);
             },
-            static (r, s, c) => r.ReadListAsync(static r => ReadJobSummary(r, JobState.Failed), c, s.Limit),
+            static (r, s, c) => r.ReadListAsync(static r => ReadJobInfoSummary(r, JobState.Failed), c, s.Limit),
             ct);
     }
 
@@ -135,43 +149,65 @@ public sealed partial class PgBoltStore
             return (new BulkRequeueResult(0, 0), []);
         }
 
+        // Sort IDs ascending for deterministic lock order across chunks.
+        var sorted = ids.ToArray();
+        Array.Sort(sorted);
+
         var requeued = 0;
         var skipped = 0;
         var queues = new HashSet<string>(StringComparer.Ordinal);
-        for (var i = 0; i < ids.Count; i++)
+        for (var offset = 0; offset < sorted.Length; offset += RequeueBatchSize)
         {
-            var (result, queue) = await RequeueAsync(ids[i], ct);
-            if (result == RequeueResult.Requeued)
+            var count = Math.Min(RequeueBatchSize, sorted.Length - offset);
+            var chunk = await RunAsync(async c =>
             {
-                requeued++;
-                if (queue is not null)
+                var chunkRequeued = 0;
+                var chunkSkipped = 0;
+                List<string>? chunkQueues = null;
+                await using var conn = await _dataSource.OpenConnectionAsync(c);
+                await using var batch = CreateBatch(conn);
+                for (var i = 0; i < count; i++)
                 {
-                    queues.Add(queue);
+                    var cmd = new Npgsql.NpgsqlBatchCommand(RequeueSql);
+                    P.Add(cmd.Parameters, "id", sorted[offset + i]);
+                    P.Add(cmd.Parameters, "kind_requeued", (short)JobEventKind.Requeued);
+                    batch.BatchCommands.Add(cmd);
                 }
-            }
-            else
+
+                await PrepareAsync(batch, c);
+                await using var r = await batch.ExecuteReaderAsync(c);
+                do
+                {
+                    if (await r.ReadAsync(c) && r.GetBoolean(1))
+                    {
+                        chunkRequeued++;
+                        if (r.GetNullable<string>(2) is { } q)
+                        {
+                            (chunkQueues ??= []).Add(q);
+                        }
+                    }
+                    else
+                    {
+                        chunkSkipped++;
+                    }
+                }
+                while (await r.NextResultAsync(c));
+
+                return (chunkRequeued, chunkSkipped, chunkQueues);
+            }, ct);
+
+            requeued += chunk.chunkRequeued;
+            skipped += chunk.chunkSkipped;
+            if (chunk.chunkQueues is not null)
             {
-                skipped++;
+                for (var i = 0; i < chunk.chunkQueues.Count; i++)
+                {
+                    queues.Add(chunk.chunkQueues[i]);
+                }
             }
         }
 
         return (new BulkRequeueResult(requeued, skipped), queues);
-    }
-
-    private static JobInfo ReadJobSummary(Npgsql.NpgsqlDataReader r, JobState state)
-    {
-        using var args = System.Text.Json.JsonDocument.Parse(r.GetFieldValue<byte[]>(4));
-        var parentId = r.GetNullableValue<Guid>(15);
-        var batchId = r.GetNullableValue<Guid>(16);
-        var continuation = r.GetNullableValue<short>(17);
-        return new JobInfo(
-            new JobId(r.GetGuid(0)), r.GetString(1), r.GetString(2), r.GetInt16(3), state,
-            r.GetInt32(6), r.GetInt32(7), r.GetFieldValue<DateTimeOffset>(8), null,
-            r.GetNullableValue<DateTimeOffset>(9), r.GetNullableValue<DateTimeOffset>(10),
-            r.GetNullableValue<Guid>(11), r.GetNullable<string>(12), false,
-            args.RootElement.Clone(), [], r.GetNullable<string>(13), r.GetNullableValue<DateTimeOffset>(14),
-            WorkflowCodes.ParentJob(continuation, parentId), WorkflowCodes.ParentBatch(continuation, parentId),
-            batchId is { } b ? new BatchId(b) : null, WorkflowCodes.Condition(continuation));
     }
 
     /// <summary>

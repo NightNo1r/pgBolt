@@ -21,7 +21,9 @@ public sealed class PgBoltDatabaseHealthCheck : IHealthCheck
         var ready = _initializer.Ready;
         if (!ready.IsCompleted)
         {
-            return HealthCheckResult.Degraded("PgBolt schema initialization is still in progress.");
+            return new HealthCheckResult(
+                context.Registration?.FailureStatus ?? HealthStatus.Unhealthy,
+                "PgBolt schema initialization is still in progress.");
         }
 
         if (ready.IsFaulted)

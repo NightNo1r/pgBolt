@@ -34,7 +34,36 @@ public sealed class ProdTestJob : IJob<ProdTestArgs>
 }
 
 [JsonSerializable(typeof(ProdTestArgs))]
+[JsonSerializable(typeof(AliasTestArgs))]
+[JsonSerializable(typeof(CustomOptsArgs))]
+[JsonSerializable(typeof(ScopedUpcastArgs))]
 internal sealed partial class ProdTestJson : JsonSerializerContext;
+
+public sealed record ScopedUpcastArgs(string Value);
+
+public sealed class ScopedUpcastJob : IJob<ScopedUpcastArgs>
+{
+    public Task ExecuteAsync(ScopedUpcastArgs args, JobContext context, CancellationToken ct) => Task.CompletedTask;
+}
+
+public sealed record CustomOptsArgs(string SomeValue);
+
+public sealed class CustomOptsJob : IJob<CustomOptsArgs>
+{
+    public Task ExecuteAsync(CustomOptsArgs args, JobContext context, CancellationToken ct) => Task.CompletedTask;
+}
+
+public sealed record AliasTestArgs(string Value);
+
+public sealed class AliasTestJob : IJob<AliasTestArgs>
+{
+    public static AliasTestArgs? LastArgs { get; set; }
+    public Task ExecuteAsync(AliasTestArgs args, JobContext context, CancellationToken ct)
+    {
+        LastArgs = args;
+        return Task.CompletedTask;
+    }
+}
 
 public sealed class ProductionFeaturesUnitTests
 {
@@ -310,6 +339,152 @@ public sealed class ProductionFeaturesUnitTests
         Assert.Contains("$$semi;colon$$", parts[2]);
     }
 
+    [Fact]
+    public void InProcessCancelSignal_subscribe_all_notifies_and_unsubscribes()
+    {
+        var signal = new InProcessCancelSignal();
+        var id1 = Guid.CreateVersion7();
+        var id2 = Guid.CreateVersion7();
+        var events = new List<(Guid Id, string? Reason)>();
+
+        using (signal.SubscribeAll((_, _) => throw new InvalidOperationException("faulty")))
+        using (signal.SubscribeAll((id, reason) => events.Add((id, reason))))
+        {
+            signal.Signal(id1, "r1");
+            signal.Signal(id2, null);
+        }
+
+        signal.Signal(id1, "after dispose");
+        Assert.Equal([(id1, "r1"), (id2, null)], events);
+    }
+
+    [Fact]
+    public async Task JobsBuilder_upcaster_receives_persisted_alias_and_wraps_json_exception()
+    {
+        var services = new ServiceCollection();
+        var upcaster = new RecordingUpcaster();
+        services.AddSingleton<IJobArgsUpcaster>(upcaster);
+        var registry = new JobRegistry();
+        var builder = new JobsBuilder(services, registry);
+        var descriptor = new JobDescriptor("alias.test", "prod", 3, 0, null) { Aliases = ["prod.legacy"] };
+        builder.AddExecutor<AliasTestArgs, AliasTestJob>(descriptor, ProdTestJson.Default.AliasTestArgs);
+
+        await using var sp = services.BuildServiceProvider();
+        Assert.True(registry.TryGet("prod.legacy", out var reg));
+        AliasTestJob.LastArgs = null;
+        var aliasCtx = new JobContext(new JobId(Guid.CreateVersion7()), "prod.legacy", 1, 3, null, null,
+            Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
+        await reg.Invoke(sp, Encoding.UTF8.GetBytes("""{"old":true}"""), aliasCtx, CancellationToken.None);
+        Assert.Equal("prod.legacy", upcaster.LastJobType);
+        Assert.Equal("from-alias", AliasTestJob.LastArgs?.Value);
+
+        upcaster.ThrowJsonError = true;
+        await Assert.ThrowsAsync<JobArgumentsException>(() =>
+            reg.Invoke(sp, Encoding.UTF8.GetBytes("""{"old":true}"""), aliasCtx, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task JobsBuilder_scoped_upcaster_gets_fresh_instance_per_scope_and_is_not_reused_after_dispose()
+    {
+        var services = new ServiceCollection();
+        services.AddScoped<IJobArgsUpcaster, ScopedDisposableUpcaster>();
+        var registry = new JobRegistry();
+        var builder = new JobsBuilder(services, registry);
+        var descriptor = new JobDescriptor("scoped.upcast", "prod", 3, 0, null);
+        builder.AddExecutor<ScopedUpcastArgs, ScopedUpcastJob>(descriptor, ProdTestJson.Default.ScopedUpcastArgs);
+
+        await using var sp = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
+        Assert.True(registry.TryGet("scoped.upcast", out var reg));
+        var ctx = new JobContext(new JobId(Guid.CreateVersion7()), "scoped.upcast", 1, 3, null, null,
+            Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
+        var ids = new List<int>();
+        ScopedDisposableUpcaster.OnUpcast = id => ids.Add(id);
+        try
+        {
+            await using (var s1 = sp.CreateAsyncScope())
+            {
+                await reg.Invoke(s1.ServiceProvider, Encoding.UTF8.GetBytes("""{"Value":"a"}"""), ctx, CancellationToken.None);
+            }
+
+            await using (var s2 = sp.CreateAsyncScope())
+            {
+                await reg.Invoke(s2.ServiceProvider, Encoding.UTF8.GetBytes("""{"Value":"b"}"""), ctx, CancellationToken.None);
+            }
+        }
+        finally
+        {
+            ScopedDisposableUpcaster.OnUpcast = null;
+        }
+
+        Assert.Equal(2, ids.Count);
+        Assert.NotEqual(ids[0], ids[1]);
+    }
+
+    [Fact]
+    public void JobsBuilder_custom_JsonSerializerOptions_does_not_mutate_static_JobMetadata()
+    {
+        var services = new ServiceCollection();
+        var registry = new JobRegistry();
+        var options = new PgBoltOptions
+        {
+            ConnectionString = "Host=localhost",
+            JsonSerializerOptions = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase },
+        };
+        var builder = new JobsBuilder(services, registry, options);
+        var descriptor = new JobDescriptor("custom.opts", "prod", 3, 0, null);
+        var originalTypeInfo = ProdTestJson.Default.CustomOptsArgs;
+
+        builder.AddExecutor<CustomOptsArgs, CustomOptsJob>(descriptor, originalTypeInfo);
+
+        Assert.Same(originalTypeInfo, JobMetadata<CustomOptsArgs>.TypeInfo);
+        Assert.True(registry.TryGet("custom.opts", out var reg));
+        Assert.NotSame(originalTypeInfo, reg.ArgsTypeInfo);
+        Assert.Equal(JsonNamingPolicy.CamelCase, reg.ArgsTypeInfo.Options.PropertyNamingPolicy);
+    }
+
+    private sealed class ScopedDisposableUpcaster : IJobArgsUpcaster, IDisposable
+    {
+        private static int _nextId;
+        public static Action<int>? OnUpcast { get; set; }
+
+        private readonly int _id = Interlocked.Increment(ref _nextId);
+        private bool _disposed;
+
+        public bool CanUpcast(string jobType)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return jobType == "scoped.upcast";
+        }
+
+        public ReadOnlyMemory<byte> Upcast(string jobType, ReadOnlyMemory<byte> argsUtf8)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            OnUpcast?.Invoke(_id);
+            return argsUtf8;
+        }
+
+        public void Dispose() => _disposed = true;
+    }
+
+    private sealed class RecordingUpcaster : IJobArgsUpcaster
+    {
+        public string? LastJobType { get; private set; }
+        public bool ThrowJsonError { get; set; }
+
+        public bool CanUpcast(string jobType) => jobType == "prod.legacy";
+
+        public ReadOnlyMemory<byte> Upcast(string jobType, ReadOnlyMemory<byte> argsUtf8)
+        {
+            LastJobType = jobType;
+            if (ThrowJsonError)
+            {
+                throw new JsonException("bad legacy payload");
+            }
+
+            return Encoding.UTF8.GetBytes("""{"Value":"from-alias"}""");
+        }
+    }
+
     private sealed class OtherJob : IJob<ProdTestArgs>
     {
         public Task ExecuteAsync(ProdTestArgs args, JobContext context, CancellationToken ct) => Task.CompletedTask;
@@ -383,12 +558,16 @@ public sealed class ProductionFeaturesIntegrationTests(PostgresFixture pg) : IAs
     }
 
     [Fact]
-    public async Task HealthCheck_reports_degraded_healthy_and_unhealthy()
+    public async Task HealthCheck_reports_unhealthy_healthy_and_custom_failure_status()
     {
         await using var sp = BuildProvider();
         var hc = sp.GetRequiredService<PgBoltDatabaseHealthCheck>();
         var before = await hc.CheckHealthAsync(new HealthCheckContext(), Ct);
-        Assert.Equal(HealthStatus.Degraded, before.Status);
+        Assert.Equal(HealthStatus.Unhealthy, before.Status);
+
+        var customReg = new HealthCheckRegistration("pgbolt-db", _ => hc, HealthStatus.Degraded, null);
+        var beforeCustom = await hc.CheckHealthAsync(new HealthCheckContext { Registration = customReg }, Ct);
+        Assert.Equal(HealthStatus.Degraded, beforeCustom.Status);
 
         await sp.GetRequiredService<PgBoltInitializer>().StartAsync(Ct);
         var healthy = await hc.CheckHealthAsync(new HealthCheckContext(), Ct);
@@ -553,7 +732,10 @@ public sealed class ProductionFeaturesIntegrationTests(PostgresFixture pg) : IAs
 
         var server = Guid.CreateVersion7();
         var job = Assert.Single(await store.DequeueAsync("prod", 1, server, TimeSpan.FromMinutes(1), Ct));
-        await store.AckAsync(server, [new LeaseRef(job.Id, job.LeaseId)], Ct);
+        Assert.True(job.HasCooldown);
+        Assert.DoesNotContain("unique_cooldowns", store.AckSql, StringComparison.Ordinal);
+        Assert.Contains("unique_cooldowns", store.AckWithCooldownSql, StringComparison.Ordinal);
+        await store.AckAsync(server, [new LeaseRef(job.Id, job.LeaseId, job.HasCooldown)], Ct);
 
         // Suppressed during cooldown.
         var r2 = await client.EnqueueAsync(new ProdTestArgs("cd2"), new EnqueueOptions
@@ -856,6 +1038,511 @@ public sealed class ProductionFeaturesIntegrationTests(PostgresFixture pg) : IAs
         public ValueTask<EnqueueResult> InvokeAsync(JobEnqueuingContext context, JobEnqueueDelegate next)
         {
             context.Headers["x-filter"] = "filtered";
+            return next();
+        }
+    }
+}
+
+public sealed class WaveF2ATests(PostgresFixture pg) : IAsyncLifetime
+{
+    private TestDb _db = null!;
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    public async ValueTask InitializeAsync() => _db = await TestDb.CreateAsync(pg, ConnectionMode.Direct, partitionDaysAhead: 2);
+    public async ValueTask DisposeAsync() => await _db.DisposeAsync();
+
+    private ServiceProvider BuildProvider(Action<PgBoltOptions>? configure = null, Action<IServiceCollection>? servicesConfig = null)
+    {
+        var services = new ServiceCollection();
+        servicesConfig?.Invoke(services);
+        services.AddPgBolt(o =>
+        {
+            o.ConnectionString = _db.ConnectionString;
+            o.Schema = _db.Schema;
+            o.AddJobs(b => b.AddExecutor<ProdTestArgs, ProdTestJob>(
+                new JobDescriptor("prod.test", "prod", 3, 0, null), ProdTestJson.Default.ProdTestArgs));
+            configure?.Invoke(o);
+        });
+        return services.BuildServiceProvider();
+    }
+
+    [Fact]
+    public async Task Custom_JsonSerializerOptions_matches_between_client_and_worker()
+    {
+        var customJson = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+        await using var sp = BuildProvider(o => o.JsonSerializerOptions = customJson);
+        await sp.GetRequiredService<PgBoltInitializer>().StartAsync(Ct);
+
+        var client = sp.GetRequiredService<IJobClient>();
+        var store = sp.GetRequiredService<PgBoltStore>();
+        var registry = sp.GetRequiredService<JobRegistry>();
+
+        var enq = await client.EnqueueAsync(new ProdTestArgs("camel"), ct: Ct);
+        Assert.True(enq.Created);
+
+        var leased = Assert.Single(await store.DequeueAsync("prod", 1, Guid.CreateVersion7(), TimeSpan.FromMinutes(1), Ct));
+        Assert.Contains("\"value\": \"camel\"", leased.ArgsJson);
+
+        Assert.True(registry.TryGet("prod.test", out var reg));
+        ProdTestJob.LastArgs = null;
+        var ctx = new JobContext(new JobId(leased.Id), leased.Type, leased.Attempt, leased.MaxAttempts, null, null,
+            Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
+        await reg.Invoke(sp, leased.ArgsUtf8, ctx, Ct);
+        Assert.Equal("camel", ProdTestJob.LastArgs?.Value);
+    }
+
+    [Theory]
+    [InlineData(ConnectionMode.Direct)]
+    [InlineData(ConnectionMode.Bouncer)]
+    public async Task HotPathLockTimeout_aborts_blocked_lock_without_25P01_warning(ConnectionMode mode)
+    {
+        await using var db = await TestDb.CreateAsync(pg, mode, partitionDaysAhead: 1);
+        var notices = new List<string>();
+        var dsBuilder = new NpgsqlDataSourceBuilder(db.ConnectionString);
+        await using var ds = dsBuilder.Build();
+        await using var probeConn = await ds.OpenConnectionAsync(Ct);
+        probeConn.Notice += (_, args) => notices.Add(args.Notice.SqlState);
+
+        var store = new PgBoltStore(ds, db.Schema, usePreparedStatements: mode == ConnectionMode.Direct)
+        {
+            HotPathLockTimeout = TimeSpan.FromMilliseconds(150),
+        };
+        var server = Guid.CreateVersion7();
+        var id = Guid.CreateVersion7();
+        await store.EnqueueSingleAsync(id, "prod.test", "prod", 0, 3, null, null, TimeSpan.Zero,
+            "{}"u8.ToArray(), null, null, null, Ct);
+        var leased = Assert.Single(await store.DequeueAsync("prod", 1, server, TimeSpan.FromMinutes(1), Ct));
+
+        await using var holderConn = await db.Admin.OpenConnectionAsync(Ct);
+        await using var holderTx = await holderConn.BeginTransactionAsync(Ct);
+        await using (var lockCmd = new NpgsqlCommand($"SELECT job_id FROM {db.Schema}.queue WHERE job_id = @id FOR UPDATE", holderConn, holderTx))
+        {
+            lockCmd.Parameters.AddWithValue("id", leased.Id);
+            await lockCmd.ExecuteScalarAsync(Ct);
+        }
+
+        // Heartbeat uses set_config('lock_timeout', ...) and aborts with 55P03 without WARNING 25P01.
+        var ex = await Assert.ThrowsAsync<PostgresException>(() =>
+            store.HeartbeatAsync(server, [new LeaseRef(leased.Id, leased.LeaseId)], TimeSpan.FromMinutes(1), Ct));
+        Assert.Equal(PostgresErrorCodes.LockNotAvailable, ex.SqlState);
+        Assert.DoesNotContain("25P01", notices);
+
+        // EnqueueMany / EnqueueSingle with HotPathLockTimeout succeeds cleanly with no 25P01 notice.
+        var batchResult = await store.EnqueueAsync(new EnqueueBatch("prod.test", "prod", 0, 3, null, null, TimeSpan.Zero,
+            [Guid.CreateVersion7()], ["{}"], [null], [null]), null, Ct);
+        Assert.True(Assert.Single(batchResult).Created);
+        await holderTx.RollbackAsync(Ct);
+    }
+
+    [Fact]
+    public async Task DeleteExpiredCooldownsAsync_drains_multiple_batches()
+    {
+        for (var i = 0; i < 25; i++)
+        {
+            await _db.ExecAsync(
+                "INSERT INTO {schema}.unique_cooldowns (unique_key, expires_at) VALUES (@k, now() - interval '1 minute')",
+                ("k", $"exp-{i}"));
+        }
+
+        await _db.ExecAsync(
+            "INSERT INTO {schema}.unique_cooldowns (unique_key, expires_at) VALUES ('live-1', now() + interval '10 minutes')");
+
+        var opts = new PgBoltOptions { ConnectionString = _db.ConnectionString, Schema = _db.Schema };
+        var runner = new RetentionRunner(_db.DataSource, opts, RetentionTuning.Default);
+        var deleted = await runner.DeleteExpiredCooldownsAsync(Ct, batchSize: 10, maxBatches: 10);
+
+        Assert.Equal(25, deleted);
+        Assert.Equal(1L, await _db.ScalarAsync<long>("SELECT count(*) FROM {schema}.unique_cooldowns"));
+    }
+
+    [Fact]
+    public async Task WorkflowOptions_timeout_and_CancelBatchAsync_reason_work()
+    {
+        await using var sp = BuildProvider();
+        await sp.GetRequiredService<PgBoltInitializer>().StartAsync(Ct);
+        var client = sp.GetRequiredService<IJobClient>();
+        var store = sp.GetRequiredService<PgBoltStore>();
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => client.Workflow(new WorkflowOptions { Timeout = TimeSpan.Zero }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => client.Workflow(new WorkflowOptions { Timeout = TimeSpan.FromSeconds(-1) }));
+
+        var wfTimeout = await client.Workflow(new WorkflowOptions { Timeout = TimeSpan.FromSeconds(30) })
+            .StartBatch(b => b.Enqueue(new ProdTestArgs("slow")))
+            .SubmitAsync(Ct);
+        var timedBatchId = Assert.Single(wfTimeout.Batches);
+        Assert.True(await _db.ScalarAsync<bool>(
+            "SELECT deadline_at IS NOT NULL FROM {schema}.batches WHERE id = @id", ("id", timedBatchId.Value)));
+
+        // Move deadline into the past and cancel expired batches.
+        await _db.ExecAsync(
+            "UPDATE {schema}.batches SET deadline_at = now() - interval '1 second' WHERE id = @id",
+            ("id", timedBatchId.Value));
+        Assert.Equal(1, await store.CancelExpiredBatchesAsync(10, Ct));
+        Assert.Equal("workflow timeout", await _db.ScalarAsync<string>(
+            "SELECT cancel_reason FROM {schema}.batches WHERE id = @id", ("id", timedBatchId.Value)));
+
+        await store.CancelMembersAsync(100, 1000, 10, TimeSpan.FromSeconds(5), Ct);
+        var timedJob = Assert.Single(await client.ListBatchJobsAsync(timedBatchId, ct: Ct));
+        var timedJobInfo = await client.GetAsync(timedJob.Id, Ct);
+        Assert.Equal(JobState.Cancelled, timedJobInfo!.State);
+        Assert.Contains(timedJobInfo.Events, e => e.Kind == JobEventKind.Cancelled && e.Message == "workflow timeout");
+
+        // CancelBatchAsync(id, reason) persists and propagates custom reason.
+        var wfCancel = await client.Workflow()
+            .StartBatch(b => b.Enqueue(new ProdTestArgs("manual")))
+            .SubmitAsync(Ct);
+        var manualBatchId = Assert.Single(wfCancel.Batches);
+        Assert.Equal(BatchCancelResult.CancellationRequested, await client.CancelBatchAsync(manualBatchId, "operator abort", Ct));
+        await store.CancelMembersAsync(100, 1000, 10, TimeSpan.FromSeconds(5), Ct);
+        var manualJob = Assert.Single(await client.ListBatchJobsAsync(manualBatchId, ct: Ct));
+        var manualInfo = await client.GetAsync(manualJob.Id, Ct);
+        Assert.Equal(JobState.Cancelled, manualInfo!.State);
+        Assert.Contains(manualInfo.Events, e => e.Kind == JobEventKind.Cancelled && e.Message == "operator abort");
+    }
+
+    [Fact]
+    public async Task EnqueueMany_rejects_replace_applies_filters_and_AddToBatch_applies_filters()
+    {
+        await using var sp = BuildProvider(o => o.AddEnqueueFilter<WaveFilter>());
+        await sp.GetRequiredService<PgBoltInitializer>().StartAsync(Ct);
+        var client = sp.GetRequiredService<IJobClient>();
+
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            client.EnqueueManyAsync([new ProdTestArgs("a")],
+                new EnqueueOptions { UniqueConflict = UniqueConflictPolicy.Replace }, ct: Ct).AsTask());
+
+        var many = await client.EnqueueManyAsync([new ProdTestArgs("m1"), new ProdTestArgs("m2")], ct: Ct);
+        Assert.Equal(2, many.Count);
+        foreach (var r in many)
+        {
+            Assert.True(r.Created);
+            var info = await client.GetAsync(r.Id!.Value, Ct);
+            Assert.NotNull(info?.Headers);
+            Assert.Equal("wave-f2a", info.Headers["x-wave"]);
+        }
+
+        var wf = await client.Workflow().StartBatch(b => b.Enqueue(new ProdTestArgs("b0"))).SubmitAsync(Ct);
+        var batchId = Assert.Single(wf.Batches);
+        var added = await client.AddToBatchAsync(batchId, new ProdTestArgs("b1"), ct: Ct);
+        var addedInfo = await client.GetAsync(added.Id!.Value, Ct);
+        Assert.NotNull(addedInfo?.Headers);
+        Assert.Equal("wave-f2a", addedInfo.Headers["x-wave"]);
+
+        var batchMembers = await client.ListBatchJobsAsync(batchId, ct: Ct);
+        Assert.Contains(batchMembers, j => j.Id == added.Id && j.Headers?["x-wave"] == "wave-f2a");
+    }
+
+    [Fact]
+    public async Task ListFailed_deduplicates_requeued_failures_hydrates_headers_and_batches_requeue_many()
+    {
+        await using var sp = BuildProvider();
+        await sp.GetRequiredService<PgBoltInitializer>().StartAsync(Ct);
+        var client = sp.GetRequiredService<IJobClient>();
+        var store = sp.GetRequiredService<PgBoltStore>();
+        var server = Guid.CreateVersion7();
+
+        // Fail -> requeue -> fail again: must appear ONCE in ListFailedAsync with headers populated.
+        var dup = await client.EnqueueAsync(new ProdTestArgs("dup"), new EnqueueOptions
+        {
+            Headers = new Dictionary<string, string> { ["x-k"] = "v1" },
+        }, Ct);
+        var leased1 = Assert.Single(await store.DequeueAsync("prod", 1, server, TimeSpan.FromMinutes(1), Ct));
+        await store.FailAsync(leased1.Id, leased1.LeaseId, server, JobEventKind.Failed, "err1", null, Ct);
+        Assert.Equal(RequeueResult.Requeued, await client.RequeueAsync(dup.Id!.Value, Ct));
+        var leased2 = Assert.Single(await store.DequeueAsync("prod", 1, server, TimeSpan.FromMinutes(1), Ct));
+        await store.FailAsync(leased2.Id, leased2.LeaseId, server, JobEventKind.Failed, "err2", null, Ct);
+
+        var failed = await client.ListFailedAsync(new FailedJobFilter(Queue: "prod", Type: "prod.test"), Ct);
+        var single = Assert.Single(failed);
+        Assert.Equal(dup.Id.Value, single.Id);
+        Assert.Equal("v1", single.Headers?["x-k"]);
+
+        // RequeueMany across multiple 50-item chunks (>50 jobs).
+        var bulkArgs = Enumerable.Range(0, 65).Select(i => new ProdTestArgs($"b{i}")).ToList();
+        await client.EnqueueManyAsync(bulkArgs, ct: Ct);
+        var allLeased = await store.DequeueAsync("prod", 65, server, TimeSpan.FromMinutes(1), Ct);
+        foreach (var l in allLeased)
+        {
+            await store.FailAsync(l.Id, l.LeaseId, server, JobEventKind.Failed, "bulk", null, Ct);
+        }
+
+        var bulkRes = await client.RequeueManyAsync(new FailedJobFilter(Queue: "prod", Limit: 100), Ct);
+        Assert.Equal(66, bulkRes.Requeued);
+        Assert.Equal(0, bulkRes.Skipped);
+        Assert.Empty(await client.ListFailedAsync(new FailedJobFilter(Queue: "prod"), Ct));
+    }
+
+    [Fact]
+    public async Task JobInfo_hydrates_cancel_reason_on_GetAsync_and_ListBatchJobsAsync()
+    {
+        await using var sp = BuildProvider();
+        await sp.GetRequiredService<PgBoltInitializer>().StartAsync(Ct);
+        var client = sp.GetRequiredService<IJobClient>();
+        var store = sp.GetRequiredService<PgBoltStore>();
+
+        var wf = await client.Workflow().StartBatch(b => b.Enqueue(new ProdTestArgs("c1"))).SubmitAsync(Ct);
+        var batchId = Assert.Single(wf.Batches);
+        var leased = Assert.Single(await store.DequeueAsync("prod", 1, Guid.CreateVersion7(), TimeSpan.FromMinutes(1), Ct));
+        Assert.Equal(CancelResult.CancellationRequested, await client.CancelAsync(new JobId(leased.Id), "stop-now", Ct));
+
+        var info = await client.GetAsync(new JobId(leased.Id), Ct);
+        Assert.True(info!.CancellationRequested);
+        Assert.Equal("stop-now", info.CancelReason);
+
+        var member = Assert.Single(await client.ListBatchJobsAsync(batchId, ct: Ct));
+        Assert.Equal("stop-now", member.CancelReason);
+    }
+
+    [Fact]
+    public async Task Upgrade_from_V003_with_existing_partitions_runs_V005_online_and_preserves_read_jobs()
+    {
+        await using var db = await TestDb.CreateAsync(pg, ConnectionMode.Direct, migrate: false);
+        var runner = new MigrationRunner(db.DataSource, db.Schema, TimeSpan.FromSeconds(5));
+        await runner.MigrateCoreAsync(PgBoltMigrations.All.Take(3).ToList(), Ct);
+
+        // Create a real jobs partition BEFORE applying V004 + V005.
+        await new PartitionManager(db.Admin, db.Schema, 80, TimeSpan.FromSeconds(5)).EnsureAsync(1, Ct);
+        var partCount = await db.ScalarAsync<long>(
+            "SELECT count(*) FROM pg_inherits WHERE inhparent = to_regclass(@t)", ("t", $"{db.Schema}.jobs"));
+        Assert.Equal(3L, partCount);
+
+        var applied = await runner.MigrateAsync(Ct);
+        Assert.Equal(2, applied); // V004 + V005
+
+        Assert.True(await db.ScalarAsync<bool>("SELECT to_regprocedure('{schema}.read_jobs(uuid[])') IS NOT NULL"));
+        Assert.True(await db.ScalarAsync<bool>("SELECT to_regprocedure('{schema}.read_jobs_v2(uuid[])') IS NOT NULL"));
+        Assert.True(await db.ScalarAsync<bool>("SELECT to_regclass('{schema}.batches_deadline') IS NOT NULL"));
+        Assert.True(await db.ScalarAsync<bool>("SELECT pg_get_indexdef(to_regclass('{schema}.jobs_parent')) LIKE '%ARRAY[1, 2, 3, 4, 6, 7, 8, 9]%'"));
+
+        // Every child partition has a valid attached jobs_parent index.
+        Assert.Equal(0L, await db.ScalarAsync<long>("""
+            SELECT count(*) FROM pg_inherits i
+            WHERE i.inhparent = to_regclass(@t)
+              AND NOT EXISTS (
+                  SELECT 1 FROM pg_index x
+                  JOIN pg_inherits p ON p.inhrelid = x.indexrelid
+                  WHERE x.indrelid = i.inhrelid AND p.inhparent = to_regclass(@idx) AND x.indisvalid
+              )
+            """, ("t", $"{db.Schema}.jobs"), ("idx", $"{db.Schema}.jobs_parent")));
+
+        // Verify HOT fillfactors on stats_minutes & batches, and NO fillfactor on queue.
+        Assert.Contains("fillfactor=80", await db.ScalarAsync<string[]>("SELECT coalesce(reloptions, ARRAY[]::text[]) FROM pg_class WHERE oid = to_regclass('{schema}.stats_minutes')"));
+        Assert.Contains("fillfactor=80", await db.ScalarAsync<string[]>("SELECT coalesce(reloptions, ARRAY[]::text[]) FROM pg_class WHERE oid = to_regclass('{schema}.batches')"));
+        Assert.DoesNotContain("fillfactor=80", await db.ScalarAsync<string[]>("SELECT coalesce(reloptions, ARRAY[]::text[]) FROM pg_class WHERE oid = to_regclass('{schema}.queue')"));
+    }
+
+    [Fact]
+    public async Task EnqueueMany_short_circuit_filter_returns_filter_result_and_skips_db()
+    {
+        var sentinelAll = new EnqueueResult(new JobId(Guid.CreateVersion7()), Created: false);
+        var sentinelMix = new EnqueueResult(new JobId(Guid.CreateVersion7()), Created: false);
+
+        // (a) 1-item short-circuit must NOT open a DB connection at all.
+        await using (var spNoDb = BuildProvider(o =>
+                     {
+                         o.ConnectionString = "Host=127.0.0.1;Port=1;Timeout=1;Command Timeout=1";
+                         o.AddEnqueueFilter<ShortCircuitFilter>();
+                     }, s => s.AddSingleton(new ShortCircuitRule(_ => true, sentinelAll))))
+        {
+            var clientNoDb = spNoDb.GetRequiredService<IJobClient>();
+            var allRes = await clientNoDb.EnqueueManyAsync([new ProdTestArgs("skip")], ct: Ct);
+            Assert.Equal([sentinelAll], allRes);
+        }
+
+        // (b1) Mixed: item 0 passes, item 1 short-circuits.
+        await using (var sp1 = BuildProvider(o => o.AddEnqueueFilter<ShortCircuitFilter>(),
+                         s => s.AddSingleton(new ShortCircuitRule(i => i == 1, sentinelMix))))
+        {
+            await sp1.GetRequiredService<PgBoltInitializer>().StartAsync(Ct);
+            var client = sp1.GetRequiredService<IJobClient>();
+            var res = await client.EnqueueManyAsync([new ProdTestArgs("keep"), new ProdTestArgs("skip")], ct: Ct);
+            Assert.Equal(2, res.Count);
+            Assert.True(res[0].Created);
+            Assert.NotNull(res[0].Id);
+            Assert.Equal(sentinelMix, res[1]);
+            Assert.NotNull(await client.GetAsync(res[0].Id!.Value, Ct));
+            Assert.Null(await client.GetAsync(sentinelMix.Id!.Value, Ct));
+        }
+
+        // (b2) Mixed: item 0 short-circuits, item 1 passes.
+        await using (var sp2 = BuildProvider(o => o.AddEnqueueFilter<ShortCircuitFilter>(),
+                         s => s.AddSingleton(new ShortCircuitRule(i => i == 0, sentinelMix))))
+        {
+            await sp2.GetRequiredService<PgBoltInitializer>().StartAsync(Ct);
+            var client = sp2.GetRequiredService<IJobClient>();
+            var res = await client.EnqueueManyAsync([new ProdTestArgs("skip"), new ProdTestArgs("keep")], ct: Ct);
+            Assert.Equal(2, res.Count);
+            Assert.Equal(sentinelMix, res[0]);
+            Assert.True(res[1].Created);
+            Assert.NotNull(res[1].Id);
+            Assert.Null(await client.GetAsync(sentinelMix.Id!.Value, Ct));
+            Assert.NotNull(await client.GetAsync(res[1].Id!.Value, Ct));
+        }
+    }
+
+    [Fact]
+    public async Task AddToBatchAsync_throws_when_filter_sets_UniqueKey()
+    {
+        await using var sp = BuildProvider(o => o.AddEnqueueFilter<SetUniqueKeyFilter>());
+        await sp.GetRequiredService<PgBoltInitializer>().StartAsync(Ct);
+        var client = sp.GetRequiredService<IJobClient>();
+        var wf = await client.Workflow().StartBatch(b => b.Enqueue(new ProdTestArgs("seed"))).SubmitAsync(Ct);
+        var batchId = Assert.Single(wf.Batches);
+
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            client.AddToBatchAsync(batchId, new ProdTestArgs("bad"), ct: Ct).AsTask());
+    }
+
+    [Fact]
+    public async Task Upgrade_from_V003_manual_GetScript_attaches_partitions_and_retry_drops_invalid_indexes()
+    {
+        // (a) Manual GetScript(schema, fromVersion: 3) on a V003 DB with existing jobs partitions.
+        await using (var db = await TestDb.CreateAsync(pg, ConnectionMode.Direct, migrate: false))
+        {
+            var runner = new MigrationRunner(db.DataSource, db.Schema, TimeSpan.FromSeconds(5));
+            await runner.MigrateCoreAsync(PgBoltMigrations.All.Take(3).ToList(), Ct);
+            await new PartitionManager(db.Admin, db.Schema, 80, TimeSpan.FromSeconds(5)).EnsureAsync(1, Ct);
+
+            var script = PgBoltMigrations.GetScript(db.Schema, fromVersion: 3);
+            foreach (var stmt in MigrationRunner.SplitStatements(script))
+            {
+                await db.ExecAsync(stmt);
+            }
+
+            Assert.True(await db.ScalarAsync<bool>(
+                "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(@idx)",
+                ("idx", $"{db.Schema}.jobs_parent")));
+            Assert.Equal(0L, await db.ScalarAsync<long>("""
+                SELECT count(*) FROM pg_inherits i
+                WHERE i.inhparent = to_regclass(@t)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM pg_index x
+                      JOIN pg_inherits p ON p.inhrelid = x.indexrelid
+                      WHERE x.indrelid = i.inhrelid AND p.inhparent = to_regclass(@idx) AND x.indisvalid
+                  )
+                """, ("t", $"{db.Schema}.jobs"), ("idx", $"{db.Schema}.jobs_parent")));
+        }
+
+        // (b) Re-running V005 via MigrationRunner when stale INVALID *_v2 indexes exist.
+        await using (var db = await TestDb.CreateAsync(pg, ConnectionMode.Direct, migrate: false))
+        {
+            var runner = new MigrationRunner(db.DataSource, db.Schema, TimeSpan.FromSeconds(5));
+            await runner.MigrateCoreAsync(PgBoltMigrations.All.Take(4).ToList(), Ct);
+            await new PartitionManager(db.Admin, db.Schema, 80, TimeSpan.FromSeconds(5)).EnsureAsync(1, Ct);
+
+            var partName = await db.ScalarAsync<string>(
+                "SELECT pc.relname FROM pg_inherits i JOIN pg_class pc ON pc.oid = i.inhrelid WHERE i.inhparent = to_regclass(@t) ORDER BY pc.relname LIMIT 1",
+                ("t", $"{db.Schema}.jobs"));
+
+            await db.ExecAsync($"CREATE INDEX queue_await_jobs_v2 ON {db.Schema}.queue (parent_id) WHERE await_condition IN (1, 2, 6, 7)");
+            await db.ExecAsync($"CREATE INDEX batches_await_jobs_v2 ON {db.Schema}.batches (parent_id) WHERE state = 1 AND condition IN (1, 2, 6, 7)");
+            await db.ExecAsync($"CREATE INDEX batches_deadline ON {db.Schema}.batches (deadline_at) WHERE deadline_at IS NOT NULL AND state <> 2");
+            await db.ExecAsync($"CREATE INDEX \"{partName}_parent_v2\" ON {db.Schema}.\"{partName}\" (parent_id, id) WHERE continuation IN (1, 2, 3, 4, 6, 7, 8, 9)");
+            await db.ExecAsync($"""
+                UPDATE pg_index SET indisvalid = false
+                WHERE indexrelid IN (
+                    to_regclass('{db.Schema}.queue_await_jobs_v2'),
+                    to_regclass('{db.Schema}.batches_await_jobs_v2'),
+                    to_regclass('{db.Schema}.batches_deadline'),
+                    to_regclass('{db.Schema}."{partName}_parent_v2"')
+                )
+                """);
+
+            Assert.Equal(1, await runner.MigrateAsync(Ct));
+
+            foreach (var name in new[] { "queue_await_jobs", "batches_await_jobs", "batches_deadline", "jobs_parent" })
+            {
+                Assert.True(await db.ScalarAsync<bool>(
+                    "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(@idx)",
+                    ("idx", $"{db.Schema}.{name}")), $"Index {name} should be valid");
+            }
+        }
+    }
+
+    [Fact]
+    public async Task CancelBatch_and_expiry_propagate_cancel_reason_to_nested_batches()
+    {
+        await using var sp = BuildProvider();
+        await sp.GetRequiredService<PgBoltInitializer>().StartAsync(Ct);
+        var client = sp.GetRequiredService<IJobClient>();
+        var store = sp.GetRequiredService<PgBoltStore>();
+
+        // Explicit cancel with reason.
+        var wf1 = await client.Workflow()
+            .StartBatch(outer => outer.StartBatch(inner => inner.Enqueue(new ProdTestArgs("nested-1"))))
+            .SubmitAsync(Ct);
+        var outer1 = wf1.Batches[0];
+        var inner1 = wf1.Batches[1];
+        var member1 = Assert.Single(await client.ListBatchJobsAsync(inner1, ct: Ct)).Id;
+
+        Assert.Equal(BatchCancelResult.CancellationRequested, await client.CancelBatchAsync(outer1, "outer-stop", Ct));
+        await store.CancelMembersAsync(10, 100, 10, TimeSpan.FromSeconds(1), Ct);
+
+        var info1 = await client.GetAsync(member1, Ct);
+        Assert.Equal(JobState.Cancelled, info1!.State);
+        Assert.Equal("outer-stop", info1.CancelReason);
+        Assert.Contains(info1.Events, e => e.Kind == JobEventKind.Cancelled && e.Message == "outer-stop");
+
+        // Expiry via CancelExpiredBatchesAsync.
+        var wf2 = await client.Workflow(new WorkflowOptions { Timeout = TimeSpan.FromMinutes(1) })
+            .StartBatch(outer => outer.StartBatch(inner => inner.Enqueue(new ProdTestArgs("nested-2"))))
+            .SubmitAsync(Ct);
+        var outer2 = wf2.Batches[0];
+        var inner2 = wf2.Batches[1];
+        var member2 = Assert.Single(await client.ListBatchJobsAsync(inner2, ct: Ct)).Id;
+
+        await _db.ExecAsync($"UPDATE {_db.Schema}.batches SET deadline_at = now() - interval '1 minute' WHERE id = '{outer2.Value}'");
+        Assert.Equal(1, await store.CancelExpiredBatchesAsync(10, Ct));
+        await store.CancelMembersAsync(10, 100, 10, TimeSpan.FromSeconds(1), Ct);
+
+        var info2 = await client.GetAsync(member2, Ct);
+        Assert.Equal(JobState.Cancelled, info2!.State);
+        Assert.Equal("workflow timeout", info2.CancelReason);
+        Assert.Contains(info2.Events, e => e.Kind == JobEventKind.Cancelled && e.Message == "workflow timeout");
+    }
+
+    [Fact]
+    public async Task GetAsync_returns_cancel_reason_after_job_reaches_Cancelled()
+    {
+        await using var sp = BuildProvider();
+        await sp.GetRequiredService<PgBoltInitializer>().StartAsync(Ct);
+        var client = sp.GetRequiredService<IJobClient>();
+
+        var enq = await client.EnqueueAsync(new ProdTestArgs("cancel-me"), ct: Ct);
+        Assert.Equal(CancelResult.Cancelled, await client.CancelAsync(enq.Id!.Value, "user-cancelled", Ct));
+
+        var info = await client.GetAsync(enq.Id.Value, Ct);
+        Assert.Equal(JobState.Cancelled, info!.State);
+        Assert.Equal("user-cancelled", info.CancelReason);
+    }
+
+    private sealed record ShortCircuitRule(Func<int, bool> ShouldSkip, EnqueueResult Result);
+
+    private sealed class ShortCircuitFilter(ShortCircuitRule rule) : IEnqueueFilter
+    {
+        private int _index;
+
+        public ValueTask<EnqueueResult> InvokeAsync(JobEnqueuingContext context, JobEnqueueDelegate next)
+        {
+            var i = Interlocked.Increment(ref _index) - 1;
+            return rule.ShouldSkip(i) ? new ValueTask<EnqueueResult>(rule.Result) : next();
+        }
+    }
+
+    private sealed class SetUniqueKeyFilter : IEnqueueFilter
+    {
+        public ValueTask<EnqueueResult> InvokeAsync(JobEnqueuingContext context, JobEnqueueDelegate next)
+        {
+            context.UniqueKey = "injected-by-filter";
+            return next();
+        }
+    }
+
+    private sealed class WaveFilter : IEnqueueFilter
+    {
+        public ValueTask<EnqueueResult> InvokeAsync(JobEnqueuingContext context, JobEnqueueDelegate next)
+        {
+            context.Headers["x-wave"] = "wave-f2a";
             return next();
         }
     }

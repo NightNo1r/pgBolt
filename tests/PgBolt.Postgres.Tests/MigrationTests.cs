@@ -48,7 +48,7 @@ public abstract class MigrationTests(PostgresFixture pg, ConnectionMode mode) : 
 
         Assert.EndsWith(
             ",cancel_requested:boolean:true,parent_id:uuid:false,await_condition:smallint:false,batch_id:uuid:false,notify:boolean:true," +
-            "cancel_reason:text:false,headers:jsonb:false,trace_state:text:false,baggage:text:false,unique_cooldown:interval:false",
+            "cancel_reason:text:false,unique_cooldown:interval:false",
             await ColumnsAsync("queue"));
         Assert.EndsWith(
             ",recurring_id:text:false,scheduled_at:timestamp with time zone:false,continuation:smallint:false,notify:boolean:true," +
@@ -78,9 +78,10 @@ public abstract class MigrationTests(PostgresFixture pg, ConnectionMode mode) : 
         Assert.Equal(
             "id:uuid:true,parent_batch_id:uuid:false,parent_id:uuid:false,condition:smallint:false,state:smallint:true," +
             "total:integer:true,succeeded:integer:true,failed:integer:true,cancelled:integer:true,cancel_requested:boolean:true," +
-            "created_at:timestamp with time zone:true,finished_at:timestamp with time zone:false",
+            "created_at:timestamp with time zone:true,finished_at:timestamp with time zone:false," +
+            "cancel_reason:text:false,deadline_at:timestamp with time zone:false",
             await ColumnsAsync("batches"));
-        Assert.Equal("batches_await_jobs,batches_awaiting,batches_finished,batches_nested,batches_open,batches_parent",
+        Assert.Equal("batches_await_jobs,batches_awaiting,batches_deadline,batches_finished,batches_nested,batches_open,batches_parent",
             await IndexesAsync("batches", "batches_pkey"));
         Assert.Contains("n_distinct=-0.05", await AttributeOptionsAsync("batches", "parent_id"));
         Assert.Contains("n_distinct=-0.05", await AttributeOptionsAsync("batches", "parent_batch_id"));
@@ -235,10 +236,17 @@ public abstract class MigrationTests(PostgresFixture pg, ConnectionMode mode) : 
         await _db.ExecAsync(PgBoltMigrations.BootstrapSql);
         await _db.ExecAsync(PgBoltMigrations.All[0].Sql);
         await _db.ExecAsync("INSERT INTO {schema}.schema_version VALUES (1, now())");
-        await _db.ExecAsync(PgBoltMigrations.GetScript(_db.Schema, fromVersion: 1));
+        var script = PgBoltMigrations.GetScript(_db.Schema, fromVersion: 1);
+        await using var conn = await _db.Admin.OpenConnectionAsync(Ct);
+        foreach (var stmt in MigrationRunner.SplitStatements(script))
+        {
+            await using var cmd = new NpgsqlCommand(stmt, conn);
+            await cmd.ExecuteNonQueryAsync(Ct);
+        }
 
         Assert.True(await _db.ScalarAsync<bool>("SELECT to_regprocedure('{schema}.missing_job(uuid)') IS NOT NULL"));
         Assert.True(await _db.ScalarAsync<bool>("SELECT to_regprocedure('{schema}.read_jobs(uuid[])') IS NOT NULL"));
+        Assert.True(await _db.ScalarAsync<bool>("SELECT to_regprocedure('{schema}.read_jobs_v2(uuid[])') IS NOT NULL"));
         Assert.Equal(PgBoltMigrations.LatestVersion, await Runner().GetCurrentVersionAsync(Ct));
     }
 
@@ -337,7 +345,8 @@ public abstract class MigrationTests(PostgresFixture pg, ConnectionMode mode) : 
         Assert.Contains("CREATE TABLE my_schema.queue", script);
         Assert.Contains("INSERT INTO my_schema.schema_version", script);
         Assert.StartsWith("BEGIN;", script);
-        Assert.EndsWith("COMMIT;\n", script);
+        Assert.Contains("COMMIT;\n-- V005 online_indexes (no-transaction)", script);
+        Assert.EndsWith("INSERT INTO my_schema.schema_version (version, applied_at) VALUES (5, now());\n", script);
     }
 }
 

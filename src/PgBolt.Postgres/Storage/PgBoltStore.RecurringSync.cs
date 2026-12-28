@@ -83,11 +83,11 @@ public sealed partial class PgBoltStore
 
             DateTime dbNow;
             var existing = new Dictionary<string, SyncRow>(StringComparer.Ordinal);
-            await using (var read = new NpgsqlBatch(conn, tx)
-                         {
-                             BatchCommands = { new NpgsqlBatchCommand(SyncLockSql), new NpgsqlBatchCommand("SELECT now()"), new NpgsqlBatchCommand(SyncReadSql) },
-                         })
+            await using (var read = CreateBatch(conn, tx))
             {
+                read.BatchCommands.Add(new NpgsqlBatchCommand(SyncLockSql));
+                read.BatchCommands.Add(new NpgsqlBatchCommand("SELECT now()"));
+                read.BatchCommands.Add(new NpgsqlBatchCommand(SyncReadSql));
                 P.Add(read.BatchCommands[0].Parameters, "key", $"{Schema}:recurring:{owner}");
                 P.Add(read.BatchCommands[2].Parameters, "ids", ids);
                 P.Add(read.BatchCommands[2].Parameters, "args", args, NpgsqlDbType.Array | NpgsqlDbType.Jsonb);
@@ -131,7 +131,7 @@ public sealed partial class PgBoltStore
             var recalcIds = updates.Where(u => u.Recalc).Select(u => u.Definition.Id).ToArray();
             if (recalcIds.Length > 0)
             {
-                await using var lockRows = new NpgsqlCommand(SyncLockRowsSql, conn, tx);
+                await using var lockRows = CreateCommand(SyncLockRowsSql, conn, tx);
                 P.Add(lockRows.Parameters, "ids", recalcIds);
                 P.Add(lockRows.Parameters, "owner", owner);
                 await using var r = await lockRows.ExecuteReaderAsync(c);
@@ -140,7 +140,7 @@ public sealed partial class PgBoltStore
             }
 
             var inserted = new List<string>();
-            await using (var write = new NpgsqlBatch(conn, tx))
+            await using (var write = CreateBatch(conn, tx))
             {
                 foreach (var d in inserts)
                     write.BatchCommands.Add(InsertRecurringCommand(d, owner, d.Schedule().After(dbNow)));

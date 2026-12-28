@@ -371,7 +371,7 @@ public sealed partial class PgBoltStore
         RunAsync(async c =>
         {
             await using var conn = await _dataSource.OpenConnectionAsync(c);
-            await using var cmd = new NpgsqlCommand(sql, conn);
+            await using var cmd = CreateCommand(sql, conn);
             bind(cmd.Parameters);
             await PrepareAsync(cmd, c);
             await using var reader = await cmd.ExecuteReaderAsync(CommandBehavior.SingleRow, c);
@@ -489,7 +489,7 @@ public sealed partial class PgBoltStore
 
     private async Task<List<WalkNode>> CaptureWalkAsync(NpgsqlConnection conn, NpgsqlTransaction tx, int batchSize, CancellationToken ct)
     {
-        await using var cmd = new NpgsqlCommand(WalkCaptureSql, conn, tx);
+        await using var cmd = CreateCommand(WalkCaptureSql, conn, tx);
         P.Add(cmd.Parameters, "n", batchSize);
         await PrepareAsync(cmd, ct);
         await using var r = await cmd.ExecuteReaderAsync(ct);
@@ -512,7 +512,7 @@ public sealed partial class PgBoltStore
             cursors[i] = node.Cursor;
         }
 
-        await using var cmd = new NpgsqlCommand(stage == 0 ? WalkJobsSql : WalkBatchesSql, conn, tx);
+        await using var cmd = CreateCommand(stage == 0 ? WalkJobsSql : WalkBatchesSql, conn, tx);
         var ps = cmd.Parameters;
         P.Add(ps, "nodes", nodeIds);
         P.Add(ps, "kinds", kinds);
@@ -563,7 +563,7 @@ public sealed partial class PgBoltStore
             outcomes[i] = node.Outcome!.Value;
         }
 
-        await using var cmd = new NpgsqlCommand(stage == 0 ? WalkJobsTailSql : WalkBatchesTailSql, conn, tx);
+        await using var cmd = CreateCommand(stage == 0 ? WalkJobsTailSql : WalkBatchesTailSql, conn, tx);
         P.Add(cmd.Parameters, "nodes", nodeIds);
         P.Add(cmd.Parameters, "outcomes", outcomes);
         await PrepareAsync(cmd, ct);
@@ -594,7 +594,7 @@ public sealed partial class PgBoltStore
             defer[i] = n.Deferred;
         }
 
-        await using var cmd = new NpgsqlCommand(WalkFinishSql, conn, tx);
+        await using var cmd = CreateCommand(WalkFinishSql, conn, tx);
         var ps = cmd.Parameters;
         P.Add(ps, "ids", ids);
         P.Add(ps, "done", done);

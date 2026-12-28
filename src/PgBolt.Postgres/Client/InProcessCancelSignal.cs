@@ -6,9 +6,24 @@ namespace PgBolt.Postgres.Client;
 public sealed class InProcessCancelSignal : ICancelSignal
 {
     private readonly ConcurrentDictionary<Guid, Action<string?>[]> _subscribers = new();
+    private readonly Lock _allGate = new();
+    private volatile Action<Guid, string?>[] _allSubscribers = [];
 
     public void Signal(Guid jobId, string? reason)
     {
+        var all = _allSubscribers;
+        for (var i = 0; i < all.Length; i++)
+        {
+            try
+            {
+                all[i](jobId, reason);
+            }
+            catch
+            {
+                // Faulty subscriber must not block other subscribers or CancelAsync.
+            }
+        }
+
         if (!_subscribers.TryGetValue(jobId, out var callbacks))
         {
             return;
@@ -24,6 +39,41 @@ public sealed class InProcessCancelSignal : ICancelSignal
             {
                 // Faulty subscriber must not block other subscribers or CancelAsync.
             }
+        }
+    }
+
+    internal IDisposable SubscribeAll(Action<Guid, string?> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        lock (_allGate)
+        {
+            _allSubscribers = [.. _allSubscribers, handler];
+        }
+
+        return new SignalSubscribers.Subscription(() => UnsubscribeAll(handler));
+    }
+
+    private void UnsubscribeAll(Action<Guid, string?> handler)
+    {
+        lock (_allGate)
+        {
+            var current = _allSubscribers;
+            var index = Array.IndexOf(current, handler);
+            if (index < 0)
+            {
+                return;
+            }
+
+            if (current.Length == 1)
+            {
+                _allSubscribers = [];
+                return;
+            }
+
+            var next = new Action<Guid, string?>[current.Length - 1];
+            Array.Copy(current, 0, next, 0, index);
+            Array.Copy(current, index + 1, next, index, current.Length - index - 1);
+            _allSubscribers = next;
         }
     }
 

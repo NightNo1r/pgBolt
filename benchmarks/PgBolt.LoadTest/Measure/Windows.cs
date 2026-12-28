@@ -32,10 +32,13 @@ internal sealed record Sample(
     IReadOnlyDictionary<string, long>? QueueIndexBytes = null, long? WalBytes = null,
     CheckpointerSample? Checkpointer = null, int? LockManagerWaits = null, int? SvActive = null, int? SvIdle = null,
     int? AutovacuumWorkers = null, IReadOnlyList<VacuumProgress>? Vacuums = null,
-    TimeSpan? QueryTime = null, TimeSpan? CountsTime = null, long? DatabaseBytes = null);
+    TimeSpan? QueryTime = null, TimeSpan? CountsTime = null, long? DatabaseBytes = null,
+    TableSample? UniqueCooldowns = null, long? UniqueCooldownsBytes = null);
 
 /// <summary>A <c>pg_stat_user_tables</c> row.</summary>
-internal sealed record TableSample(long LiveTuples, long DeadTuples, long AutovacuumCount, DateTime? LastAutovacuum);
+internal sealed record TableSample(
+    long LiveTuples, long DeadTuples, long AutovacuumCount, DateTime? LastAutovacuum,
+    long Updates = 0, long HotUpdates = 0);
 
 /// <summary><c>pg_stat_checkpointer</c> statistics with times in milliseconds.</summary>
 internal sealed record CheckpointerSample(

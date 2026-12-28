@@ -105,7 +105,8 @@ public sealed partial class PgBoltStore
                 var cursor = schedule.After(Later(current.DbNow, current.LastFireAt));
                 if (!current.Exists)
                 {
-                    await using var insert = new NpgsqlBatch(conn, tx) { BatchCommands = { InsertRecurringCommand(d, owner: null, cursor) } };
+                    await using var insert = CreateBatch(conn, tx);
+                    insert.BatchCommands.Add(InsertRecurringCommand(d, owner: null, cursor));
                     if (await insert.ExecuteScalarAsync(c) is null)
                     {
                         await tx.RollbackAsync(c);
@@ -116,8 +117,11 @@ public sealed partial class PgBoltStore
                 }
 
                 var recalc = current.Cron != d.Cron || current.TimeZone != d.TimeZone;
-                await using (var update = new NpgsqlBatch(conn, tx) { BatchCommands = { UpdateRecurringCommand(d, owner: null, recalc, cursor) } })
+                await using (var update = CreateBatch(conn, tx))
+                {
+                    update.BatchCommands.Add(UpdateRecurringCommand(d, owner: null, recalc, cursor));
                     await update.ExecuteNonQueryAsync(c);
+                }
                 await tx.CommitAsync(c);
                 return RecurringUpsertResult.Updated;
             }
@@ -255,10 +259,9 @@ public sealed partial class PgBoltStore
 
     private async Task<LockedRecurring> LockRecurringAsync(NpgsqlConnection conn, NpgsqlTransaction tx, string id, CancellationToken ct)
     {
-        await using var batch = new NpgsqlBatch(conn, tx)
-        {
-            BatchCommands = { new NpgsqlBatchCommand("SELECT now()"), new NpgsqlBatchCommand(LockRecurringSql) },
-        };
+        await using var batch = CreateBatch(conn, tx);
+        batch.BatchCommands.Add(new NpgsqlBatchCommand("SELECT now()"));
+        batch.BatchCommands.Add(new NpgsqlBatchCommand(LockRecurringSql));
         P.Add(batch.BatchCommands[1].Parameters, "id", id);
         await using var r = await batch.ExecuteReaderAsync(ct);
         await r.ReadAsync(ct);

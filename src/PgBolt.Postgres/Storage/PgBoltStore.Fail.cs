@@ -142,5 +142,6 @@ public sealed partial class PgBoltStore
                 return (outcome, r.GetInt64(1));
             },
             ct,
-            CommandBehavior.SingleRow);
+            CommandBehavior.SingleRow,
+            applyLockTimeout: true);
 }

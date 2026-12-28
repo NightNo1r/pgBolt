@@ -11,6 +11,7 @@ public sealed record Migration(int Version, string Name, string Sql)
 public static partial class PgBoltMigrations
 {
     internal const string LockKeySql = "SELECT pg_advisory_xact_lock(hashtextextended('pgbolt:schema:' || @lock_key, 0))";
+    internal const string TryLockKeySql = "SELECT pg_try_advisory_xact_lock(hashtextextended('pgbolt:schema:' || @lock_key, 0))";
     internal const string SessionLockSql = "SELECT pg_advisory_lock(hashtextextended('pgbolt:schema:' || @lock_key, 0))";
     internal const string SessionUnlockSql = "SELECT pg_advisory_unlock(hashtextextended('pgbolt:schema:' || @lock_key, 0))";
     internal const string NoTransactionDirective = "-- pgbolt: no-transaction";

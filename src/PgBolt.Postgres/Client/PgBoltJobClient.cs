@@ -1,8 +1,10 @@
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Data;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
 using Npgsql;
 using PgBolt.Postgres.Client.Workflows;
 using PgBolt.Postgres.Diagnostics;
@@ -24,6 +26,7 @@ internal sealed partial class PgBoltJobClient : IJobClient
     private readonly PgBoltOptions? _options;
     private readonly IReadOnlyList<IEnqueueFilter> _filters;
     private readonly ICancelSignal? _cancelSignal;
+    private ConcurrentDictionary<Type, JsonTypeInfo>? _typeInfoCache;
 
     internal PgBoltJobClient(PgBoltStore store, JobTypesCache jobTypes, IWakeupSignal wakeup,
         PgBoltInstrumentation instrumentation, PgBoltClientMetrics metrics)
@@ -50,7 +53,7 @@ internal sealed partial class PgBoltJobClient : IJobClient
 
     public async ValueTask<EnqueueResult> EnqueueAsync<TArgs>(TArgs args, EnqueueOptions? options = null, CancellationToken ct = default)
     {
-        var (descriptor, typeInfo) = JobMetadataAccess.Get<TArgs>();
+        var (descriptor, typeInfo) = JobMetadataAccess.Get<TArgs>(_options?.JsonSerializerOptions, ref _typeInfoCache);
         var started = Stopwatch.GetTimestamp();
         using var span = StartSpan(descriptor.Name, 1);
         try
@@ -74,6 +77,11 @@ internal sealed partial class PgBoltJobClient : IJobClient
             throw new ArgumentException("EnqueueOptions.UniqueKey is not allowed in EnqueueManyAsync; use uniqueKeySelector.", nameof(options));
         }
 
+        if (options?.UniqueConflict == UniqueConflictPolicy.Replace)
+        {
+            throw new ArgumentException("UniqueConflictPolicy.Replace is not supported in EnqueueManyAsync; use EnqueueAsync.", nameof(options));
+        }
+
         if (options?.UniqueCooldown is { } cd && cd > TimeSpan.Zero)
         {
             throw new ArgumentException("EnqueueOptions.UniqueCooldown is not supported in EnqueueManyAsync; use EnqueueAsync.", nameof(options));
@@ -89,27 +97,36 @@ internal sealed partial class PgBoltJobClient : IJobClient
             throw new ArgumentException($"EnqueueManyAsync item count ({args.Count}) exceeds MaxBatchSize ({maxBatch}).", nameof(args));
         }
 
-        var (descriptor, typeInfo) = JobMetadataAccess.Get<TArgs>();
+        var (descriptor, typeInfo) = JobMetadataAccess.Get<TArgs>(_options?.JsonSerializerOptions, ref _typeInfoCache);
         var started = Stopwatch.GetTimestamp();
         using var span = StartSpan(descriptor.Name, args.Count);
         try
         {
-            var json = new string[args.Count];
+            var argsUtf8 = new byte[args.Count][];
             var keys = new string?[args.Count];
             var maxBytes = _options?.MaxArgsBytes;
             for (var i = 0; i < args.Count; i++)
             {
-                var serialized = JsonSerializer.Serialize(args[i], typeInfo);
-                if (maxBytes is { } limit && System.Text.Encoding.UTF8.GetByteCount(serialized) > limit)
+                var serialized = JsonSerializer.SerializeToUtf8Bytes(args[i], typeInfo);
+                if (maxBytes is { } limit && serialized.Length > limit)
                 {
                     throw new ArgumentException($"Job arguments exceed MaxArgsBytes ({limit} bytes).");
                 }
 
-                json[i] = serialized;
+                argsUtf8[i] = serialized;
                 keys[i] = uniqueKeySelector?.Invoke(args[i]);
             }
 
-            var result = await EnqueueCoreAsync(descriptor, json, keys, options, span, ct);
+            IReadOnlyList<EnqueueResult> result;
+            if (_filters.Count == 0)
+            {
+                result = await EnqueueCoreAsync(descriptor, argsUtf8, keys, options, headersUtf8: null, span, ct);
+            }
+            else
+            {
+                result = await EnqueueManyFilteredAsync(descriptor, argsUtf8, keys, options, span, ct);
+            }
+
             _metrics.EnqueueDuration(options?.Queue ?? descriptor.Queue, descriptor.Name,
                 Stopwatch.GetElapsedTime(started).TotalSeconds);
             return result;
@@ -218,7 +235,7 @@ internal sealed partial class PgBoltJobClient : IJobClient
 
         var headersUtf8 = SerializeHeadersUtf8(headers);
         var id = Guid.CreateVersion7();
-        var row = await _store.EnqueueSingleAsync(
+        var (row, replaced) = await _store.EnqueueSingleWithReplaceAsync(
             id, descriptor.Name, o.Queue, o.Priority, o.MaxAttempts, o.RetryDelaysSeconds,
             span.TraceParent, span.TraceState, span.Baggage, headersUtf8,
             o.Delay, argsUtf8, o.RunAtUtc, uniqueKey, uniqueConflict, uniqueCooldown, o.Transaction, ct);
@@ -234,8 +251,7 @@ internal sealed partial class PgBoltJobClient : IJobClient
         else
         {
             _metrics.Enqueued(o.Queue, descriptor.Name, EnqueueResults.Duplicate, 1);
-            if (uniqueConflict == UniqueConflictPolicy.Replace && o.Transaction is null && row.Id is not null
-                && o.RunAtUtc is null && o.Delay == TimeSpan.Zero)
+            if (replaced && o.Transaction is null && o.RunAtUtc is null && o.Delay == TimeSpan.Zero)
             {
                 _wakeup.Signal(o.Queue);
             }
@@ -266,43 +282,199 @@ internal sealed partial class PgBoltJobClient : IJobClient
         return buffer.WrittenSpan.ToArray();
     }
 
-    private async ValueTask<IReadOnlyList<EnqueueResult>> EnqueueCoreAsync(
-        JobDescriptor descriptor, string[] argsJson, string?[] uniqueKeys, EnqueueOptions? options, ProducerSpan span, CancellationToken ct)
+    private readonly record struct ManyGroupKey(
+        string Queue, short Priority, int MaxAttempts, RetryDelaysKey Retry, TimeSpan Delay);
+
+    private async ValueTask<IReadOnlyList<EnqueueResult>> EnqueueManyFilteredAsync(
+        JobDescriptor descriptor, byte[][] argsUtf8, string?[] keys, EnqueueOptions? options,
+        ProducerSpan span, CancellationToken ct)
+    {
+        var baseResolved = EnqueueOptionsResolver.Resolve(descriptor, options);
+        var count = argsUtf8.Length;
+        var results = new EnqueueResult[count];
+        var filteredArgs = new byte[count][];
+        var filteredKeys = new string?[count];
+        var filteredRunAt = new DateTime?[count];
+        var filteredHeaders = new byte[]?[count];
+        var groupKeys = new ManyGroupKey[count];
+        var hasAnyHeaders = false;
+        var singleGroup = true;
+        var firstActive = -1;
+        var activeCount = 0;
+
+        for (var i = 0; i < count; i++)
+        {
+            var context = new JobEnqueuingContext(
+                descriptor.Name, baseResolved.Queue, baseResolved.Priority,
+                options?.RunAt, options?.Delay, keys[i],
+                baseResolved.MaxAttempts, options?.RetryDelays, options?.Headers, ct);
+            EnqueueOptions? updatedOptions = null;
+            ResolvedEnqueue resolved = default;
+            var itemIndex = i;
+
+            var filterResult = await RunFilterChainAsync(0, context, () =>
+            {
+                updatedOptions = new EnqueueOptions
+                {
+                    Queue = context.Queue,
+                    Priority = context.Priority,
+                    RunAt = context.RunAt,
+                    Delay = context.Delay,
+                    UniqueKey = context.UniqueKey,
+                    MaxAttempts = context.MaxAttempts,
+                    RetryDelays = context.RetryDelays,
+                    Transaction = options?.Transaction,
+                    Headers = context.HasHeaders ? (IReadOnlyDictionary<string, string>)context.Headers : null,
+                    UniqueConflict = UniqueConflictPolicy.Skip,
+                    UniqueCooldown = options?.UniqueCooldown,
+                };
+                resolved = EnqueueOptionsResolver.Resolve(descriptor, updatedOptions);
+                return new ValueTask<EnqueueResult>(default(EnqueueResult));
+            });
+
+            if (updatedOptions is null)
+            {
+                filteredArgs[i] = [];
+                results[i] = filterResult;
+                singleGroup = false;
+                continue;
+            }
+
+            filteredArgs[i] = argsUtf8[itemIndex];
+            filteredKeys[i] = context.UniqueKey;
+            filteredRunAt[i] = resolved.RunAtUtc;
+            var itemHeaders = SerializeHeadersUtf8(updatedOptions.Headers);
+            if (itemHeaders is not null)
+            {
+                hasAnyHeaders = true;
+            }
+
+            filteredHeaders[i] = itemHeaders;
+            var key = new ManyGroupKey(resolved.Queue, resolved.Priority, resolved.MaxAttempts,
+                new RetryDelaysKey(resolved.RetryDelaysSeconds), resolved.Delay);
+            groupKeys[i] = key;
+            if (firstActive < 0)
+            {
+                firstActive = i;
+            }
+            else if (key != groupKeys[firstActive])
+            {
+                singleGroup = false;
+            }
+
+            activeCount++;
+        }
+
+        if (activeCount == 0)
+        {
+            return results;
+        }
+
+        if (singleGroup)
+        {
+            var k = groupKeys[0];
+            var batchOpts = new ResolvedEnqueue(k.Queue, k.Priority, k.MaxAttempts, k.Retry.Values, null, k.Delay,
+                options?.Transaction as NpgsqlTransaction);
+            return await EnqueueResolvedBatchAsync(descriptor, filteredArgs, filteredKeys, filteredRunAt,
+                hasAnyHeaders ? filteredHeaders : null, batchOpts, options?.UniqueCooldown, span, ct);
+        }
+
+        var groups = new Dictionary<ManyGroupKey, List<int>>();
+        for (var i = 0; i < count; i++)
+        {
+            if (filteredArgs[i].Length == 0)
+            {
+                continue;
+            }
+
+            if (!groups.TryGetValue(groupKeys[i], out var indices))
+            {
+                indices = [];
+                groups[groupKeys[i]] = indices;
+            }
+
+            indices.Add(i);
+        }
+
+        foreach (var (k, indices) in groups)
+        {
+            var n = indices.Count;
+            var gArgs = new byte[n][];
+            var gKeys = new string?[n];
+            var gRunAt = new DateTime?[n];
+            byte[]?[]? gHeaders = null;
+            for (var j = 0; j < n; j++)
+            {
+                var idx = indices[j];
+                gArgs[j] = filteredArgs[idx];
+                gKeys[j] = filteredKeys[idx];
+                gRunAt[j] = filteredRunAt[idx];
+                if (filteredHeaders[idx] is { } h)
+                {
+                    gHeaders ??= new byte[]?[n];
+                    gHeaders[j] = h;
+                }
+            }
+
+            var batchOpts = new ResolvedEnqueue(k.Queue, k.Priority, k.MaxAttempts, k.Retry.Values, null, k.Delay,
+                options?.Transaction as NpgsqlTransaction);
+            var gResults = await EnqueueResolvedBatchAsync(descriptor, gArgs, gKeys, gRunAt, gHeaders,
+                batchOpts, options?.UniqueCooldown, span, ct);
+            for (var j = 0; j < n; j++)
+            {
+                results[indices[j]] = gResults[j];
+            }
+        }
+
+        return results;
+    }
+
+    private ValueTask<IReadOnlyList<EnqueueResult>> EnqueueCoreAsync(
+        JobDescriptor descriptor, byte[][] argsUtf8, string?[] uniqueKeys, EnqueueOptions? options,
+        byte[]?[]? headersUtf8, ProducerSpan span, CancellationToken ct)
+    {
+        var o = EnqueueOptionsResolver.Resolve(descriptor, options);
+        var runAt = new DateTime?[argsUtf8.Length];
+        if (o.RunAtUtc is { } at)
+        {
+            Array.Fill(runAt, at);
+        }
+
+        if (headersUtf8 is null && SerializeHeadersUtf8(options?.Headers) is { } h)
+        {
+            headersUtf8 = new byte[]?[argsUtf8.Length];
+            Array.Fill(headersUtf8, h);
+        }
+
+        return EnqueueResolvedBatchAsync(descriptor, argsUtf8, uniqueKeys, runAt, headersUtf8, o,
+            options?.UniqueCooldown, span, ct);
+    }
+
+    private async ValueTask<IReadOnlyList<EnqueueResult>> EnqueueResolvedBatchAsync(
+        JobDescriptor descriptor, byte[][] argsUtf8, string?[] uniqueKeys, DateTime?[] runAt,
+        byte[]?[]? headersUtf8, ResolvedEnqueue o, TimeSpan? uniqueCooldown, ProducerSpan span, CancellationToken ct)
     {
         ReservedUniqueKeys.EnsureUserKeys(uniqueKeys);
-        var o = EnqueueOptionsResolver.Resolve(descriptor, options);
         span.SetQueue(o.Queue);
         if (o.Transaction is not null)
         {
             await EnsureReadCommittedAsync(o.Transaction, ct);
         }
 
-        var ids = new Guid[argsJson.Length];
+        var ids = new Guid[argsUtf8.Length];
         for (var i = 0; i < ids.Length; i++)
         {
             ids[i] = Guid.CreateVersion7();
         }
 
-        var runAt = new DateTime?[argsJson.Length];
-        if (o.RunAtUtc is { } at)
-        {
-            Array.Fill(runAt, at);
-        }
-
-        string?[]? headersJson = null;
-        if (WorkflowPlanner.SerializeHeaders(options?.Headers) is { } h)
-        {
-            headersJson = new string?[argsJson.Length];
-            Array.Fill(headersJson, h);
-        }
-
         var batch = new EnqueueBatch(descriptor.Name, o.Queue, o.Priority, o.MaxAttempts, o.RetryDelaysSeconds,
-            span.TraceParent, o.Delay, ids, argsJson, runAt, uniqueKeys)
+            span.TraceParent, o.Delay, ids, [], runAt, uniqueKeys)
         {
+            ArgsUtf8 = argsUtf8,
             TraceState = span.TraceState,
             Baggage = span.Baggage,
-            HeadersJson = headersJson,
-            UniqueCooldown = options?.UniqueCooldown,
+            HeadersUtf8 = headersUtf8,
+            UniqueCooldown = uniqueCooldown,
         };
         var rows = await _store.EnqueueAsync(batch, o.Transaction, ct);
 
@@ -407,7 +579,7 @@ internal sealed partial class PgBoltJobClient : IJobClient
             throw new ArgumentException("EnqueueOptions.UniqueKey is not allowed for batch members: a conflict would change the batch total.", nameof(options));
         }
 
-        var (descriptor, typeInfo) = JobMetadataAccess.Get<TArgs>();
+        var (descriptor, typeInfo) = JobMetadataAccess.Get<TArgs>(_options?.JsonSerializerOptions, ref _typeInfoCache);
         var argsJson = JsonSerializer.Serialize(args, typeInfo);
         if (_options?.MaxArgsBytes is { } maxBytes && System.Text.Encoding.UTF8.GetByteCount(argsJson) > maxBytes)
         {
@@ -415,40 +587,82 @@ internal sealed partial class PgBoltJobClient : IJobClient
         }
 
         var o = EnqueueOptionsResolver.Resolve(descriptor, options);
+        using var span = StartSpan(descriptor.Name, 1);
+        try
+        {
+            if (_filters.Count == 0)
+            {
+                return await ExecuteAddToBatchAsync(batchId, descriptor, argsJson, o, options?.Headers, span, ct);
+            }
+
+            var context = new JobEnqueuingContext(
+                descriptor.Name, o.Queue, o.Priority,
+                options?.RunAt, options?.Delay, uniqueKey: null,
+                o.MaxAttempts, options?.RetryDelays, options?.Headers, ct);
+
+            return await RunFilterChainAsync(0, context, () =>
+            {
+                if (!string.IsNullOrEmpty(context.UniqueKey))
+                {
+                    throw new ArgumentException("EnqueueOptions.UniqueKey is not allowed for batch members: a conflict would change the batch total.", nameof(options));
+                }
+
+                var updatedOptions = new EnqueueOptions
+                {
+                    Queue = context.Queue,
+                    Priority = context.Priority,
+                    RunAt = context.RunAt,
+                    Delay = context.Delay,
+                    MaxAttempts = context.MaxAttempts,
+                    RetryDelays = context.RetryDelays,
+                    Transaction = options?.Transaction,
+                    Headers = context.HasHeaders ? (IReadOnlyDictionary<string, string>)context.Headers : null,
+                };
+                var resolved = EnqueueOptionsResolver.Resolve(descriptor, updatedOptions);
+                return ExecuteAddToBatchAsync(batchId, descriptor, argsJson, resolved, updatedOptions.Headers, span, ct);
+            });
+        }
+        catch (Exception e) { span.Fail(e); _metrics.ClientError("add_to_batch", e); throw; }
+    }
+
+    private async ValueTask<EnqueueResult> ExecuteAddToBatchAsync(
+        BatchId batchId, JobDescriptor descriptor, string argsJson, ResolvedEnqueue o,
+        IReadOnlyDictionary<string, string>? headers, ProducerSpan span, CancellationToken ct)
+    {
         if (o.Transaction is not null)
         {
             await EnsureReadCommittedAsync(o.Transaction, ct);
         }
 
-        using var span = StartSpan(descriptor.Name, 1);
         span.SetQueue(o.Queue);
-        try
+        var id = Guid.CreateVersion7();
+        var (row, activated) = await _store.AddToBatchAsync(
+            batchId.Value, id, descriptor.Name, o.Queue, o.Priority, o.MaxAttempts, o.RetryDelaysSeconds,
+            span.TraceParent, span.TraceState, span.Baggage, WorkflowPlanner.SerializeHeaders(headers),
+            o.Delay, argsJson, o.RunAtUtc, o.Transaction, ct);
+        if (activated && o.Transaction is null)
         {
-            var id = Guid.CreateVersion7();
-            var (row, activated) = await _store.AddToBatchAsync(
-                batchId.Value, id, descriptor.Name, o.Queue, o.Priority, o.MaxAttempts, o.RetryDelaysSeconds,
-                span.TraceParent, span.TraceState, span.Baggage, WorkflowPlanner.SerializeHeaders(options?.Headers),
-                o.Delay, argsJson, o.RunAtUtc, o.Transaction, ct);
-            if (activated && o.Transaction is null)
-            {
-                _wakeup.Signal(o.Queue);
-            }
-
-            _metrics.Enqueued(o.Queue, descriptor.Name, row.Created ? EnqueueResults.Created : EnqueueResults.Duplicate, 1);
-            return new EnqueueResult(row.Id is { } rid ? new JobId(rid) : null, row.Created);
+            _wakeup.Signal(o.Queue);
         }
-        catch (Exception e) { span.Fail(e); _metrics.ClientError("add_to_batch", e); throw; }
+
+        _metrics.Enqueued(o.Queue, descriptor.Name, row.Created ? EnqueueResults.Created : EnqueueResults.Duplicate, 1);
+        return new EnqueueResult(row.Id is { } rid ? new JobId(rid) : null, row.Created);
     }
 
     public IWorkflow Workflow(WorkflowOptions? options = null)
     {
+        if (options?.Timeout is { } timeout && timeout <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), timeout, "WorkflowOptions.Timeout must be positive.");
+        }
+
         var transaction = options?.Transaction switch
         {
             null => null,
             NpgsqlTransaction t => t,
             _ => throw new ArgumentException("WorkflowOptions.Transaction must be an NpgsqlTransaction.", nameof(options)),
         };
-        return new WorkflowBuilder(_store, _jobTypes, _wakeup, transaction, _instrumentation, _metrics, _options);
+        return new WorkflowBuilder(_store, _jobTypes, _wakeup, transaction, _instrumentation, _metrics, _options, options?.Timeout);
     }
 
     public ValueTask<BatchCancelResult> CancelBatchAsync(BatchId id, CancellationToken ct = default) =>

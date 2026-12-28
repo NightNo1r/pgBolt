@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
 using Npgsql;
 using PgBolt.Postgres.Diagnostics;
 using PgBolt.Postgres.Recurring;
@@ -11,8 +13,10 @@ namespace PgBolt.Postgres.Client.Workflows;
 /// through PgBoltStore.SubmitWorkflowAsync.
 /// </summary>
 internal sealed class WorkflowBuilder(PgBoltStore store, JobTypesCache jobTypes, IWakeupSignal wakeup, NpgsqlTransaction? transaction,
-    PgBoltInstrumentation instrumentation, PgBoltClientMetrics metrics, PgBoltOptions? pgBoltOptions = null) : IWorkflow
+    PgBoltInstrumentation instrumentation, PgBoltClientMetrics metrics, PgBoltOptions? pgBoltOptions = null,
+    TimeSpan? timeout = null) : IWorkflow
 {
+    private ConcurrentDictionary<Type, JsonTypeInfo>? _typeInfoCache;
     private readonly List<JobNode> _jobs = [];
     private readonly List<BatchNode> _batches = [];
     private readonly List<ExternalNode> _external = [];
@@ -38,7 +42,7 @@ internal sealed class WorkflowBuilder(PgBoltStore store, JobTypesCache jobTypes,
         ContinuationCondition condition)
     {
         EnsureUsable(scope);
-        var (descriptor, typeInfo) = JobMetadataAccess.Get<TArgs>();
+        var (descriptor, typeInfo) = JobMetadataAccess.Get<TArgs>(pgBoltOptions?.JsonSerializerOptions, ref _typeInfoCache);
         return AddJob(scope, parent, condition, descriptor, null, JsonSerializer.Serialize(args, typeInfo), options);
     }
 
@@ -55,7 +59,7 @@ internal sealed class WorkflowBuilder(PgBoltStore store, JobTypesCache jobTypes,
     {
         EnsureUsable(scope);
         ArgumentNullException.ThrowIfNull(args);
-        var (descriptor, typeInfo) = JobMetadataAccess.Get<TArgs>();
+        var (descriptor, typeInfo) = JobMetadataAccess.Get<TArgs>(pgBoltOptions?.JsonSerializerOptions, ref _typeInfoCache);
         var json = new string[args.Count];
         for (var i = 0; i < json.Length; i++)
             json[i] = JsonSerializer.Serialize(args[i], typeInfo);
@@ -197,7 +201,7 @@ internal sealed class WorkflowBuilder(PgBoltStore store, JobTypesCache jobTypes,
                 ValidateMaxDepth(maxDepth);
 
             var (plan, readyQueues) = WorkflowPlanner.Build(_batches, _jobs, _external, dynamic,
-                span.TraceParent, span.TraceState, span.Baggage);
+                span.TraceParent, span.TraceState, span.Baggage, timeout);
             if (plan.Jobs.Count > 0)
             {
                 var firstQueue = plan.Jobs[0].Queue;

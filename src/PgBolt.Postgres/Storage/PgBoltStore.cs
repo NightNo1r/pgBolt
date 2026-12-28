@@ -12,6 +12,8 @@ public sealed partial class PgBoltStore
     private readonly NpgsqlDataSource _dataSource;
     private readonly bool _prepare;
     private readonly bool _retryOnConflict;
+    private readonly TimeSpan? _hotPathLockTimeout;
+    private readonly string? _lockTimeoutText;
 
     public PgBoltStore(NpgsqlDataSource dataSource, string schema, bool usePreparedStatements)
         : this(dataSource, schema, usePreparedStatements, retryOnConflict: true)
@@ -36,7 +38,41 @@ public sealed partial class PgBoltStore
     internal Action? DequeueExecuting { get; set; }
     internal Action<string>? OnRetry { get; init; }
     internal TimeSpan? CommandTimeout { get; init; }
-    internal TimeSpan? HotPathLockTimeout { get; init; }
+
+    internal TimeSpan? HotPathLockTimeout
+    {
+        get => _hotPathLockTimeout;
+        init
+        {
+            _hotPathLockTimeout = value;
+            _lockTimeoutText = value is { } t
+                ? Math.Max(1, (int)Math.Ceiling(t.TotalMilliseconds)) + "ms"
+                : null;
+        }
+    }
+
+    private const string SetLockTimeoutSql = "SELECT set_config('lock_timeout', @lock_timeout, true)";
+
+    private void AddLockTimeoutCommand(NpgsqlBatch batch)
+    {
+        var cmd = new NpgsqlBatchCommand(SetLockTimeoutSql);
+        P.Add(cmd.Parameters, "lock_timeout", _lockTimeoutText!);
+        batch.BatchCommands.Add(cmd);
+    }
+
+    private NpgsqlCommand CreateCommand(string sql, NpgsqlConnection conn, NpgsqlTransaction? tx = null)
+    {
+        var cmd = new NpgsqlCommand(sql, conn, tx);
+        ApplyTimeout(cmd);
+        return cmd;
+    }
+
+    private NpgsqlBatch CreateBatch(NpgsqlConnection conn, NpgsqlTransaction? tx = null)
+    {
+        var batch = new NpgsqlBatch(conn, tx);
+        ApplyTimeout(batch);
+        return batch;
+    }
 
     private void ApplyTimeout(NpgsqlCommand cmd)
     {
@@ -86,15 +122,34 @@ public sealed partial class PgBoltStore
         Func<NpgsqlDataReader, TState, CancellationToken, Task<TResult>> read,
         CancellationToken ct,
         CommandBehavior behavior = CommandBehavior.Default,
-        Action? executing = null)
+        Action? executing = null,
+        bool applyLockTimeout = false)
     {
+        var useLockTimeout = applyLockTimeout && _lockTimeoutText is not null;
         for (var attempt = 1; ; attempt++)
         {
             try
             {
                 await using var conn = await _dataSource.OpenConnectionAsync(ct);
-                await using var cmd = new NpgsqlCommand(sql, conn);
-                ApplyTimeout(cmd);
+                if (useLockTimeout)
+                {
+                    await using var batch = CreateBatch(conn);
+                    AddLockTimeoutCommand(batch);
+                    var batchCmd = new NpgsqlBatchCommand(sql);
+                    bind(batchCmd.Parameters, state);
+                    batch.BatchCommands.Add(batchCmd);
+                    if (_prepare)
+                    {
+                        await batch.PrepareAsync(ct);
+                    }
+
+                    executing?.Invoke();
+                    await using var batchReader = await batch.ExecuteReaderAsync(ct);
+                    await batchReader.NextResultAsync(ct);
+                    return await read(batchReader, state, ct);
+                }
+
+                await using var cmd = CreateCommand(sql, conn);
                 bind(cmd.Parameters, state);
                 if (_prepare)
                 {
@@ -150,9 +205,10 @@ public sealed partial class PgBoltStore
         Action<NpgsqlParameterCollection, TState> bind,
         Func<NpgsqlDataReader, TState, CancellationToken, Task<(TResult Result, long Signals)>> read,
         CancellationToken ct,
-        CommandBehavior behavior = CommandBehavior.Default)
+        CommandBehavior behavior = CommandBehavior.Default,
+        bool applyLockTimeout = false)
     {
-        var (result, signals) = await QueryAsync(sql, state, bind, read, ct, behavior);
+        var (result, signals) = await QueryAsync(sql, state, bind, read, ct, behavior, applyLockTimeout: applyLockTimeout);
         SignalCompletions(signals);
         return result;
     }

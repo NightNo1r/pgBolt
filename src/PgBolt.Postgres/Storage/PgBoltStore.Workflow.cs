@@ -15,8 +15,9 @@ public sealed partial class PgBoltStore
     private const string AfterBatchSavepoint = "pgbolt_after_batch";
 
     private const string InsertBatchesTemplate = """
-        INSERT INTO {schema}.batches (id, parent_batch_id, parent_id, condition, state, total, created_at)
-        SELECT id, parent_batch_id, parent_id, condition, state, total, now()
+        INSERT INTO {schema}.batches (id, parent_batch_id, parent_id, condition, state, total, created_at, deadline_at)
+        SELECT id, parent_batch_id, parent_id, condition, state, total, now(),
+               CASE WHEN parent_batch_id IS NULL AND @timeout::interval IS NOT NULL THEN now() + @timeout::interval ELSE NULL END
         FROM unnest(@ids::uuid[], @outer_ids::uuid[], @parent_ids::uuid[], @conditions::smallint[], @states::smallint[], @totals::int[])
              AS t(id, parent_batch_id, parent_id, condition, state, total)
         """;
@@ -167,7 +168,7 @@ public sealed partial class PgBoltStore
     private async Task<bool> GraphWrittenAsync(Guid firstNodeId, CancellationToken ct)
     {
         await using var conn = await _dataSource.OpenConnectionAsync(ct);
-        await using var cmd = new NpgsqlCommand(GraphWrittenSql, conn);
+        await using var cmd = CreateCommand(GraphWrittenSql, conn);
         P.Add(cmd.Parameters, "id", firstNodeId);
         await PrepareAsync(cmd, ct);
         return (bool)(await cmd.ExecuteScalarAsync(ct))!;
@@ -182,11 +183,10 @@ public sealed partial class PgBoltStore
         for (var i = 0; i < plan.Jobs.Count; i++)
             totalJobs += plan.Jobs[i].Ids.Length;
         var rows = new Dictionary<Guid, (bool Created, bool Existed)>(totalJobs);
-        await using (var batch = new NpgsqlBatch(conn, tx))
+        await using (var batch = CreateBatch(conn, tx))
         {
-            ApplyTimeout(batch);
             if (plan.Batches.Count > 0)
-                batch.BatchCommands.Add(InsertBatchesCommand(plan.Batches));
+                batch.BatchCommands.Add(InsertBatchesCommand(plan.Batches, plan.Timeout));
             for (var i = 0; i < plan.Jobs.Count; i++)
                 batch.BatchCommands.Add(CreateEnqueueCommand(plan.Jobs[i]));
             if (_prepare)
@@ -226,7 +226,7 @@ public sealed partial class PgBoltStore
         // 5. Синтетические сигналы.
         if (nodes.Count > 0)
         {
-            await using var signals = new NpgsqlCommand(SyntheticSignalsSql, conn, tx);
+            await using var signals = CreateCommand(SyntheticSignalsSql, conn, tx);
             P.Add(signals.Parameters, "nodes", nodes.ToArray());
             P.Add(signals.Parameters, "kinds", kinds.ToArray());
             await PrepareAsync(signals, ct);
@@ -235,7 +235,7 @@ public sealed partial class PgBoltStore
         return new WorkflowWriteResult(nodes.Count > 0);
     }
 
-    private NpgsqlBatchCommand InsertBatchesCommand(IReadOnlyList<WorkflowBatchRow> batches)
+    private NpgsqlBatchCommand InsertBatchesCommand(IReadOnlyList<WorkflowBatchRow> batches, TimeSpan? timeout)
     {
         var count = batches.Count;
         var ids = new Guid[count];
@@ -263,6 +263,7 @@ public sealed partial class PgBoltStore
         P.Add(ps, "conditions", conditions, NpgsqlDbType.Array | NpgsqlDbType.Smallint);
         P.Add(ps, "states", states);
         P.Add(ps, "totals", totals);
+        P.AddValue(ps, "timeout", timeout, NpgsqlDbType.Interval);
         return cmd;
     }
 
@@ -283,7 +284,7 @@ public sealed partial class PgBoltStore
             keys[u.Id] = u.Key;
         }
 
-        await using var cmd = new NpgsqlCommand(ResolveSql, conn, tx);
+        await using var cmd = CreateCommand(ResolveSql, conn, tx);
         P.Add(cmd.Parameters, "ids", ids);
         P.Add(cmd.Parameters, "unique_keys", uniqueKeys, NpgsqlDbType.Array | NpgsqlDbType.Text);
         await PrepareAsync(cmd, ct);
@@ -363,7 +364,7 @@ public sealed partial class PgBoltStore
         List<Guid> nodes, List<short> kinds, CancellationToken ct)
     {
         var found = new HashSet<Guid>(batchIds.Count);
-        await using (var cmd = new NpgsqlCommand(SubscribeBatchesSql, conn, tx))
+        await using (var cmd = CreateCommand(SubscribeBatchesSql, conn, tx))
         {
             P.Add(cmd.Parameters, "ids", batchIds.ToArray());
             await PrepareAsync(cmd, ct);
@@ -393,7 +394,7 @@ public sealed partial class PgBoltStore
         // Savepoint before the batched queue UPDATE so a concurrent requeue of an id < maxSubscribed
         // can roll back acquired queue locks and re-subscribe strictly in ascending job_id order.
         await tx.SaveAsync(AfterBatchSavepoint, ct);
-        await using (var cmd = new NpgsqlCommand(SubscribeJobsBatchSql, conn, tx))
+        await using (var cmd = CreateCommand(SubscribeJobsBatchSql, conn, tx))
         {
             P.Add(cmd.Parameters, "ids", jobIds.ToArray());
             await PrepareAsync(cmd, ct);
@@ -431,7 +432,7 @@ public sealed partial class PgBoltStore
                 continue;
             }
 
-            await using (var exists = new NpgsqlCommand(JobStateSql, conn, tx))
+            await using (var exists = CreateCommand(JobStateSql, conn, tx))
             {
                 P.Add(exists.Parameters, "id", id);
                 await PrepareAsync(exists, ct);
@@ -482,7 +483,7 @@ public sealed partial class PgBoltStore
     private async Task<short?> TrySubscribeTerminalAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Guid id, CancellationToken ct)
     {
         await tx.SaveAsync(AfterSavepoint, ct);
-        await using (var terminal = new NpgsqlCommand(SubscribeTerminalSql, conn, tx))
+        await using (var terminal = CreateCommand(SubscribeTerminalSql, conn, tx))
         {
             P.Add(terminal.Parameters, "id", id);
             await PrepareAsync(terminal, ct);
@@ -505,7 +506,7 @@ public sealed partial class PgBoltStore
     {
         while (true)
         {
-            await using (var queue = new NpgsqlCommand(SubscribeQueueSql, conn, tx))
+            await using (var queue = CreateCommand(SubscribeQueueSql, conn, tx))
             {
                 P.Add(queue.Parameters, "id", id);
                 await PrepareAsync(queue, ct);
@@ -517,7 +518,7 @@ public sealed partial class PgBoltStore
             if (terminalState is { } state)
                 return state;
 
-            await using var exists = new NpgsqlCommand(JobStateSql, conn, tx);
+            await using var exists = CreateCommand(JobStateSql, conn, tx);
             P.Add(exists.Parameters, "id", id);
             await PrepareAsync(exists, ct);
             if (await exists.ExecuteScalarAsync(ct) is null)
@@ -531,7 +532,7 @@ public sealed partial class PgBoltStore
     /// </summary>
     private async Task<short?> SubscribeBatchAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Guid id, CancellationToken ct)
     {
-        await using var cmd = new NpgsqlCommand(SubscribeBatchSql, conn, tx);
+        await using var cmd = CreateCommand(SubscribeBatchSql, conn, tx);
         P.Add(cmd.Parameters, "id", id);
         await PrepareAsync(cmd, ct);
         return await cmd.ExecuteScalarAsync(ct) is null ? throw new ParentNotFoundException(id) : WorkflowCodes.Subscribed;

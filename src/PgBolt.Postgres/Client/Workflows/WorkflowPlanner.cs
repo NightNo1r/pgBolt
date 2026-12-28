@@ -1,3 +1,6 @@
+using System.Buffers;
+using System.Text;
+using System.Text.Json;
 using PgBolt.Postgres.Storage;
 
 namespace PgBolt.Postgres.Client.Workflows;
@@ -20,7 +23,7 @@ internal static class WorkflowPlanner
 
     public static (WorkflowPlan Plan, IReadOnlyCollection<string> ReadyQueues) Build(IReadOnlyList<BatchNode> batches,
         IReadOnlyList<JobNode> jobs, IReadOnlyList<ExternalNode> external, IReadOnlyDictionary<string, JobDescriptor> dynamic,
-        string? traceParent, string? traceState = null, string? baggage = null)
+        string? traceParent, string? traceState = null, string? baggage = null, TimeSpan? timeout = null)
     {
         var batchRows = new List<WorkflowBatchRow>(batches.Count);
         for (var i = 0; i < batches.Count; i++)
@@ -107,7 +110,7 @@ internal static class WorkflowPlanner
             parents.Sort(static (a, b) => a.Id.CompareTo(b.Id));
         }
 
-        return (new WorkflowPlan(batchRows, groups, parents), ready);
+        return (new WorkflowPlan(batchRows, groups, parents, timeout), ready);
     }
 
     private static JobRow Row(JobNode job, IReadOnlyDictionary<string, JobDescriptor> dynamic)
@@ -139,8 +142,8 @@ internal static class WorkflowPlanner
             return null;
         }
 
-        using var buffer = new MemoryStream();
-        using (var writer = new System.Text.Json.Utf8JsonWriter(buffer))
+        var buffer = new ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(buffer))
         {
             writer.WriteStartObject();
             foreach (var (k, v) in headers)
@@ -151,6 +154,6 @@ internal static class WorkflowPlanner
             writer.WriteEndObject();
         }
 
-        return System.Text.Encoding.UTF8.GetString(buffer.GetBuffer(), 0, (int)buffer.Length);
+        return Encoding.UTF8.GetString(buffer.WrittenSpan);
     }
 }

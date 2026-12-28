@@ -42,7 +42,8 @@ public sealed partial class PgBoltStore
             SET {{LeaseSet}}
             FROM c, r
             WHERE q.job_id = c.job_id AND (r.room IS NULL OR c.rn <= r.room)
-            RETURNING q.job_id, q.lease_id, q.attempt, q.priority, q.run_at, {{WaitSecondsExpr}}, q.cancel_reason
+            RETURNING q.job_id, q.lease_id, q.attempt, q.priority, q.run_at, {{WaitSecondsExpr}}, q.cancel_reason,
+                      (q.unique_cooldown IS NOT NULL) AS has_cooldown
         )
         SELECT r.room, {{LeasedColumns}} FROM r LEFT JOIN l ON true {{JoinDefinitions}}
         ORDER BY l.priority DESC, l.run_at
@@ -63,12 +64,10 @@ public sealed partial class PgBoltStore
             await using var conn = await _dataSource.OpenConnectionAsync(c);
             // Multiple commands in one batch without BeginTransaction execute as one implicit transaction and round trip.
             var measure = QueueLockMeasured;
-            await using var batch = new NpgsqlBatch(conn);
-            ApplyTimeout(batch);
-            if (HotPathLockTimeout is { } lockTimeout)
+            await using var batch = CreateBatch(conn);
+            if (_lockTimeoutText is not null)
             {
-                var ms = Math.Max(1, (int)Math.Ceiling(lockTimeout.TotalMilliseconds));
-                batch.BatchCommands.Add(new NpgsqlBatchCommand($"SET LOCAL lock_timeout = '{ms}ms'"));
+                AddLockTimeoutCommand(batch);
             }
 
             var lockCmd = new NpgsqlBatchCommand(measure is null ? QueueLockSql : TimedLockSql);
@@ -87,8 +86,9 @@ public sealed partial class PgBoltStore
 
             DequeueExecuting?.Invoke();
             await using var r = await batch.ExecuteReaderAsync(c);
-            while (r.FieldCount == 0 && await r.NextResultAsync(c))
+            if (_lockTimeoutText is not null)
             {
+                await r.NextResultAsync(c);
             }
 
             if (measure is not null && await r.ReadAsync(c))

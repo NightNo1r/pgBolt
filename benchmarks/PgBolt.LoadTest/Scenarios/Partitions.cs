@@ -181,7 +181,7 @@ internal sealed class Partitions : IScenario
             PlanKind? plan = prepared ? await probe.DetectPlanAsync(sql, bind, ct) : null;
             if (statement is StatementClasses.Dequeue or StatementClasses.DequeueLimited)
             {
-                if (sql.Contains(".read_jobs(", StringComparison.Ordinal))
+                if (sql.Contains(".read_jobs_v2(", StringComparison.Ordinal) || sql.Contains(".read_jobs(", StringComparison.Ordinal))
                 {
                     probes[StatementClasses.ReadJobs] = new StatementResult(null, null, false, null);
                 }

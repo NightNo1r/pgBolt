@@ -21,11 +21,11 @@ public sealed partial class PgBoltStore
         coalesce(j.id, {schema}.missing_job(l.job_id)) AS id,
                    l.lease_id, j.type, j.args, l.attempt, j.max_attempts, j.retry_delays,
                    j.parent_id, j.batch_id, j.trace_parent, j.recurring_id, j.scheduled_at, j.continuation, l.wait_seconds,
-                   j.trace_state, j.baggage, j.headers, l.cancel_reason
+                   j.trace_state, j.baggage, j.headers, l.cancel_reason, l.has_cooldown
         """;
 
     private const string JoinDefinitions = """
-        LEFT JOIN {schema}.read_jobs((SELECT array_agg(job_id) FROM l)) j ON j.id = l.job_id
+        LEFT JOIN {schema}.read_jobs_v2((SELECT array_agg(job_id) FROM l)) j ON j.id = l.job_id
         """;
 
     private const string DequeueTemplate = $$"""
@@ -40,7 +40,8 @@ public sealed partial class PgBoltStore
             UPDATE {schema}.queue q
             SET {{LeaseSet}}
             FROM c WHERE q.job_id = c.job_id
-            RETURNING q.job_id, q.lease_id, q.attempt, q.priority, q.run_at, {{WaitSecondsExpr}}, q.cancel_reason
+            RETURNING q.job_id, q.lease_id, q.attempt, q.priority, q.run_at, {{WaitSecondsExpr}}, q.cancel_reason,
+                      (q.unique_cooldown IS NOT NULL) AS has_cooldown
         )
         SELECT {{LeasedColumns}} FROM l {{JoinDefinitions}}
         ORDER BY l.priority DESC, l.run_at
@@ -58,7 +59,8 @@ public sealed partial class PgBoltStore
             static (ps, s) => BindDequeue(ps, s.Queue, s.Max, s.ServerId, s.Lease),
             static (r, s, c) => r.ReadListAsync(static r => ReadLeasedJob(r, 0), c, s.Max),
             ct,
-            executing: DequeueExecuting);
+            executing: DequeueExecuting,
+            applyLockTimeout: true);
     }
 
     internal static void BindDequeue(NpgsqlParameterCollection ps, string queue, int max, Guid serverId, TimeSpan lease)
@@ -80,6 +82,7 @@ public sealed partial class PgBoltStore
         Baggage = r.GetNullable<string>(o + 15),
         Headers = ReadHeaders(r, o + 16),
         CancelReason = r.GetNullable<string>(o + 17),
+        HasCooldown = r.GetBoolean(o + 18),
     };
 
     private static Dictionary<string, string>? ReadHeaders(NpgsqlDataReader r, int ordinal)

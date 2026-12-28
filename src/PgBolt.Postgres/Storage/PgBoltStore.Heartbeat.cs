@@ -79,6 +79,7 @@ public sealed partial class PgBoltStore
 
                 return new HeartbeatResult(present, alive is null ? [] : alive);
             },
-            ct);
+            ct,
+            applyLockTimeout: true);
     }
 }

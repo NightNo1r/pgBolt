@@ -262,8 +262,9 @@ public abstract class HostingTests(PostgresFixture pg, ConnectionMode mode) : IA
     [InlineData(true, 1, true)]
     [InlineData(true, 2, true)]
     [InlineData(true, 3, true)]
-    [InlineData(true, 4, false)]
+    [InlineData(true, 4, true)]
     [InlineData(true, 5, false)]
+    [InlineData(true, 6, false)]
     [InlineData(false, null, false)]
     [InlineData(false, 1, false)]
     public void Needs_migration_only_for_missing_or_older_schema(bool autoMigrate, int? version, bool expected) =>

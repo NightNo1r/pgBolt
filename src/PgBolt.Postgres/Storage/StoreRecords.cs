@@ -47,13 +47,22 @@ public sealed record EnqueueBatch(
     public string?[]? HeadersJson { get; init; }
     public TimeSpan? UniqueCooldown { get; init; }
 
+    /// <summary>Direct UTF-8 serialized job arguments (skips UTF-16 string allocation when provided).</summary>
+    internal byte[][]? ArgsUtf8 { get; init; }
+
+    /// <summary>Direct UTF-8 serialized headers per row (skips UTF-16 string allocation when provided).</summary>
+    internal byte[]?[]? HeadersUtf8 { get; init; }
+
     internal void Validate()
     {
         if (Ids.Length == 0)
             throw new ArgumentException("Batch is empty.");
-        if (ArgsJson.Length != Ids.Length || RunAtUtc.Length != Ids.Length || UniqueKeys.Length != Ids.Length)
+        if ((ArgsUtf8 is not null ? ArgsUtf8.Length : ArgsJson.Length) != Ids.Length
+            || RunAtUtc.Length != Ids.Length || UniqueKeys.Length != Ids.Length)
             throw new ArgumentException("Batch arrays must have equal length.");
         if (HeadersJson is { } h && h.Length != Ids.Length)
+            throw new ArgumentException("Batch arrays must have equal length.");
+        if (HeadersUtf8 is { } hu && hu.Length != Ids.Length)
             throw new ArgumentException("Batch arrays must have equal length.");
         if (UniqueCooldown is { } cd && cd < TimeSpan.Zero)
             throw new ArgumentException("UniqueCooldown must be non-negative.");
@@ -110,7 +119,8 @@ public sealed record LeasedJob
         string? RecurringId = null,
         DateTime? ScheduledAtUtc = null,
         short? Continuation = null,
-        double WaitSeconds = 0)
+        double WaitSeconds = 0,
+        bool HasCooldown = false)
     {
         this.Id = Id;
         this.LeaseId = LeaseId;
@@ -126,6 +136,7 @@ public sealed record LeasedJob
         this.ScheduledAtUtc = ScheduledAtUtc;
         this.Continuation = Continuation;
         this.WaitSeconds = WaitSeconds;
+        this.HasCooldown = HasCooldown;
     }
 
     internal LeasedJob(
@@ -142,7 +153,8 @@ public sealed record LeasedJob
         string? recurringId = null,
         DateTime? scheduledAtUtc = null,
         short? continuation = null,
-        double waitSeconds = 0)
+        double waitSeconds = 0,
+        bool hasCooldown = false)
     {
         Id = id;
         LeaseId = leaseId;
@@ -158,6 +170,7 @@ public sealed record LeasedJob
         ScheduledAtUtc = scheduledAtUtc;
         Continuation = continuation;
         WaitSeconds = waitSeconds;
+        HasCooldown = hasCooldown;
     }
 
     public Guid Id { get; init; }
@@ -218,6 +231,7 @@ public sealed record LeasedJob
     public string? Baggage { get; init; }
     public IReadOnlyDictionary<string, string>? Headers { get; init; }
     public string? CancelReason { get; init; }
+    public bool HasCooldown { get; init; }
 
     public bool Equals(LeasedJob? other)
     {
@@ -281,7 +295,7 @@ public sealed record LeasedJob
 /// <summary>Dequeue result for a queue with a cluster-wide limit. LimitReached means no capacity remains after dequeue.</summary>
 public sealed record LimitedDequeueResult(IReadOnlyList<LeasedJob> Jobs, bool LimitReached);
 
-public readonly record struct LeaseRef(Guid JobId, Guid LeaseId);
+public readonly record struct LeaseRef(Guid JobId, Guid LeaseId, bool HasCooldown = false);
 
 public readonly record struct HeartbeatLease(Guid JobId, Guid LeaseId, bool CancelRequested, string? CancelReason = null);
 

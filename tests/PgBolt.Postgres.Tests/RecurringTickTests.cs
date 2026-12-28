@@ -312,8 +312,8 @@ public abstract class RecurringTickTests(PostgresFixture pg, ConnectionMode mode
         await Db.ExecAsync("""
             INSERT INTO {schema}.recurring_jobs (id, type, args, cron, time_zone, misfire, catch_up_window, overlap,
                                                  next_fire_at, wake_at, created_at, updated_at)
-            SELECT 'r' || g, 'rec.job', '{}', '* * * * *', 'UTC', 0, interval '1 day', 1,
-                   date_trunc('minute', now()), date_trunc('minute', now()), now(), now()
+            SELECT 'r' || g, 'rec.job', '{}', '0 * * * *', 'UTC', 0, interval '1 day', 1,
+                   date_trunc('hour', now()), date_trunc('hour', now()), now(), now()
             FROM generate_series(1, 1000) g
             """);
 

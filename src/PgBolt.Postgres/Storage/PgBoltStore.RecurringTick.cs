@@ -216,7 +216,7 @@ public sealed partial class PgBoltStore
     {
         var rows = new List<ClaimedRow>();
         DateTime dbNow = default;
-        await using var cmd = new NpgsqlCommand(TickClaimSql, conn, tx);
+        await using var cmd = CreateCommand(TickClaimSql, conn, tx);
         P.Add(cmd.Parameters, "n", batchSize);
         await PrepareAsync(cmd, ct);
         await using var r = await cmd.ExecuteReaderAsync(ct);
@@ -261,7 +261,7 @@ public sealed partial class PgBoltStore
         if (groups is null)
             return created;
 
-        await using var batch = new NpgsqlBatch(conn, tx);
+        await using var batch = CreateBatch(conn, tx);
         foreach (var (key, entry) in groups)
         {
             var total = entry.Count;
@@ -328,7 +328,7 @@ public sealed partial class PgBoltStore
             errors[i] = u.Error;
         }
 
-        await using var cmd = new NpgsqlCommand(TickUpdateSql, conn, tx);
+        await using var cmd = CreateCommand(TickUpdateSql, conn, tx);
         var ps = cmd.Parameters;
         P.Add(ps, "ids", ids);
         P.Add(ps, "next", next, NpgsqlDbType.Array | NpgsqlDbType.TimestampTz);

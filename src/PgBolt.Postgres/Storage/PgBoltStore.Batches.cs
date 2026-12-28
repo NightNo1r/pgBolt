@@ -15,12 +15,40 @@ public sealed partial class PgBoltStore
             SELECT id, state, cancel_requested FROM {schema}.batches WHERE id = @id FOR NO KEY UPDATE
         ),
         u AS (
-            UPDATE {schema}.batches t SET cancel_requested = true FROM b
+            UPDATE {schema}.batches t
+            SET cancel_requested = true,
+                cancel_reason = COALESCE(@reason, t.cancel_reason)
+            FROM b
             WHERE t.id = b.id AND b.state IN (0, 1) AND NOT b.cancel_requested
             RETURNING t.id
         ),
         s AS (INSERT INTO {schema}.completions (node_id, kind) SELECT id, 6 FROM u RETURNING 1)
         SELECT b.state, EXISTS (SELECT 1 FROM s) AS signalled FROM b
+        """;
+
+    private const string CancelExpiredBatchesTemplate = """
+        WITH expired AS MATERIALIZED (
+            SELECT id FROM {schema}.batches
+            WHERE deadline_at IS NOT NULL AND state <> 2 AND deadline_at <= now()
+              AND state IN (0, 1) AND NOT cancel_requested
+            ORDER BY deadline_at, id
+            LIMIT @lim
+            FOR NO KEY UPDATE SKIP LOCKED
+        ),
+        u AS (
+            UPDATE {schema}.batches b
+            SET cancel_requested = true,
+                cancel_reason = COALESCE(b.cancel_reason, 'workflow timeout')
+            FROM expired
+            WHERE b.id = expired.id
+            RETURNING b.id
+        ),
+        s AS (
+            INSERT INTO {schema}.completions (node_id, kind)
+            SELECT id, 6 FROM u
+            RETURNING 1
+        )
+        SELECT count(*)::int AS cancelled, (SELECT count(*) FROM s) AS signals FROM u
         """;
 
     private const string GetBatchTemplate = """
@@ -43,7 +71,7 @@ public sealed partial class PgBoltStore
     /// </summary>
     private const string CancelJobsTemplate = """
         WITH b AS (
-            SELECT cancel_requested FROM {schema}.batches WHERE id = @node
+            SELECT cancel_requested, cancel_reason FROM {schema}.batches WHERE id = @node
         ),
         m AS MATERIALIZED (
             SELECT id FROM {schema}.jobs
@@ -58,7 +86,9 @@ public sealed partial class PgBoltStore
             FOR UPDATE
         ),
         mark AS (
-            UPDATE {schema}.queue q SET cancel_requested = true
+            UPDATE {schema}.queue q
+            SET cancel_requested = true,
+                cancel_reason = COALESCE((SELECT cancel_reason FROM b), q.cancel_reason)
             FROM l WHERE q.job_id = l.job_id AND l.lease_owner IS NOT NULL
         ),
         x AS (
@@ -73,7 +103,9 @@ public sealed partial class PgBoltStore
         ),
         xe AS (
             INSERT INTO {schema}.job_events (job_id, at, kind, attempt, message)
-            SELECT job_id, now(), @kind_cancelled, attempt, 'batch ' || @node || ' cancelled' FROM x
+            SELECT job_id, now(), @kind_cancelled, attempt,
+                   COALESCE((SELECT cancel_reason FROM b), 'batch ' || @node || ' cancelled')
+            FROM x
         ),
         xs AS (
             INSERT INTO {schema}.completions (node_id, kind, batch_id)
@@ -94,7 +126,7 @@ public sealed partial class PgBoltStore
     /// </summary>
     private const string CancelNestedTemplate = """
         WITH b AS (
-            SELECT cancel_requested FROM {schema}.batches WHERE id = @node
+            SELECT cancel_requested, cancel_reason FROM {schema}.batches WHERE id = @node
         ),
         c AS MATERIALIZED (
             SELECT id, state IN (0, 1) AND NOT cancel_requested AS open FROM {schema}.batches
@@ -109,7 +141,9 @@ public sealed partial class PgBoltStore
             FOR NO KEY UPDATE
         ),
         u AS (
-            UPDATE {schema}.batches t SET cancel_requested = true
+            UPDATE {schema}.batches t
+            SET cancel_requested = true,
+                cancel_reason = COALESCE((SELECT cancel_reason FROM b), t.cancel_reason)
             FROM lk WHERE t.id = lk.id AND lk.state IN (0, 1) AND NOT lk.cancel_requested
             RETURNING t.id
         ),
@@ -129,6 +163,7 @@ public sealed partial class PgBoltStore
     private const string CancelDeferTemplate = "UPDATE {schema}.completions SET retry_after = now() + @delay WHERE id = @id";
 
     private string CancelBatchSql => field ??= Render(CancelBatchTemplate);
+    private string CancelExpiredBatchesSql => field ??= Render(CancelExpiredBatchesTemplate);
     private string GetBatchSql => field ??= Render(GetBatchTemplate);
     private string CancelCaptureSql => field ??= Render(CancelCaptureTemplate);
     private string CancelJobsSql => field ??= Render(CancelJobsTemplate);
@@ -137,11 +172,9 @@ public sealed partial class PgBoltStore
     private string CancelDoneSql => field ??= Render(CancelDoneTemplate);
     private string CancelDeferSql => field ??= Render(CancelDeferTemplate);
 
-    private const string ListBatchJobsTemplate = """
-        SELECT j.id, j.type, j.queue, j.priority, j.args, j.state, j.attempt, j.max_attempts, j.created_at,
-               j.started_at, j.finished_at, j.server_id, j.unique_key,
-               q.job_id IS NOT NULL, q.run_at, q.ready, q.lease_owner, q.attempt, q.leased_at, q.cancel_requested,
-               j.recurring_id, j.scheduled_at, q.await_condition, j.parent_id, j.batch_id, j.continuation
+    private const string ListBatchJobsTemplate = $$"""
+        SELECT {{JobInfoBaseColumns}},
+               {{JobInfoQueueColumns}}
         FROM {schema}.jobs j LEFT JOIN {schema}.queue q ON q.job_id = j.id
         WHERE j.batch_id = @batch_id AND j.batch_id IS NOT NULL
           AND (@after_id::uuid IS NULL OR j.id > @after_id)
@@ -171,15 +204,39 @@ public sealed partial class PgBoltStore
 
     internal Task<BatchCancelResult> CancelBatchAsync(Guid batchId, string? reason, CancellationToken ct)
     {
-        _ = TextSanitizer.SanitizeAndTruncate(reason); // Optional audit reason sanitized at entry.
-        return QueryAndSignalAsync<BatchCancelResult>(CancelBatchSql, ps => P.Add(ps, "id", batchId), async (r, c) =>
+        var sanitized = TextSanitizer.SanitizeAndTruncate(reason);
+        return QueryAndSignalAsync<BatchCancelResult>(CancelBatchSql, ps =>
+        {
+            P.Add(ps, "id", batchId);
+            P.AddNullable(ps, "reason", sanitized, NpgsqlTypes.NpgsqlDbType.Text);
+        }, async (r, c) =>
         {
             if (!await r.ReadAsync(c))
+            {
                 return (BatchCancelResult.NotFound, 0L);
+            }
+
             var state = r.GetInt16(0);
             var result = state is 2 or 3 or 4 ? BatchCancelResult.AlreadyFinished : BatchCancelResult.CancellationRequested;
             return (result, r.GetBoolean(1) ? 1L : 0L);   // сигнал — после завершения statement'а (коммит на Sync)
         }, ct);
+    }
+
+    /// <summary>Marks open batches whose deadline_at has passed for cancellation with reason 'workflow timeout'.</summary>
+    internal Task<int> CancelExpiredBatchesAsync(int limit, CancellationToken ct)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limit);
+        return QueryAndSignalAsync(
+            CancelExpiredBatchesSql,
+            limit,
+            static (ps, lim) => P.Add(ps, "lim", lim),
+            static async (r, _, c) =>
+            {
+                await r.ReadAsync(c);
+                return (r.GetInt32(0), r.GetInt64(1));
+            },
+            ct,
+            CommandBehavior.SingleRow);
     }
 
     internal Task<IReadOnlyList<JobInfo>> ListBatchJobsAsync(Guid batchId, int limit, Guid? afterId, CancellationToken ct)
@@ -194,30 +251,7 @@ public sealed partial class PgBoltStore
                 P.AddValue(ps, "after_id", s.AfterId, NpgsqlTypes.NpgsqlDbType.Uuid);
                 P.Add(ps, "lim", s.Limit);
             },
-            static (r, s, c) => r.ReadListAsync(static r =>
-            {
-                var stored = r.GetInt16(5);
-                var inQueue = r.GetBoolean(13);
-                var ready = inQueue && r.GetBoolean(15);
-                var leaseOwner = r.GetNullableValue<Guid>(16);
-                var awaiting = inQueue && !r.IsDBNull(22);
-                var state = Derive(stored, inQueue, ready, leaseOwner, awaiting);
-                using var args = System.Text.Json.JsonDocument.Parse(r.GetFieldValue<byte[]>(4));
-                var parentId = r.GetNullableValue<Guid>(23);
-                var batch = r.GetNullableValue<Guid>(24);
-                var continuation = r.GetNullableValue<short>(25);
-                return new JobInfo(
-                    new JobId(r.GetGuid(0)), r.GetString(1), r.GetString(2), r.GetInt16(3), state,
-                    inQueue ? r.GetInt32(17) : r.GetInt32(6), r.GetInt32(7), r.GetFieldValue<DateTimeOffset>(8),
-                    inQueue && !awaiting ? r.GetFieldValue<DateTimeOffset>(14) : null,
-                    state == JobState.Processing ? r.GetNullableValue<DateTimeOffset>(18) : r.GetNullableValue<DateTimeOffset>(9),
-                    r.GetNullableValue<DateTimeOffset>(10),
-                    state == JobState.Processing ? leaseOwner : r.GetNullableValue<Guid>(11),
-                    r.GetNullable<string>(12), inQueue && r.GetBoolean(19),
-                    args.RootElement.Clone(), [], r.GetNullable<string>(20), r.GetNullableValue<DateTimeOffset>(21),
-                    WorkflowCodes.ParentJob(continuation, parentId), WorkflowCodes.ParentBatch(continuation, parentId),
-                    batch is { } b ? new BatchId(b) : null, WorkflowCodes.Condition(continuation));
-            }, c, s.Limit),
+            static (r, s, c) => r.ReadListAsync(ReadJobInfoWithQueue, c, s.Limit),
             ct);
     }
 
@@ -277,16 +311,15 @@ public sealed partial class PgBoltStore
         CancellationToken ct)
     {
         short? batchState;
-        await using (var lockCmd = new NpgsqlCommand(AddToBatchLockSql, conn, tx))
+        await using (var lockCmd = CreateCommand(AddToBatchLockSql, conn, tx))
         {
-            ApplyTimeout(lockCmd);
             P.Add(lockCmd.Parameters, "batch_id", batchId);
             batchState = await lockCmd.ExecuteScalarAsync(ct) as short?;
         }
 
         if (batchState is null)
         {
-            await using var check = new NpgsqlCommand(BatchExistsSql, conn, tx);
+            await using var check = CreateCommand(BatchExistsSql, conn, tx);
             P.Add(check.Parameters, "batch_id", batchId);
             await using var r = await check.ExecuteReaderAsync(CommandBehavior.SingleRow, ct);
             if (!await r.ReadAsync(ct))
@@ -314,8 +347,7 @@ public sealed partial class PgBoltStore
             HeadersJson = headersJson is null ? null : [headersJson],
         };
 
-        await using var cmd = new NpgsqlCommand(EnqueueSqlFor(batch), conn, tx);
-        ApplyTimeout(cmd);
+        await using var cmd = CreateCommand(EnqueueSqlFor(batch), conn, tx);
         BindEnqueue(cmd.Parameters, batch);
         await PrepareAsync(cmd, ct);
         await using var reader = await cmd.ExecuteReaderAsync(CommandBehavior.SingleRow, ct);
@@ -388,16 +420,20 @@ public sealed partial class PgBoltStore
         // SET LOCAL и захват — одним NpgsqlBatch (BEGIN уходит с ним же): statement'ы выполняются по порядку, lock_timeout
         // действует на захват и statement'ы порции.
         (long Id, Guid Node, short Stage, Guid? Cursor)? captured = null;
-        await using (var capture = new NpgsqlBatch(conn, tx)
-                     {
-                         BatchCommands = { new NpgsqlBatchCommand("SET LOCAL lock_timeout = '1s'"), new NpgsqlBatchCommand(CancelCaptureSql) },
-                     })
+        await using (var capture = CreateBatch(conn, tx))
         {
+            capture.BatchCommands.Add(new NpgsqlBatchCommand("SET LOCAL lock_timeout = '1s'"));
+            capture.BatchCommands.Add(new NpgsqlBatchCommand(CancelCaptureSql));
             if (_prepare)
+            {
                 await capture.PrepareAsync(ct);
+            }
+
             await using var r = await capture.ExecuteReaderAsync(ct);
             if (await r.ReadAsync(ct))
+            {
                 captured = (r.GetInt64(0), r.GetGuid(1), r.GetInt16(2), r.GetNullableValue<Guid>(3));
+            }
         }
         if (captured is not { } signal)
         {
@@ -432,7 +468,7 @@ public sealed partial class PgBoltStore
                     cursor = nested.Last;
             }
 
-            await using (var finish = new NpgsqlCommand(done ? CancelDoneSql : CancelAdvanceSql, conn, tx))
+            await using (var finish = CreateCommand(done ? CancelDoneSql : CancelAdvanceSql, conn, tx))
             {
                 P.Add(finish.Parameters, "id", signal.Id);
                 if (!done)
@@ -455,7 +491,7 @@ public sealed partial class PgBoltStore
     private async Task<CancelStage> CancelStageAsync(NpgsqlConnection conn, NpgsqlTransaction tx, string sql, Guid node, Guid? cursor,
         int lim, bool jobsStage, CancellationToken ct)
     {
-        await using var cmd = new NpgsqlCommand(sql, conn, tx);
+        await using var cmd = CreateCommand(sql, conn, tx);
         P.Add(cmd.Parameters, "node", node);
         P.Add(cmd.Parameters, "cursor", cursor ?? Guid.Empty);
         P.Add(cmd.Parameters, "lim", lim);
