@@ -53,7 +53,7 @@ internal sealed partial class DashboardStore
         names AS (
             SELECT queue FROM {schema}.queue_stats
             UNION SELECT queue FROM live
-            UNION SELECT queue FROM {schema}.queue_settings WHERE override_concurrency_set OR override_weight_set
+            UNION SELECT queue FROM {schema}.queue_settings WHERE override_concurrency_set OR override_weight_set OR paused OR max_jobs_per_second IS NOT NULL
         )
         SELECT n.queue, coalesce(q.scheduled, 0), coalesce(q.enqueued, 0), coalesce(q.processing, 0),
                coalesce(q.awaiting, 0), coalesce(l.servers, 0), q.measured_at, q.oldest_ready_seconds
@@ -91,7 +91,7 @@ internal sealed partial class DashboardStore
             SELECT 1
             WHERE EXISTS (SELECT 1 FROM {schema}.queue_stats WHERE queue = @queue)
                OR (SELECT servers FROM live) > 0
-               OR EXISTS (SELECT 1 FROM {schema}.queue_settings WHERE queue = @queue AND (override_concurrency_set OR override_weight_set))
+               OR EXISTS (SELECT 1 FROM {schema}.queue_settings WHERE queue = @queue AND (override_concurrency_set OR override_weight_set OR paused OR max_jobs_per_second IS NOT NULL))
         )
         SELECT @queue, coalesce(q.scheduled, 0), coalesce(q.enqueued, 0), coalesce(q.processing, 0),
                coalesce(q.awaiting, 0), l.servers, q.measured_at, q.oldest_ready_seconds

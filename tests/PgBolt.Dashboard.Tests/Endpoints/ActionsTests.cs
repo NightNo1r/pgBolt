@@ -322,8 +322,8 @@ public sealed partial class ActionsTests(PostgresFixture pg)
         }.ToDictionary(p => p.Key, p => ActionRegex().Matches(Row(p.Value, p.Key)).Select(m => m.Groups["a"].Value).Order().ToArray());
 
         Assert.Equal(["cancel", "trigger"], actions[scheduled]);
-        Assert.Equal(["requeue"], actions[failed]);
-        Assert.Empty(actions[succeeded]);
+        Assert.Equal(["delete", "requeue"], actions[failed]);
+        Assert.Equal(["delete"], actions[succeeded]);
         Assert.Equal(["cancel"], actions[processing]);
         var button = Tag(Row(await BodyAsync(host.GetAsync("/pgbolt/jobs/scheduled")), scheduled), $"hx-post=\"actions/jobs/{scheduled}/cancel?view=row&amp;kind=scheduled\"");
         Assert.Contains("hx-target=\"closest tr\"", button, StringComparison.Ordinal);

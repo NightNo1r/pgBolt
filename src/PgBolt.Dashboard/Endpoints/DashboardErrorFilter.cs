@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -26,10 +27,11 @@ internal sealed partial class DashboardErrorFilter(ILogger<DashboardErrorFilter>
         }
     }
 
-    private static (int Status, string Message) Classify(Exception e, DashboardLanguage lang) => e switch
+    internal static (int Status, string Message) Classify(Exception e, DashboardLanguage lang) => e switch
     {
         DashboardNotFoundException => (404, e.Message),
         DashboardBadRequestException or BadHttpRequestException or InvalidDataException => (400, e.Message),
+        JsonException => (400, DashboardText.InvalidJson(lang)),
         DashboardOverloadedException => (503, e.Message),
         PostgresException { SqlState: "57014" } => (503, DashboardText.QueryTimeoutError(lang)),
         PostgresException { SqlState: var state } when state.StartsWith("08", StringComparison.Ordinal)
@@ -38,6 +40,9 @@ internal sealed partial class DashboardErrorFilter(ILogger<DashboardErrorFilter>
         NpgsqlException => (503, DashboardText.DbUnavailable(lang)),
         _ => (500, DashboardText.InternalError(lang, e)),
     };
+
+    internal static void LogRequestFailed(ILogger logger, Exception e, string method, PathString path) =>
+        Log.DashboardRequestFailed(logger, e, method, path);
 
     private static partial class Log
     {

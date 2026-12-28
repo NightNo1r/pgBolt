@@ -13,6 +13,7 @@ internal static class DashboardText
     public static string NavRecurring(DashboardLanguage l) => IsEn(l) ? "Recurring" : "Расписания";
     public static string NavServers(DashboardLanguage l) => IsEn(l) ? "Servers" : "Серверы";
     public static string NavTypes(DashboardLanguage l) => IsEn(l) ? "Job types" : "Типы задач";
+    public static string NavAudit(DashboardLanguage l) => IsEn(l) ? "Audit" : "Аудит";
     public static string TitleJob(DashboardLanguage l) => IsEn(l) ? "Job" : "Задача";
     public static string TitleBatch(DashboardLanguage l) => IsEn(l) ? "Batch" : "Пакет";
     public static string TitleRecurring(DashboardLanguage l) => IsEn(l) ? "Recurring job" : "Расписание";
@@ -71,6 +72,11 @@ internal static class DashboardText
     public static string NoWeight(DashboardLanguage l) => IsEn(l) ? "Unweighted" : "Без веса";
     public static string PauseTitle(DashboardLanguage l) => IsEn(l) ? "Paused" : "Пауза";
     public static string PauseButton(DashboardLanguage l) => IsEn(l) ? "Pause" : "Пауза";
+    public static string ResumeQueueButton(DashboardLanguage l) => IsEn(l) ? "Resume" : "Возобновить";
+    public static string RateLimitHeader(DashboardLanguage l) => IsEn(l) ? "Rate limit" : "Лимит/с";
+    public static string RateLimitLower(DashboardLanguage l) => IsEn(l) ? "jobs/s" : "задач/с";
+    public static string SetRateLimit(DashboardLanguage l) => IsEn(l) ? "Set rate" : "Задать";
+    public static string ClearRateLimit(DashboardLanguage l) => IsEn(l) ? "Clear rate" : "Снять";
     public static string ResetToCode(DashboardLanguage l) => IsEn(l) ? "Restore configured default" : "Сбросить к значению из кода";
     public static string ResetSettingsCache(DashboardLanguage l) => IsEn(l) ? "Reset settings cache" : "Сбросить кэш настроек";
     public static string OtherPodsCacheNote(DashboardLanguage l) => IsEn(l)
@@ -82,6 +88,9 @@ internal static class DashboardText
     public static string ConfirmQueuePause(DashboardLanguage l, string queue) => IsEn(l)
         ? $"Pause queue '{queue}'?"
         : $"Поставить очередь «{queue}» на паузу?";
+    public static string ConfirmQueueResume(DashboardLanguage l, string queue) => IsEn(l)
+        ? $"Resume queue '{queue}'?"
+        : $"Возобновить очередь «{queue}»?";
     public static string ConfirmQueueUnlimited(DashboardLanguage l, string queue) => IsEn(l)
         ? $"Remove concurrency limit for queue '{queue}'?"
         : $"Снять лимит параллелизма для очереди «{queue}»?";
@@ -153,6 +162,19 @@ internal static class DashboardText
     public static string ActionPause(DashboardLanguage l) => IsEn(l) ? "Pause" : "пауза";
     public static string ActionResume(DashboardLanguage l) => IsEn(l) ? "Resume" : "возобновить";
     public static string ActionDelete(DashboardLanguage l) => IsEn(l) ? "Delete" : "удалить";
+    public static string ActionReschedule(DashboardLanguage l) => IsEn(l) ? "Reschedule" : "перенести";
+    public static string ActionPurgeFailed(DashboardLanguage l) => IsEn(l) ? "Purge failed (max 500)" : "очистить Failed (до 500)";
+    public static string ReschedulePlaceholder(DashboardLanguage l) => IsEn(l) ? "UTC ISO or seconds" : "UTC ISO или сек.";
+    public static string ConfirmJobDelete(DashboardLanguage l) => IsEn(l)
+        ? "Permanently delete this job?"
+        : "Удалить эту задачу безвозвратно?";
+    public static string ConfirmPurgeFailed(DashboardLanguage l) => IsEn(l)
+        ? "Permanently delete up to 500 failed jobs matching the current filter?"
+        : "Безвозвратно удалить до 500 задач Failed, подходящих под текущий фильтр?";
+    public static string JobDeletedText(DashboardLanguage l, Guid id) => IsEn(l)
+        ? $"Job {id} deleted."
+        : $"Задача {id} удалена.";
+    public static string BatchBuilding(DashboardLanguage l) => IsEn(l) ? "Building" : "Сборка";
     public static string SummaryPrefix(DashboardLanguage l, int done, int na) => IsEn(l)
         ? $"Applied {done}, not applicable {na}"
         : $"выполнено {done}, неприменимо {na}";
@@ -246,6 +268,9 @@ internal static class DashboardText
     public static string OverloadedError(DashboardLanguage l) => IsEn(l)
         ? "Dashboard is busy (MaxConcurrentQueries reached). Retry shortly."
         : "панель перегружена (достигнут лимит MaxConcurrentQueries), повторите позже";
+    public static string RateLimitedError(DashboardLanguage l, int retryAfterSeconds) => IsEn(l)
+        ? $"Too many mutating requests. Retry after {retryAfterSeconds}s."
+        : $"слишком много изменяющих запросов, повторите через {retryAfterSeconds} с";
     public static string InternalError(DashboardLanguage l, Exception e) => IsEn(l)
         ? $"internal error: {e.GetType().Name}"
         : $"внутренняя ошибка: {e.GetType().Name}";
@@ -263,6 +288,14 @@ internal static class DashboardText
         ? "unique_key conflict: an active job with the same key exists"
         : "конфликт unique_key: есть активная задача с тем же ключом";
     public static string NotifRequeued(DashboardLanguage l) => IsEn(l) ? "requeued" : "поставлена заново";
+    public static string NotifRescheduled(DashboardLanguage l) => IsEn(l) ? "rescheduled" : "перенесена";
+    public static string NotifNotReschedulable(DashboardLanguage l) => IsEn(l) ? "not applicable: job cannot be rescheduled" : "неприменимо: задачу нельзя перенести";
+    public static string NotifDeleted(DashboardLanguage l) => IsEn(l) ? "deleted" : "удалена";
+    public static string NotifNotDeletable(DashboardLanguage l) => IsEn(l) ? "not applicable: job is not terminal" : "неприменимо: задача не завершена";
+    public static string NotifPurged(DashboardLanguage l, int count) => IsEn(l) ? $"purged {count} failed jobs" : $"удалено задач Failed: {count}";
+    public static string NotifRateLimitSet(DashboardLanguage l, double rate) => IsEn(l) ? $"rate limit {rate}/s" : $"лимит {rate}/с";
+    public static string NotifRateLimitCleared(DashboardLanguage l) => IsEn(l) ? "rate limit cleared" : "лимит скорости снят";
+    public static string NotifQueueResumed(DashboardLanguage l) => IsEn(l) ? "queue resumed" : "очередь возобновлена";
     public static string NotifJobNotFound(DashboardLanguage l) => IsEn(l) ? "job not found" : "задача не найдена";
     public static string NotifBatchNotFound(DashboardLanguage l) => IsEn(l) ? "batch not found" : "batch не найден";
     public static string NotifRecurringNotFound(DashboardLanguage l) => IsEn(l) ? "schedule not found" : "расписание не найдено";
@@ -331,5 +364,16 @@ internal static class DashboardText
     public static string ValExpectedInteger(DashboardLanguage l) => IsEn(l) ? "expected an integer" : "ожидается целое число";
     public static string ValExpectedNumber(DashboardLanguage l) => IsEn(l) ? "expected a number" : "ожидается число";
     public static string ValExpectedBool(DashboardLanguage l) => IsEn(l) ? "expected true or false" : "ожидается true или false";
+    // Audit log
+    public static string NoAuditLogs(DashboardLanguage l) => IsEn(l) ? "No audit entries" : "записей аудита нет";
+    public static string ActorHeader(DashboardLanguage l) => IsEn(l) ? "Actor" : "Актор";
+    public static string TargetHeader(DashboardLanguage l) => IsEn(l) ? "Target" : "Цель";
+    public static string DetailsHeader(DashboardLanguage l) => IsEn(l) ? "Details" : "Детали";
+    public static string ClientIpHeader(DashboardLanguage l) => IsEn(l) ? "Client IP" : "IP клиента";
+    public static string TraceIdHeader(DashboardLanguage l) => IsEn(l) ? "Trace ID" : "Trace ID";
+    public static string FilterByActorPlaceholder(DashboardLanguage l) => IsEn(l) ? "actor" : "актор";
+    public static string FilterByTargetTypePlaceholder(DashboardLanguage l) => IsEn(l) ? "target type" : "тип цели";
+    public static string FilterByTargetIdPlaceholder(DashboardLanguage l) => IsEn(l) ? "target id" : "id цели";
+
     public static string ValEnumInvalid(DashboardLanguage l) => IsEn(l) ? "value is not in the list" : "значение не из списка";
 }

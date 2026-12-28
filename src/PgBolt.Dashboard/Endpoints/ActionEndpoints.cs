@@ -21,9 +21,14 @@ namespace PgBolt.Dashboard.Endpoints;
 internal static class ActionEndpoints
 {
     private const int MaxSelected = 100;
+    private const int MaxActionFormBytes = 64 * 1024;
     internal const int MaxFilterBulk = 500;
+    internal const double MaxRescheduleSeconds = 3650d * 24 * 60 * 60;
     private const int BulkParallelism = 4;
     internal const string LogCategory = "PgBolt.Dashboard.Actions";
+
+    private static readonly string[] OperatorClaimTypes =
+        ["preferred_username", "email", ClaimTypes.NameIdentifier, "sub"];
 
     private enum JobView { Row, Card }
 
@@ -41,14 +46,17 @@ internal static class ActionEndpoints
     public static void Map(RouteGroupBuilder g, ILogger logger)
     {
         DashboardRoutes.Post(g, "/actions/jobs/bulk-filter",
-            (IFormCollection form, HttpContext http, DashboardStore store, IJobClient client) =>
-                PostBulkFilterActionAsync(form, http, store, client, logger));
+            (HttpContext http, DashboardStore store, IJobClient client) =>
+                PostBulkFilterActionAsync(http, store, client, logger));
+        DashboardRoutes.Post(g, "/actions/jobs/failed/purge",
+            (HttpContext http, IJobClient client) =>
+                PostPurgeFailedAsync(http, client, logger));
         DashboardRoutes.Post(g, "/actions/jobs/{id:guid}/{action}",
             (Guid id, string action, string? view, string? kind, HttpContext http, IJobClient client) =>
                 PostJobActionAsync(id, action, view, kind, http, client, logger));
         DashboardRoutes.Post(g, "/actions/jobs/{action}",
-            (string action, IFormCollection form, HttpContext http, IJobClient client) =>
-                PostBulkJobActionAsync(action, form, http, client, logger));
+            (string action, HttpContext http, IJobClient client) =>
+                PostBulkJobActionAsync(action, http, client, logger));
         DashboardRoutes.Post(g, "/actions/batches/{id:guid}/cancel",
             (Guid id, HttpContext http, IJobClient client) =>
                 PostBatchCancelAsync(id, http, client, logger));
@@ -56,13 +64,28 @@ internal static class ActionEndpoints
             (string action, string? id, string? view, HttpContext http, IRecurringJobManager manager, DashboardStore store) =>
                 PostRecurringActionAsync(action, id, view, http, manager, store, logger));
         DashboardRoutes.Post(g, "/actions/queues/{setting}",
-            (string setting, string? queue, IFormCollection form, HttpContext http, IQueueSettingsManager settings, DashboardStore store) =>
-                PostQueueSettingAsync(setting, queue, form, http, settings, store, logger),
+            (string setting, string? queue, HttpContext http, IQueueSettingsManager settings, DashboardStore store) =>
+                PostQueueSettingAsync(setting, queue, http, settings, store, logger),
             DashboardCapability.QueueSettings);
         DashboardRoutes.Post(g, "/actions/queues/cache/reset",
             (HttpContext http, IQueueSettingsManager settings) =>
-                PostQueueCacheReset(http, settings, logger),
+                PostQueueCacheResetAsync(http, settings, logger),
             DashboardCapability.QueueSettings);
+    }
+
+    private static int ActionFormLimit(HttpContext http)
+    {
+        var configured = http.RequestServices.GetService<PgBoltDashboardOptions>()?.MaxEnqueueBodyBytes ?? MaxActionFormBytes;
+        return Math.Min(configured, MaxActionFormBytes);
+    }
+
+    private static async Task<IFormCollection?> ReadOptionalFormAsync(HttpContext http, DashboardLanguage lang, CancellationToken ct)
+    {
+        if (!http.Request.HasFormContentType)
+        {
+            return null;
+        }
+        return await EnqueueEndpoints.ReadBoundedFormAsync(http, ActionFormLimit(http), lang, ct);
     }
 
     private static async Task<IResult> PostJobActionAsync(Guid id, string action, string? view, string? kind,
@@ -72,27 +95,114 @@ internal static class ActionEndpoints
         var jobView = ParseView(view);
         var tab = DashboardRoutes.OptionalEnum<JobState>(kind, "kind");
         var audit = AuditContext.From(http);
-        string? customReason = null;
-        if (action == "cancel" && http.Request.HasFormContentType)
+        var ct = http.RequestAborted;
+        var form = await ReadOptionalFormAsync(http, audit.Lang, ct);
+
+        if (action == "delete")
         {
-            var form = await http.Request.ReadFormAsync(http.RequestAborted);
-            customReason = CleanOptional(form, "reason");
+            return await PostJobDeleteAsync(id, jobView, tab, audit, http, client, logger, ct);
         }
-        var outcome = await RunJobAsync(client, action, id, audit, customReason, logger, logResult: true, http.RequestAborted);
+
+        if (action == "reschedule")
+        {
+            return await PostJobRescheduleAsync(id, jobView, tab, form, audit, http, client, logger, ct);
+        }
+
+        var customReason = action == "cancel" && form is not null ? CleanOptional(form, "reason") : null;
+        var outcome = await RunJobAsync(client, action, id, audit, customReason, logger, logResult: true, ct);
         if (!outcome.Found)
         {
             throw new DashboardNotFoundException($"job {id} not found");
         }
-        var job = outcome.Job ?? await JobEndpoints.GetJobAsync(client, id, http.RequestAborted);
+        await DashboardActionLog.WriteAuditAsync(http, $"job.{action}", "job", id.ToString(), outcome.Message, ct);
+
+        var job = outcome.Job ?? await JobEndpoints.GetJobAsync(client, id, ct);
         Notify(http, outcome.Message);
+        return await RenderJobViewAsync(http, jobView, tab, job);
+    }
+
+    private static async Task<IResult> PostJobDeleteAsync(Guid id, JobView jobView, JobState? tab, AuditContext audit,
+        HttpContext http, IJobClient client, ILogger logger, CancellationToken ct)
+    {
+        var deleted = await client.DeleteAsync(new JobId(id), ct);
+        if (deleted)
+        {
+            var message = DashboardText.NotifDeleted(audit.Lang);
+            Log(logger, audit, "delete", $"job {id}", message);
+            await DashboardActionLog.WriteAuditAsync(http, "job.delete", "job", id.ToString(), message, ct);
+            Notify(http, message);
+            DashboardView.ApplySecurityHeaders(http);
+            var html = jobView == JobView.Card
+                ? $"<article class=\"pgbolt-card\"><p class=\"muted\">{System.Net.WebUtility.HtmlEncode(DashboardText.JobDeletedText(audit.Lang, id))}</p></article>"
+                : "";
+            return Results.Content(html, "text/html; charset=utf-8");
+        }
+
+        var existing = await client.GetAsync(new JobId(id), ct) ?? throw new DashboardNotFoundException($"job {id} not found");
+        var notApplicable = DashboardText.NotifNotDeletable(audit.Lang);
+        Log(logger, audit, "delete", $"job {id}", notApplicable);
+        Notify(http, notApplicable);
+        return await RenderJobViewAsync(http, jobView, tab, existing);
+    }
+
+    private static async Task<IResult> PostJobRescheduleAsync(Guid id, JobView jobView, JobState? tab, IFormCollection? form,
+        AuditContext audit, HttpContext http, IJobClient client, ILogger logger, CancellationToken ct)
+    {
+        var raw = form is null ? null : CleanOptional(form, "runAt") ?? CleanOptional(form, "delay");
+        if (raw is null)
+        {
+            throw new DashboardBadRequestException("runAt or delay is required");
+        }
+
+        bool ok;
+        string targetDesc;
+        if (double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds) && seconds >= 0 && double.IsFinite(seconds))
+        {
+            if (seconds > MaxRescheduleSeconds)
+            {
+                throw new DashboardBadRequestException($"delay must be between 0 and {MaxRescheduleSeconds:0} seconds");
+            }
+            ok = await client.RescheduleAsync(new JobId(id), TimeSpan.FromSeconds(seconds), ct);
+            targetDesc = $"delay={seconds}s";
+        }
+        else if (DateTimeOffset.TryParse(raw, CultureInfo.InvariantCulture,
+                     DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var runAt))
+        {
+            ok = await client.RescheduleAsync(new JobId(id), runAt, ct);
+            targetDesc = $"runAt={runAt:O}";
+        }
+        else
+        {
+            throw new DashboardBadRequestException("runAt must be an ISO 8601 UTC timestamp or non-negative seconds");
+        }
+
+        if (!ok)
+        {
+            var existing = await client.GetAsync(new JobId(id), ct) ?? throw new DashboardNotFoundException($"job {id} not found");
+            var na = DashboardText.NotifNotReschedulable(audit.Lang);
+            Log(logger, audit, "reschedule", $"job {id}", na, targetDesc);
+            Notify(http, na);
+            return await RenderJobViewAsync(http, jobView, tab, existing);
+        }
+
+        var message = DashboardText.NotifRescheduled(audit.Lang);
+        Log(logger, audit, "reschedule", $"job {id}", message, targetDesc);
+        await DashboardActionLog.WriteAuditAsync(http, "job.reschedule", "job", id.ToString(), targetDesc, ct);
+        var updated = await JobEndpoints.GetJobAsync(client, id, ct);
+        Notify(http, message);
+        return await RenderJobViewAsync(http, jobView, tab, updated);
+    }
+
+    private static Task<IResult> RenderJobViewAsync(HttpContext http, JobView jobView, JobState? tab, JobInfo job)
+    {
         var context = DashboardContext.Of(http);
         return jobView == JobView.Card
-            ? await DashboardView.PageAsync<JobCard>(http, "", new Dictionary<string, object?>
+            ? DashboardView.PageAsync<JobCard>(http, "", new Dictionary<string, object?>
             {
                 [nameof(JobCard.Job)] = job,
                 [nameof(JobCard.Context)] = context,
             }, partial: true)
-            : await DashboardView.PageAsync<JobRow>(http, "", new Dictionary<string, object?>
+            : DashboardView.PageAsync<JobRow>(http, "", new Dictionary<string, object?>
             {
                 [nameof(JobRow.Row)] = RowOf(job),
                 [nameof(JobRow.Kind)] = tab ?? job.State,
@@ -101,10 +211,14 @@ internal static class ActionEndpoints
             }, partial: true);
     }
 
-    private static async Task<IResult> PostBulkJobActionAsync(string action, IFormCollection form,
-        HttpContext http, IJobClient client, ILogger logger)
+    private static async Task<IResult> PostBulkJobActionAsync(string action, HttpContext http, IJobClient client, ILogger logger)
     {
-        CheckJobAction(action);
+        if (action is not ("cancel" or "trigger" or "requeue"))
+        {
+            throw new DashboardNotFoundException($"unknown action: {action}");
+        }
+        var ct = http.RequestAborted;
+        var form = await EnqueueEndpoints.ReadBoundedFormAsync(http, ActionFormLimit(http), Lang(http), ct);
         var ids = form["ids"].Select(v => Guid.TryParse(v, out var id) ? id : throw new DashboardBadRequestException($"invalid job id: {v}"))
             .Distinct().ToList();
         if (ids.Count > MaxSelected)
@@ -113,8 +227,9 @@ internal static class ActionEndpoints
         }
         var customReason = action == "cancel" ? CleanOptional(form, "reason") : null;
         var (done, notApplicable) = await RunBulkIdsAsync(ids, action, customReason, http, client, logger);
-        Log(logger, http, $"bulk {action}", "jobs", $"done={done}, na={notApplicable.Count}",
-            $"count={ids.Count},sampleIds={SampleIds(ids)}");
+        var details = $"count={ids.Count},done={done},na={notApplicable.Count},sampleIds={SampleIds(ids)}";
+        Log(logger, http, $"bulk {action}", "jobs", $"done={done}, na={notApplicable.Count}", details);
+        await DashboardActionLog.WriteAuditAsync(http, $"job.bulk_{action}", "jobs", null, details, ct);
         var context = DashboardContext.Of(http);
         return await DashboardView.PageAsync<ActionSummary>(http, "", new Dictionary<string, object?>
         {
@@ -124,9 +239,35 @@ internal static class ActionEndpoints
         }, partial: true);
     }
 
-    private static async Task<IResult> PostBulkFilterActionAsync(IFormCollection form,
-        HttpContext http, DashboardStore store, IJobClient client, ILogger logger)
+    private static async Task<IResult> PostPurgeFailedAsync(HttpContext http, IJobClient client, ILogger logger)
     {
+        var ct = http.RequestAborted;
+        var lang = Lang(http);
+        var form = await ReadOptionalFormAsync(http, lang, ct);
+        var queue = form is null ? null : CleanOptional(form, "queue");
+        var type = form is null ? null : CleanOptional(form, "type");
+        var from = form is null ? null : JobEndpoints.ParseOptionalUtc(CleanOptional(form, "from"), "from");
+        var to = form is null ? null : JobEndpoints.ParseOptionalUtc(CleanOptional(form, "to"), "to");
+
+        var purged = await client.PurgeFailedAsync(new FailedJobFilter(queue, type, from, to, MaxFilterBulk), MaxFilterBulk, ct);
+        var message = DashboardText.NotifPurged(lang, purged);
+        var details = $"queue={queue},type={type},from={from:O},to={to:O},purged={purged}";
+        Log(logger, http, "purge", "jobs Failed", message, details);
+        await DashboardActionLog.WriteAuditAsync(http, "job.purge_failed", "jobs", "Failed", details, ct);
+        Notify(http, message);
+        var context = DashboardContext.Of(http);
+        return await DashboardView.PageAsync<ActionSummary>(http, "", new Dictionary<string, object?>
+        {
+            [nameof(ActionSummary.Done)] = purged,
+            [nameof(ActionSummary.NotApplicable)] = Array.Empty<(Guid, string)>(),
+            [nameof(ActionSummary.Context)] = context,
+        }, partial: true);
+    }
+
+    private static async Task<IResult> PostBulkFilterActionAsync(HttpContext http, DashboardStore store, IJobClient client, ILogger logger)
+    {
+        var ct = http.RequestAborted;
+        var form = await EnqueueEndpoints.ReadBoundedFormAsync(http, ActionFormLimit(http), Lang(http), ct);
         var action = form["action"].ToString();
         if (action is not ("cancel" or "requeue"))
         {
@@ -153,9 +294,10 @@ internal static class ActionEndpoints
 
         if (action == "requeue" && kind == JobState.Failed && q is null)
         {
-            var bulk = await client.RequeueManyAsync(new FailedJobFilter(queue, type, from, to, MaxFilterBulk), http.RequestAborted);
-            Log(logger, http, $"bulk-filter {action}", $"jobs {kind}", $"done={bulk.Requeued}, na={bulk.Skipped}",
-                $"kind={kind},queue={queue},type={type},count={bulk.Requeued + bulk.Skipped}");
+            var bulk = await client.RequeueManyAsync(new FailedJobFilter(queue, type, from, to, MaxFilterBulk), ct);
+            var bulkDetails = $"kind={kind},queue={queue},type={type},from={from:O},to={to:O},done={bulk.Requeued},na={bulk.Skipped}";
+            Log(logger, http, $"bulk-filter {action}", $"jobs {kind}", $"done={bulk.Requeued}, na={bulk.Skipped}", bulkDetails);
+            await DashboardActionLog.WriteAuditAsync(http, "job.bulk_filter_requeue", "jobs", kind.ToString(), bulkDetails, ct);
             return await DashboardView.PageAsync<ActionSummary>(http, "", new Dictionary<string, object?>
             {
                 [nameof(ActionSummary.Done)] = bulk.Requeued,
@@ -165,10 +307,11 @@ internal static class ActionEndpoints
             }, partial: true);
         }
 
-        var ids = await store.ListJobIdsForBulkAsync(kind, queue, type, q, from, to, MaxFilterBulk, http.RequestAborted);
+        var ids = await store.ListJobIdsForBulkAsync(kind, queue, type, q, from, to, MaxFilterBulk, ct);
         var (done, notApplicable) = await RunBulkIdsAsync(ids, action, customReason, http, client, logger);
-        Log(logger, http, $"bulk-filter {action}", $"jobs {kind}", $"done={done}, na={notApplicable.Count}",
-            $"kind={kind},queue={queue},type={type},q={q},count={ids.Count},sampleIds={SampleIds(ids)}");
+        var details = $"kind={kind},queue={queue},type={type},q={q},from={from:O},to={to:O},count={ids.Count},done={done},na={notApplicable.Count},sampleIds={SampleIds(ids)}";
+        Log(logger, http, $"bulk-filter {action}", $"jobs {kind}", $"done={done}, na={notApplicable.Count}", details);
+        await DashboardActionLog.WriteAuditAsync(http, $"job.bulk_filter_{action}", "jobs", kind.ToString(), details, ct);
         return await DashboardView.PageAsync<ActionSummary>(http, "", new Dictionary<string, object?>
         {
             [nameof(ActionSummary.Done)] = done,
@@ -235,6 +378,7 @@ internal static class ActionEndpoints
             _ => before.CancellationRequested ? DashboardText.NotifCancelAlreadyRequested(lang) : DashboardText.NotifCancelRequested(lang),
         };
         Log(logger, http, "cancel", $"batch {id}", message);
+        await DashboardActionLog.WriteAuditAsync(http, "batch.cancel", "batch", id.ToString(), message, ct);
         var batch = await BatchEndpoints.GetBatchAsync(client, id, ct);
         Notify(http, message);
         return await DashboardView.PageAsync<BatchPage>(http, "", new Dictionary<string, object?>
@@ -248,9 +392,13 @@ internal static class ActionEndpoints
         HttpContext http, IRecurringJobManager manager, DashboardStore store, ILogger logger)
     {
         if (action is not ("pause" or "resume" or "trigger" or "delete"))
+        {
             throw new DashboardNotFoundException($"unknown action: {action}");
+        }
         if (string.IsNullOrEmpty(id))
+        {
             throw new DashboardBadRequestException("id is required");
+        }
         var jobView = ParseView(view);
         var ct = http.RequestAborted;
         var lang = Lang(http);
@@ -277,14 +425,21 @@ internal static class ActionEndpoints
                 // Only delete needs pre-fetch to reject removing code-first schedules (owner != null).
                 var recurring = await manager.GetAsync(id, ct) ?? throw NotFound();
                 if (recurring.Owner is { } owner)
+                {
                     message = DashboardText.NotifCodeOwnedSchedule(lang, owner);
+                }
                 else if (await manager.RemoveAsync(id, ct))
+                {
                     (removed, message) = (true, DashboardText.ScheduleRemoved(lang));
+                }
                 else
+                {
                     throw NotFound();
+                }
                 break;
         }
         Log(logger, http, action, $"recurring {id}", message);
+        await DashboardActionLog.WriteAuditAsync(http, $"recurring.{action}", "recurring", id, message, ct);
         var context = DashboardContext.Of(http);
         if (removed)
         {
@@ -312,35 +467,85 @@ internal static class ActionEndpoints
             }, partial: true);
     }
 
-    private static async Task<IResult> PostQueueSettingAsync(string setting, string? queue, IFormCollection form,
+    private static async Task<IResult> PostQueueSettingAsync(string setting, string? queue,
         HttpContext http, IQueueSettingsManager settings, DashboardStore store, ILogger logger)
     {
-        if (setting is not ("limit" or "weight"))
+        if (setting is not ("limit" or "weight" or "pause" or "rate-limit"))
+        {
             throw new DashboardNotFoundException($"unknown setting: {setting}");
+        }
         if (string.IsNullOrWhiteSpace(queue))
+        {
             throw new DashboardBadRequestException("queue is required");
-        var op = form["op"].ToString();
-        var value = op == "set" ? Value(form, setting == "limit" ? int.MaxValue : QueueSettingsManager.MaxWeight) : (int?)null;
+        }
         var ct = http.RequestAborted;
         var lang = Lang(http);
+        var form = await EnqueueEndpoints.ReadBoundedFormAsync(http, ActionFormLimit(http), lang, ct);
+        var op = form["op"].ToString();
         var by = $"dashboard: {User(http)}";
         var previous = await settings.GetAsync(queue, ct);
-        var (write, message) = (setting, op) switch
+
+        string message;
+        string details;
+        if (setting == "pause")
         {
-            ("limit", "set") => (settings.SetConcurrencyOverrideAsync(queue, value, by, ct), DashboardText.NotifLimitSet(lang, value)),
-            ("limit", "unlimited") => (settings.SetConcurrencyOverrideAsync(queue, null, by, ct), DashboardText.NotifUnlimited(lang)),
-            ("limit", "pause") => (settings.SetConcurrencyOverrideAsync(queue, 0, by, ct), DashboardText.NotifPaused(lang)),
-            ("limit", "reset") => (settings.ResetConcurrencyOverrideAsync(queue, ct), DashboardText.NotifLimitFromCode(lang)),
-            ("weight", "set") => (settings.SetWeightOverrideAsync(queue, value, by, ct), DashboardText.NotifWeightSet(lang, value)),
-            ("weight", "none") => (settings.SetWeightOverrideAsync(queue, null, by, ct), DashboardText.NotifNoWeight(lang)),
-            ("weight", "reset") => (settings.ResetWeightOverrideAsync(queue, ct), DashboardText.NotifWeightFromCode(lang)),
-            _ => throw new DashboardNotFoundException($"unknown op: {op}"),
-        };
-        await write;
-        var details = setting == "limit"
-            ? $"queue={queue},oldLimit={previous?.EffectiveMaxConcurrency},newOp={op},newValue={value}"
-            : $"queue={queue},oldWeight={previous?.EffectiveWeight},newOp={op},newValue={value}";
+            switch (op)
+            {
+                case "pause":
+                    await settings.PauseQueueAsync(queue, ct);
+                    message = DashboardText.NotifPaused(lang);
+                    break;
+                case "resume":
+                    await settings.ResumeQueueAsync(queue, ct);
+                    message = DashboardText.NotifQueueResumed(lang);
+                    break;
+                default:
+                    throw new DashboardNotFoundException($"unknown op: {op}");
+            }
+            details = $"queue={queue},oldPaused={previous?.ExplicitlyPaused},newOp={op}";
+        }
+        else if (setting == "rate-limit")
+        {
+            switch (op)
+            {
+                case "set":
+                    var rate = ParseRateLimit(form);
+                    await settings.SetClusterRateLimitAsync(queue, rate, ct);
+                    message = DashboardText.NotifRateLimitSet(lang, rate);
+                    details = $"queue={queue},oldRate={previous?.ClusterMaxJobsPerSecond},newRate={rate}";
+                    break;
+                case "clear":
+                    await settings.SetClusterRateLimitAsync(queue, null, ct);
+                    message = DashboardText.NotifRateLimitCleared(lang);
+                    details = $"queue={queue},oldRate={previous?.ClusterMaxJobsPerSecond},newRate=null";
+                    break;
+                default:
+                    throw new DashboardNotFoundException($"unknown op: {op}");
+            }
+        }
+        else
+        {
+            var value = op == "set" ? Value(form, setting == "limit" ? int.MaxValue : QueueSettingsManager.MaxWeight) : (int?)null;
+            var (write, msg) = (setting, op) switch
+            {
+                ("limit", "set") => (settings.SetConcurrencyOverrideAsync(queue, value, by, ct), DashboardText.NotifLimitSet(lang, value)),
+                ("limit", "unlimited") => (settings.SetConcurrencyOverrideAsync(queue, null, by, ct), DashboardText.NotifUnlimited(lang)),
+                ("limit", "pause") => (settings.SetConcurrencyOverrideAsync(queue, 0, by, ct), DashboardText.NotifPaused(lang)),
+                ("limit", "reset") => (settings.ResetConcurrencyOverrideAsync(queue, ct), DashboardText.NotifLimitFromCode(lang)),
+                ("weight", "set") => (settings.SetWeightOverrideAsync(queue, value, by, ct), DashboardText.NotifWeightSet(lang, value)),
+                ("weight", "none") => (settings.SetWeightOverrideAsync(queue, null, by, ct), DashboardText.NotifNoWeight(lang)),
+                ("weight", "reset") => (settings.ResetWeightOverrideAsync(queue, ct), DashboardText.NotifWeightFromCode(lang)),
+                _ => throw new DashboardNotFoundException($"unknown op: {op}"),
+            };
+            await write;
+            message = msg;
+            details = setting == "limit"
+                ? $"queue={queue},oldLimit={previous?.EffectiveMaxConcurrency},newOp={op},newValue={value}"
+                : $"queue={queue},oldWeight={previous?.EffectiveWeight},newOp={op},newValue={value}";
+        }
+
         Log(logger, http, $"{setting} {op}", $"queue {queue}", message, details);
+        await DashboardActionLog.WriteAuditAsync(http, $"queue.{setting}_{op}", "queue", queue, details, ct);
         Notify(http, message);
         var lines = await OverviewEndpoints.QueueLinesAsync(store, settings, queue, ct);
         if (lines.Count == 0)
@@ -355,16 +560,22 @@ internal static class ActionEndpoints
         }, partial: true);
     }
 
-    private static IResult PostQueueCacheReset(HttpContext http, IQueueSettingsManager settings, ILogger logger)
+    private static async Task<IResult> PostQueueCacheResetAsync(HttpContext http, IQueueSettingsManager settings, ILogger logger)
     {
         settings.InvalidateCache();
         http.RequestServices.GetService<IQueueSettingsRefresher>()?.RefreshNow();
         var message = DashboardText.NotifCacheReset(Lang(http));
         Log(logger, http, "reset", "queue settings cache", message);
+        await DashboardActionLog.WriteAuditAsync(http, "queue.cache_reset", "queue", null, message, http.RequestAborted);
         Notify(http, message);
         DashboardView.ApplySecurityHeaders(http);
         return Results.Content("", "text/html; charset=utf-8");
     }
+
+    private static double ParseRateLimit(IFormCollection form) =>
+        double.TryParse(form["value"], NumberStyles.Float, CultureInfo.InvariantCulture, out var rate) && rate > 0 && double.IsFinite(rate)
+            ? rate
+            : throw new DashboardBadRequestException("value must be a positive finite number");
 
     private static int Value(IFormCollection form, int max) =>
         int.TryParse(form["value"], NumberStyles.None, CultureInfo.InvariantCulture, out var value) && value >= 1 && value <= max
@@ -425,8 +636,10 @@ internal static class ActionEndpoints
 
     private static void CheckJobAction(string action)
     {
-        if (action is not ("cancel" or "trigger" or "requeue"))
+        if (action is not ("cancel" or "trigger" or "requeue" or "reschedule" or "delete"))
+        {
             throw new DashboardNotFoundException($"unknown action: {action}");
+        }
     }
 
     private static JobView ParseView(string? view) => view switch
@@ -454,20 +667,23 @@ internal static class ActionEndpoints
         var resolver = http.RequestServices?.GetService<PgBoltDashboardOptions>()?.OperatorNameResolver;
         var resolved = resolver?.Invoke(http);
         if (!string.IsNullOrWhiteSpace(resolved))
+        {
             return resolved;
+        }
         if (!string.IsNullOrWhiteSpace(http.User.Identity?.Name))
+        {
             return http.User.Identity!.Name!;
+        }
         foreach (var claimType in OperatorClaimTypes)
         {
             var value = http.User.FindFirst(claimType)?.Value;
             if (!string.IsNullOrWhiteSpace(value))
+            {
                 return value;
+            }
         }
         return "anonymous";
     }
-
-    private static readonly string[] OperatorClaimTypes =
-        ["preferred_username", "email", ClaimTypes.NameIdentifier, "sub"];
 
     private static string User(HttpContext http) => ResolveOperator(http);
 

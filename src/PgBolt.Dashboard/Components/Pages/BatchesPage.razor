@@ -19,7 +19,7 @@
             {
                 <tr>
                     <td><a href="batches/@b.Id">@b.Id</a>@if (b.CancelRequested) { <span class="muted"> @DashboardText.CancelRequested(lang)</span> }</td>
-                    <td><StateBadge Batch="b.State" /></td>
+                    <td><StateBadge Batch="b.State" Language="Context?.Language" /></td>
                     <td>@b.Succeeded / @b.Total</td>
                     <td>@b.Failed</td>
                     <td>@b.Cancelled</td>

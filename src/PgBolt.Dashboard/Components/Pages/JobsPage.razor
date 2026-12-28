@@ -75,6 +75,16 @@ else
                 <input type="hidden" name="to" value="@To">
                 <button type="submit">@DashboardText.RequeueMatching(lang)</button>
             </form>
+            @if (Kind == JobState.Failed)
+            {
+                <form class="pgbolt-bulk-filter" hx-post="actions/jobs/failed/purge" hx-target="#bulk-result" hx-swap="innerHTML" hx-confirm="@DashboardText.ConfirmPurgeFailed(lang)">
+                    <input type="hidden" name="queue" value="@Queue">
+                    <input type="hidden" name="type" value="@Type">
+                    <input type="hidden" name="from" value="@From">
+                    <input type="hidden" name="to" value="@To">
+                    <button type="submit" class="danger">@DashboardText.ActionPurgeFailed(lang)</button>
+                </form>
+            }
         }
         else if (canCancel)
         {

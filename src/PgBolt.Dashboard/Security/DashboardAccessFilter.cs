@@ -31,7 +31,7 @@ internal sealed class DashboardAccessFilter(PgBoltDashboardOptions options) : IE
             return await next(context);
 
         var dashboard = await DashboardContext.ResolveAsync(http, endpoint?.PolicyMask ?? DashboardCapabilities.All);
-        if (HttpMethods.IsPost(http.Request.Method))
+        if (DashboardAccess.IsMutatingMethod(http.Request.Method))
         {
             var (allowed, deniedMessage) = endpoint?.Capability switch
             {
@@ -46,6 +46,13 @@ internal sealed class DashboardAccessFilter(PgBoltDashboardOptions options) : IE
             if (!DashboardAccess.IsAllowedPost(http.Request))
             {
                 return await DashboardView.ErrorAsync(http, 403, DashboardText.CsrfError(options.Language));
+            }
+            var limiter = http.RequestServices.GetService<DashboardRateLimiter>();
+            if (limiter is not null && !limiter.TryAcquire(DashboardAccess.ClientKey(http), out var retryAfter))
+            {
+                http.Response.Headers.RetryAfter = retryAfter.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                return await DashboardView.ErrorAsync(http, StatusCodes.Status429TooManyRequests,
+                    DashboardText.RateLimitedError(options.Language, retryAfter));
             }
         }
         return await next(context);

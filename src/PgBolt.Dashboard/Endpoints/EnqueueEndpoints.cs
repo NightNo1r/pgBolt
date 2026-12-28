@@ -19,8 +19,11 @@ namespace PgBolt.Dashboard.Endpoints;
 [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
 public enum EnqueuePart
 {
+    /// <summary>Full enqueue page.</summary>
     Page,
+    /// <summary>Submission result fragment.</summary>
     Result,
+    /// <summary>Form or JSON editor body fragment.</summary>
     Body,
 }
 
@@ -122,6 +125,8 @@ internal static class EnqueueEndpoints
             return await RenderAsync(http, EnqueuePart.Result, type, fields, json, form, errors, status: 400);
         }
         ActionEndpoints.Log(logger, http, "enqueue", $"type {type.Name}", jobId is { } job ? $"{message} {job}" : message);
+        await DashboardActionLog.WriteAuditAsync(http, "job.enqueue", "type", type.Name,
+            jobId is { } createdId ? $"jobId={createdId},result={message}" : message, ct);
         return await RenderAsync(http, EnqueuePart.Result, type, fields, json, form, errors, message, jobId);
     }
 
@@ -180,7 +185,7 @@ internal static class EnqueueEndpoints
         return (parsed, jsonErrors);
     }
 
-    private static async Task<IFormCollection> ReadBoundedFormAsync(HttpContext http, int maxBytes, DashboardLanguage lang, CancellationToken ct)
+    internal static async Task<IFormCollection> ReadBoundedFormAsync(HttpContext http, int maxBytes, DashboardLanguage lang, CancellationToken ct)
     {
         if (http.Request.ContentLength > maxBytes)
             throw new DashboardBadRequestException(DashboardText.PayloadTooLarge(lang, maxBytes));

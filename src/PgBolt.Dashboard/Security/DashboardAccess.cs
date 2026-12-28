@@ -37,18 +37,49 @@ internal static class DashboardAccess
                && !headers.ContainsKey("X-Azure-ClientIP");
     }
 
-    /// <summary>CSRF check: requires HX-Request and Sec-Fetch-Site: same-origin. If Sec-Fetch-Site is absent, Origin must match the request scheme, host and port.</summary>
+    /// <summary>Checks whether the request carries cookies (used to decide CSRF enforcement on API routes).</summary>
+    public static bool HasCookie(HttpRequest request) =>
+        request.Headers.ContainsKey("Cookie") || request.Cookies.Count > 0;
+
+    /// <summary>CSRF check for browser htmx POST requests: requires HX-Request and same-origin check.</summary>
     public static bool IsAllowedPost(HttpRequest request)
     {
         if (request.Headers["HX-Request"] != "true")
+        {
             return false;
+        }
+        return IsSameOrigin(request);
+    }
+
+    /// <summary>Checks Sec-Fetch-Site: same-origin, or matches Origin scheme, host, and port when Sec-Fetch-Site is absent.</summary>
+    public static bool IsSameOrigin(HttpRequest request)
+    {
         if (request.Headers.TryGetValue("Sec-Fetch-Site", out var site))
+        {
             return site == "same-origin";
+        }
         if (!Uri.TryCreate(request.Headers.Origin.ToString(), UriKind.Absolute, out var origin))
+        {
             return false;
+        }
         var https = string.Equals(request.Scheme, "https", StringComparison.OrdinalIgnoreCase);
         return string.Equals(origin.Scheme, request.Scheme, StringComparison.OrdinalIgnoreCase)
                && string.Equals(origin.Host, request.Host.Host, StringComparison.OrdinalIgnoreCase)
                && origin.Port == (request.Host.Port ?? (https ? 443 : 80));
+    }
+
+    /// <summary>Checks whether an HTTP method mutates state (POST, PUT, or DELETE).</summary>
+    public static bool IsMutatingMethod(string method) =>
+        HttpMethods.IsPost(method) || HttpMethods.IsPut(method) || HttpMethods.IsDelete(method);
+
+    /// <summary>Extracts a normalized client IP key for rate limiting.</summary>
+    public static string ClientKey(HttpContext http)
+    {
+        var ip = http.Connection.RemoteIpAddress;
+        if (ip is null)
+        {
+            return "unknown";
+        }
+        return (ip.IsIPv4MappedToIPv6 ? ip.MapToIPv4() : ip).ToString();
     }
 }

@@ -4,7 +4,15 @@ namespace PgBolt.Dashboard.Views;
 
 /// <summary>Internal dashboard freshness state of a statistics snapshot (§6.4).</summary>
 [EditorBrowsable(EditorBrowsableState.Never)]
-public enum StatsFreshnessKind { Fresh, NotRunning, Failing }
+public enum StatsFreshnessKind
+{
+    /// <summary>Statistics snapshot is up to date.</summary>
+    Fresh,
+    /// <summary>No process appears to be running the statistics maintenance task.</summary>
+    NotRunning,
+    /// <summary>The most recent statistics snapshot pass failed with an error.</summary>
+    Failing,
+}
 
 /// <summary>Internal dashboard snapshot freshness and the error from the latest pass.</summary>
 [EditorBrowsable(EditorBrowsableState.Never)]

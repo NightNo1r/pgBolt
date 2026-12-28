@@ -22,7 +22,35 @@
         }
         @if (!string.IsNullOrEmpty(Job.CancelReason))
         {
-            <dt>@DashboardText.CancelReasonLabel(lang)</dt><dd>@Job.CancelReason</dd>
+            <dt>@DashboardText.CancelReasonLabel(lang)</dt>
+            <dd>
+                @if (Context.HideExceptionStackTraces)
+                {
+                    <span class="muted">@DashboardText.Redacted(lang)</span>
+                }
+                else
+                {
+                    @FormatException(Job.Name, Job.CancelReason, Context)
+                }
+            </dd>
+        }
+        @if (Job.Progress is { } progress)
+        {
+            <dt>@DashboardText.ProgressHeader(lang)</dt>
+            <dd>
+                <progress value="@progress" max="100"></progress> @progress%
+                @if (!string.IsNullOrEmpty(Job.ProgressMessage))
+                {
+                    @if (Context.HideExceptionStackTraces)
+                    {
+                        <span class="muted"> @DashboardText.Redacted(lang)</span>
+                    }
+                    else
+                    {
+                        <span> — @FormatException(Job.Name, Job.ProgressMessage, Context)</span>
+                    }
+                }
+            </dd>
         }
         @if (Job.Headers is { Count: > 0 } headers)
         {

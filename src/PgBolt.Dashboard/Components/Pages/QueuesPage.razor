@@ -12,7 +12,7 @@
 <div class="pgbolt-table-wrap">
     <table>
         <thead>
-            <tr><th>@DashboardText.Queue(lang)</th><th>Scheduled</th><th>Enqueued</th><th>Processing</th><th>Awaiting</th><th>@DashboardText.ServersHeader(lang)</th><th>@DashboardText.Snapshot(lang)</th><th>@DashboardText.Limit(lang)</th><th>@DashboardText.Weight(lang)</th><th>@DashboardText.LagHeader(lang)</th>@if (Context.CanManageQueues) { <th></th> }</tr>
+            <tr><th>@DashboardText.Queue(lang)</th><th>Scheduled</th><th>Enqueued</th><th>Processing</th><th>Awaiting</th><th>@DashboardText.ServersHeader(lang)</th><th>@DashboardText.Snapshot(lang)</th><th>@DashboardText.Limit(lang)</th><th>@DashboardText.Weight(lang)</th><th>@DashboardText.RateLimitHeader(lang)</th><th>@DashboardText.LagHeader(lang)</th>@if (Context.CanManageQueues) { <th></th> }</tr>
         </thead>
         <tbody hx-get="queues/rows" hx-trigger="every @((long)Context.RefreshInterval.TotalMilliseconds)ms, pgbolt:refresh" hx-swap="innerHTML" hx-target="this" data-pgbolt-poll>
             <QueueRows Queues="Queues" Context="Context" />

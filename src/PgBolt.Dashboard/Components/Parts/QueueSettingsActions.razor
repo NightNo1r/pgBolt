@@ -3,6 +3,8 @@
     var escaped = Uri.EscapeDataString(Queue);
     var limitUrl = $"actions/queues/limit?queue={escaped}";
     var weightUrl = $"actions/queues/weight?queue={escaped}";
+    var pauseUrl = $"actions/queues/pause?queue={escaped}";
+    var rateUrl = $"actions/queues/rate-limit?queue={escaped}";
     var lang = Context?.Language ?? DashboardLanguage.English;
 }
 <form class="pgbolt-actions" hx-post="@limitUrl" hx-target="closest tr" hx-swap="outerHTML">
@@ -18,8 +20,24 @@
     <button type="button" hx-post="@weightUrl" hx-target="closest tr" hx-swap="outerHTML" name="op" value="none">@DashboardText.NoWeight(lang)</button>
     <button type="button" hx-post="@weightUrl" hx-target="closest tr" hx-swap="outerHTML" name="op" value="reset">@DashboardText.ResetToCode(lang)</button>
 </form>
+<form class="pgbolt-actions" hx-post="@pauseUrl" hx-target="closest tr" hx-swap="outerHTML">
+    @if (Paused)
+    {
+        <button type="button" hx-post="@pauseUrl" hx-target="closest tr" hx-swap="outerHTML" name="op" value="resume" hx-confirm="@DashboardText.ConfirmQueueResume(lang, Queue)">@DashboardText.ResumeQueueButton(lang)</button>
+    }
+    else
+    {
+        <button type="button" hx-post="@pauseUrl" hx-target="closest tr" hx-swap="outerHTML" name="op" value="pause" hx-confirm="@DashboardText.ConfirmQueuePause(lang, Queue)">@DashboardText.PauseButton(lang)</button>
+    }
+</form>
+<form class="pgbolt-actions" hx-post="@rateUrl" hx-target="closest tr" hx-swap="outerHTML">
+    <input type="number" name="value" min="0.01" step="any" placeholder="@DashboardText.RateLimitLower(lang)" aria-label="@DashboardText.RateLimitLower(lang)">
+    <button type="submit" name="op" value="set">@DashboardText.SetRateLimit(lang)</button>
+    <button type="button" hx-post="@rateUrl" hx-target="closest tr" hx-swap="outerHTML" name="op" value="clear">@DashboardText.ClearRateLimit(lang)</button>
+</form>
 
 @code {
     [Parameter] public string Queue { get; set; } = "";
+    [Parameter] public bool Paused { get; set; }
     [Parameter] public DashboardContext? Context { get; set; }
 }

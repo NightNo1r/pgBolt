@@ -16,8 +16,13 @@ public sealed record DashboardContext(string BasePath, bool CanAct, TimeSpan Ref
     Func<string, string, string>? ArgsRedactor = null,
     IReadOnlyList<IJobArgsRedactor>? Redactors = null)
 {
+    /// <summary>Whether the current operator can modify queue settings.</summary>
     public bool CanManageQueues => CanManageQueuesOverride ?? CanAct;
+
+    /// <summary>Whether the current operator can enqueue jobs from the UI.</summary>
     public bool CanEnqueue => CanEnqueueOverride ?? CanAct;
+
+    /// <summary>HTML language attribute (<c>en</c> or <c>ru</c>).</summary>
     public string Lang => Language == DashboardLanguage.English ? "en" : "ru";
 
     /// <summary>

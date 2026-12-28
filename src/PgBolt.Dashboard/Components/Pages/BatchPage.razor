@@ -2,7 +2,7 @@
     var lang = Context.Language;
 }
 <article class="pgbolt-card">
-    <h1>Batch @Batch.Id <StateBadge Batch="Batch.State" /></h1><BatchActions Batch="Batch" Context="Context" />
+    <h1>Batch @Batch.Id <StateBadge Batch="Batch.State" Language="Context.Language" /></h1><BatchActions Batch="Batch" Context="Context" />
     <dl class="pgbolt-props">
         <dt>@DashboardText.ProgressHeader(lang)</dt><dd>@Batch.Succeeded / @Batch.Total</dd>
         <dt>Failed</dt><dd>@Batch.Failed</dd>

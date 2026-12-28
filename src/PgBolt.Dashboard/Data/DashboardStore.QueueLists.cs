@@ -218,6 +218,11 @@ internal sealed partial class DashboardStore
     public Task<Page<JobListRow>> ListJobsAsync(JobState kind, string? queue, string? type, string? after, CancellationToken ct,
         string? q = null, DateTimeOffset? from = null, DateTimeOffset? to = null, int pageSize = PageSize)
     {
+        if (from is null && options.DefaultSearchWindowDays is { } windowDays
+            && kind is JobState.Succeeded or JobState.Failed or JobState.Cancelled)
+        {
+            from = time.GetUtcNow().AddDays(-windowDays);
+        }
         var hasSearch = q is not null || from is not null || to is not null;
         switch (kind)
         {

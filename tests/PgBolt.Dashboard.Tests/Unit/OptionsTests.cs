@@ -24,6 +24,9 @@ public sealed class OptionsTests
         ["MaxEnqueueBodyBytes negative"] = o => o.MaxEnqueueBodyBytes = -1,
         ["MaxConcurrentQueries zero"] = o => o.MaxConcurrentQueries = 0,
         ["MaxConcurrentQueries negative"] = o => o.MaxConcurrentQueries = -1,
+        ["MaxMutationsPerMinute negative"] = o => o.MaxMutationsPerMinute = -1,
+        ["DefaultSearchWindowDays zero"] = o => o.DefaultSearchWindowDays = 0,
+        ["DefaultSearchWindowDays negative"] = o => o.DefaultSearchWindowDays = -5,
     };
 
     public static TheoryData<string> InvalidCases => [.. Invalid.Keys];
@@ -53,6 +56,8 @@ public sealed class OptionsTests
         Assert.Null(o.ArgsRedactor);
         Assert.Equal(256 * 1024, o.MaxEnqueueBodyBytes);
         Assert.Equal(16, o.MaxConcurrentQueries);
+        Assert.Equal(120, o.MaxMutationsPerMinute);
+        Assert.Null(o.DefaultSearchWindowDays);
         Assert.Null(o.ReadDataSource);
     }
 

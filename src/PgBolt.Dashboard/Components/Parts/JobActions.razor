@@ -6,6 +6,11 @@
         @if (State == JobState.Scheduled)
         {
             <button type="button" hx-post="@Url("trigger")" hx-target="@target" hx-swap="outerHTML">@DashboardText.ActionTrigger(lang)</button>
+            if (View == "card")
+            {
+                <input type="text" name="runAt" placeholder="@DashboardText.ReschedulePlaceholder(lang)">
+                <button type="button" hx-post="@Url("reschedule")" hx-include="closest span" hx-target="@target" hx-swap="outerHTML">@DashboardText.ActionReschedule(lang)</button>
+            }
         }
         @if (State is JobState.Scheduled or JobState.Enqueued or JobState.Processing or JobState.Awaiting)
         {
@@ -22,6 +27,10 @@
         @if (State is JobState.Failed or JobState.Cancelled)
         {
             <button type="button" hx-post="@Url("requeue")" hx-target="@target" hx-swap="outerHTML">@DashboardText.ActionRequeue(lang)</button>
+        }
+        @if (State is JobState.Succeeded or JobState.Failed or JobState.Cancelled)
+        {
+            <button type="button" class="danger" hx-post="@Url("delete")" hx-target="@target" hx-swap="outerHTML" hx-confirm="@DashboardText.ConfirmJobDelete(lang)">@DashboardText.ActionDelete(lang)</button>
         }
     </span>
 }

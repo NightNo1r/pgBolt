@@ -76,6 +76,11 @@ internal sealed partial class DashboardStore
         WHERE j.recurring_id = @id {after} ORDER BY j.id DESC LIMIT @limit
         """;
 
+    private const string RecurringRunsSinceTemplate = $$"""
+        SELECT {{RelatedJobColumns}} FROM {schema}.jobs j LEFT JOIN {schema}.queue q ON q.job_id = j.id
+        WHERE j.recurring_id = @id AND j.id >= @from_id {after} ORDER BY j.id DESC LIMIT @limit
+        """;
+
     private string WithAfter(string template, string after) => Render(template.Replace("{after}", after, StringComparison.Ordinal));
 
     private string BatchesPortion(string after) => Portion(BatchesKeysTemplate.Replace("{after}", after, StringComparison.Ordinal),
@@ -106,6 +111,8 @@ internal sealed partial class DashboardStore
     private string RecurringSearchAfterSql => field ??= WithAfter(RecurringSearchTemplate, "AND id > @after_text");
     private string RecurringRunsSql => field ??= WithAfter(RecurringRunsTemplate, "");
     private string RecurringRunsAfterSql => field ??= WithAfter(RecurringRunsTemplate, "AND j.id < @after_id");
+    private string RecurringRunsSinceSql => field ??= WithAfter(RecurringRunsSinceTemplate, "");
+    private string RecurringRunsSinceAfterSql => field ??= WithAfter(RecurringRunsSinceTemplate, "AND j.id < @after_id");
 
     /// <summary>Continuation jobs (§6.2): codes 1, 2, 6, 7 for job parents and 3, 4, 8, 9 for batch parents (excludes batch continuation members code 5).</summary>
     public Task<Page<RelatedJobRow>> ListContinuationsAsync(Guid parentId, bool batchParent, DateTimeOffset parentCreatedAt, string? after,
@@ -204,9 +211,20 @@ internal sealed partial class DashboardStore
         r.GetNullableValue<DateTime>(6), r.GetNullableValue<DateTime>(7), r.GetNullableValue<Guid>(8), r.GetNullable<string>(9));
 
     /// <summary>Recurring job run history ordered by id DESC with derived state.</summary>
-    public Task<Page<RelatedJobRow>> ListRecurringRunsAsync(string recurringId, string? after, CancellationToken ct) =>
-        KeysetAsync(RecurringRunsSql, RecurringRunsAfterSql, after, CursorShape.Id, ps => P.Add(ps, "id", recurringId),
+    public Task<Page<RelatedJobRow>> ListRecurringRunsAsync(string recurringId, string? after, CancellationToken ct)
+    {
+        if (options.DefaultSearchWindowDays is { } windowDays)
+        {
+            var fromId = UuidV7.LowerBound(time.GetUtcNow().AddDays(-windowDays).AddDays(-1));
+            return KeysetAsync(RecurringRunsSinceSql, RecurringRunsSinceAfterSql, after, CursorShape.Id, ps =>
+            {
+                P.Add(ps, "id", recurringId);
+                P.Add(ps, "from_id", fromId);
+            }, ReadRelatedJobRow, static r => new ListKey(r.Id), ct);
+        }
+        return KeysetAsync(RecurringRunsSql, RecurringRunsAfterSql, after, CursorShape.Id, ps => P.Add(ps, "id", recurringId),
             ReadRelatedJobRow, static r => new ListKey(r.Id), ct);
+    }
 
     /// <summary>UUIDv7 lower bound one day before creation to allow for client clock skew (§6.2).</summary>
     private static Guid LowerBound(DateTimeOffset createdAt) => UuidV7.LowerBound(createdAt.AddDays(-1));

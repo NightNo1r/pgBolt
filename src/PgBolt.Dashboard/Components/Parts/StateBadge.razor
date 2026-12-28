@@ -12,6 +12,7 @@
     [Parameter] public Enum? State { get; set; }
     [Parameter] public JobState? Job { get; set; }
     [Parameter] public BatchState? Batch { get; set; }
+    [Parameter] public DashboardLanguage? Language { get; set; }
 
     private static (string Css, string Label) Describe(JobState state) => state switch
     {
@@ -25,13 +26,14 @@
         _ => ("", state.ToString()),
     };
 
-    private static (string Css, string Label) Describe(BatchState state) => state switch
+    private (string Css, string Label) Describe(BatchState state) => state switch
     {
         BatchState.Active => ("active", "Active"),
         BatchState.Awaiting => ("awaiting", "Awaiting"),
         BatchState.Succeeded => ("succeeded", "Succeeded"),
         BatchState.Failed => ("failed", "Failed"),
         BatchState.Cancelled => ("cancelled", "Cancelled"),
+        BatchState.Building => ("building", DashboardText.BatchBuilding(Language ?? DashboardLanguage.English)),
         _ => ("", state.ToString()),
     };
 }

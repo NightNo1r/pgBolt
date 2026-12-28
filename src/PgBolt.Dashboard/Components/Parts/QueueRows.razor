@@ -18,14 +18,14 @@
             @if (s?.EffectiveMaxConcurrency is { } limit)
             {
                 @($"{line.Leased ?? 0} / {limit}")
-                @if (s.Paused)
-                {
-                    <span class="pgbolt-state">@DashboardText.PauseTitle(lang)</span>
-                }
             }
             else
             {
                 @("—")
+            }
+            @if (s?.Paused == true)
+            {
+                <span class="pgbolt-state">@DashboardText.PauseTitle(lang)</span>
             }
             @Origin(lang, s?.OverrideConcurrencySet ?? false, s?.EffectiveMaxConcurrency is not null, s?.OverrideConcurrencyUpdatedBy,
                 s?.OverrideConcurrencyUpdatedAt)
@@ -34,16 +34,19 @@
             @(s?.EffectiveWeight?.ToString(CultureInfo.InvariantCulture) ?? "—")
             @Origin(lang, s?.OverrideWeightSet ?? false, s?.EffectiveWeight is not null, s?.OverrideWeightUpdatedBy, s?.OverrideWeightUpdatedAt)
         </td>
+        <td>
+            @(s?.ClusterMaxJobsPerSecond is { } rate ? string.Create(CultureInfo.InvariantCulture, $"{rate:0.##}/s") : "—")
+        </td>
         <td>@FormatLag(q.OldestReadySeconds)</td>
         @if (Context.CanManageQueues)
         {
-            <td><QueueSettingsActions Queue="@q.Name" Context="Context" /></td>
+            <td><QueueSettingsActions Queue="@q.Name" Paused="@(s?.ExplicitlyPaused ?? false)" Context="Context" /></td>
         }
     </tr>
 }
 @if (Queues.Count == 0)
 {
-    <tr><td colspan="@(Context.CanManageQueues ? 11 : 10)" class="muted">@DashboardText.NoQueues(lang)</td></tr>
+    <tr><td colspan="@(Context.CanManageQueues ? 12 : 11)" class="muted">@DashboardText.NoQueues(lang)</td></tr>
 }
 
 @code {

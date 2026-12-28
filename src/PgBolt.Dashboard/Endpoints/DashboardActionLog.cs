@@ -1,9 +1,13 @@
 using System.Collections;
+using System.Diagnostics;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using PgBolt.Postgres.Storage;
 
 namespace PgBolt.Dashboard.Endpoints;
 
-/// <summary>Structured audit logging for dashboard actions.</summary>
+/// <summary>Structured audit logging and best-effort persistence for dashboard actions.</summary>
 internal static partial class DashboardActionLog
 {
     private static readonly EventId ActionEventId = new(7100, nameof(DashboardActionPerformed));
@@ -22,6 +26,35 @@ internal static partial class DashboardActionLog
             return;
         var state = new ActionLogState(user, action, target, result, clientIp, traceId, details);
         logger.Log(LogLevel.Information, ActionEventId, state, exception: null, ActionLogState.Format);
+    }
+
+    /// <summary>
+    /// Persists an operator action into <c>audit_log</c> on a best-effort basis without ever failing the caller's action.
+    /// </summary>
+    internal static async Task WriteAuditAsync(
+        HttpContext http,
+        string action,
+        string targetType,
+        string? targetId,
+        string? details,
+        CancellationToken ct)
+    {
+        var store = http.RequestServices.GetService<PgBoltStore>();
+        if (store is null)
+        {
+            return;
+        }
+        try
+        {
+            var actor = ActionEndpoints.ResolveOperator(http);
+            var clientIp = http.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+            var traceId = Activity.Current?.TraceId.ToString() ?? http.TraceIdentifier;
+            await store.WriteAuditLogAsync(actor, action, targetType, targetId, clientIp, traceId, details, ct);
+        }
+        catch
+        {
+            // Best-effort audit persistence must never break the completed operator mutation.
+        }
     }
 
     private readonly struct ActionLogState(string user, string action, string target, string result,

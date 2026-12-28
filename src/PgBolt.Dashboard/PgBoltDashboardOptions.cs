@@ -6,7 +6,9 @@ namespace PgBolt.Dashboard;
 /// <summary>Dashboard interface language.</summary>
 public enum DashboardLanguage
 {
+    /// <summary>Russian interface language.</summary>
     Russian = 0,
+    /// <summary>English interface language.</summary>
     English = 1,
 }
 
@@ -61,6 +63,12 @@ public sealed class PgBoltDashboardOptions
     /// <summary>Maximum number of dashboard database queries executed concurrently (default 16).</summary>
     public int MaxConcurrentQueries { get; set; } = 16;
 
+    /// <summary>Maximum number of mutating requests per minute per client IP (default 120; set to 0 to disable).</summary>
+    public int MaxMutationsPerMinute { get; set; } = 120;
+
+    /// <summary>Optional default lookback window in days applied to terminal job lists and recurring run history when no start timestamp is supplied.</summary>
+    public int? DefaultSearchWindowDays { get; set; }
+
     /// <summary>Optional dedicated data source (for example a read replica) for dashboard reads. Defaults to the primary PgBolt data source.</summary>
     public NpgsqlDataSource? ReadDataSource { get; set; }
 
@@ -112,6 +120,14 @@ public sealed class PgBoltDashboardOptions
         if (MaxConcurrentQueries < 1)
         {
             throw new InvalidOperationException("PgBolt dashboard: MaxConcurrentQueries must be at least 1.");
+        }
+        if (MaxMutationsPerMinute < 0)
+        {
+            throw new InvalidOperationException("PgBolt dashboard: MaxMutationsPerMinute must be non-negative.");
+        }
+        if (DefaultSearchWindowDays is <= 0)
+        {
+            throw new InvalidOperationException("PgBolt dashboard: DefaultSearchWindowDays must be null or positive.");
         }
     }
 
