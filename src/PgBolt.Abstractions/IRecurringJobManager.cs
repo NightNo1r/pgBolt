@@ -34,4 +34,20 @@ public interface IRecurringJobManager
     /// InvalidOperationException identifies the schedule, the field, and how to fix it.
     /// </summary>
     ValueTask<RecurringJobInfo?> GetAsync(string id, CancellationToken ct = default);
+
+    /// <summary>Lists all recurring schedules.</summary>
+    ValueTask<IReadOnlyList<RecurringJobInfo>> ListAsync(CancellationToken ct = default) =>
+        throw new NotSupportedException();
+
+    /// <summary>Triggers a recurring schedule once with optional argument, queue, and priority overrides.</summary>
+    ValueTask<EnqueueResult?> TriggerAsync(string id, JsonElement? argsOverride, string? queueOverride = null, short? priorityOverride = null, CancellationToken ct = default) =>
+        TriggerAsync(id, ct);
+
+    /// <summary>Pauses a recurring schedule and records the actor.</summary>
+    ValueTask<bool> PauseAsync(string id, string? actor, CancellationToken ct = default) =>
+        PauseAsync(id, ct);
+
+    /// <summary>Resumes a recurring schedule and records the actor.</summary>
+    ValueTask<bool> ResumeAsync(string id, string? actor, CancellationToken ct = default) =>
+        ResumeAsync(id, ct);
 }

@@ -1,26 +1,57 @@
+using System.ComponentModel;
+using System.Diagnostics.CodeAnalysis;
 using System.Text.Json.Serialization.Metadata;
 
 namespace PgBolt;
 
 /// <summary>Metadata for a [Job] type, populated by generated code without reflection.</summary>
+[EditorBrowsable(EditorBrowsableState.Never)]
 public static class JobMetadata<TArgs>
 {
-    public static JobDescriptor? Descriptor { get; private set; }
-    public static JsonTypeInfo<TArgs>? TypeInfo { get; private set; }
+    private sealed record Entry(JobDescriptor Descriptor, JsonTypeInfo<TArgs>? TypeInfo);
+
+    private static volatile Entry? _entry;
+
+    public static JobDescriptor? Descriptor => _entry?.Descriptor;
+    public static JsonTypeInfo<TArgs>? TypeInfo => _entry?.TypeInfo;
+
+    public static bool TryGet([NotNullWhen(true)] out JobDescriptor? descriptor, out JsonTypeInfo<TArgs>? typeInfo)
+    {
+        if (_entry is { } entry)
+        {
+            descriptor = entry.Descriptor;
+            typeInfo = entry.TypeInfo;
+            return true;
+        }
+
+        descriptor = null;
+        typeInfo = null;
+        return false;
+    }
 
     internal static void Merge(JobDescriptor descriptor, JsonTypeInfo<TArgs>? typeInfo)
     {
-        if (Descriptor is null)
-            Descriptor = descriptor;
-        else if (!Descriptor.SameAs(descriptor))
-            throw new InvalidOperationException(
-                $"Conflicting [Job] metadata for {typeof(TArgs).FullName}: '{Descriptor}' vs '{descriptor}'.");
+        var current = _entry;
+        if (current is null)
+        {
+            _entry = new Entry(descriptor, typeInfo);
+            return;
+        }
 
-        if (typeInfo is not null && TypeInfo is null)
-            TypeInfo = typeInfo;
+        if (!current.Descriptor.SameAs(descriptor))
+        {
+            throw new InvalidOperationException(
+                $"Conflicting [Job] metadata for {typeof(TArgs).FullName}: '{current.Descriptor}' vs '{descriptor}'.");
+        }
+
+        if (typeInfo is not null && current.TypeInfo is null)
+        {
+            _entry = current with { TypeInfo = typeInfo };
+        }
     }
 }
 
+[EditorBrowsable(EditorBrowsableState.Never)]
 public static class JobMetadataRegistry
 {
     private static readonly Lock Gate = new();

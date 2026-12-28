@@ -23,4 +23,6 @@ public sealed record RecurringJobInfo(
     JobId? LastJobId,
     string? LastError,
     DateTimeOffset CreatedAt,
-    DateTimeOffset UpdatedAt);
+    DateTimeOffset UpdatedAt,
+    DateTimeOffset? PausedAt = null,
+    string? PausedBy = null);

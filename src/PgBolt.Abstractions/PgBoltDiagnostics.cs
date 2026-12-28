@@ -28,6 +28,18 @@ public static class PgBoltDiagnostics
         public const string ClusterQueueLimit = "pgbolt.cluster.queue.limit";
         public const string ClusterTableDeadTuples = "pgbolt.cluster.table.dead_tuples";
         public const string ClusterTableSize = "pgbolt.cluster.table.size";
+        public const string StorageRetries = "pgbolt.storage.retries";
+        public const string ClientErrors = "pgbolt.client.errors";
+        public const string ClientEnqueueDuration = "pgbolt.client.enqueue.duration";
+        public const string JobIgnoredCancellations = "pgbolt.job.ignored_cancellations";
+        public const string ResolverLag = "pgbolt.resolver.lag";
+        public const string RecurringEvents = "pgbolt.recurring.events";
+        public const string LeaseHeartbeatLost = "pgbolt.lease.heartbeat_lost";
+        public const string PartitionsHorizonDays = "pgbolt.partitions.horizon_days";
+        public const string PartitionsTodayMissing = "pgbolt.partitions.today_missing";
+        public const string RetentionAttachedPartitions = "pgbolt.retention.attached_partitions";
+        public const string RetentionPinnedPartitions = "pgbolt.retention.pinned_partitions";
+        public const string CompletionSinkPending = "pgbolt.completion_sink.pending";
     }
 
     /// <summary>Histogram bucket boundaries in seconds.</summary>

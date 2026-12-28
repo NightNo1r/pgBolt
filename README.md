@@ -29,6 +29,7 @@ PgBolt runs .NET 10 background jobs on PostgreSQL. An API can save an order and 
 | Executes jobs | `PgBolt.Server` provides `AddPgBoltServer` and brings in `PgBolt.Postgres`. |
 | Displays jobs in ASP.NET Core | Add `PgBolt.Dashboard` to the web application. |
 | Exports metrics and traces through OpenTelemetry | Add `PgBolt.OpenTelemetry` alongside your provider and exporter. |
+| Unit-tests producers without PostgreSQL | Add `PgBolt.Testing.Fakes` for in-memory test doubles. |
 
 For a worker that uses typed jobs, install these packages from NuGet:
 
@@ -149,9 +150,10 @@ var result = await client.EnqueueAsync(new ReportArgs(42), new EnqueueOptions
 });
 ```
 
-- **Deduplication.** `UniqueKey` is unique across active jobs in the schema, including other queues. A duplicate returns `result.Created == false`. If the original job has already finished, `Id` can be empty. Removing the queue row frees the key for reuse. The `pgbolt:` prefix is reserved.
+- **Deduplication.** `UniqueKey` is unique across active jobs in the schema, including other queues. A duplicate returns `result.Created == false`. Use `UniqueConflictPolicy` (`Skip` or `Replace`) to control conflicts with pending jobs, and `UniqueCooldown` to suppress re-enqueues after completion. If the original job has already finished, `Id` can be empty. Removing the queue row frees the key for reuse. The `pgbolt:` prefix is reserved.
+- **Metadata headers and enqueue filters.** Pass custom metadata via `EnqueueOptions.Headers` (exposed in handlers as `JobContext.Headers`, alongside `JobContext.Queue`). Register `IEnqueueFilter` implementations to inspect or modify options and headers before persistence.
 - **Bulk enqueue.** `EnqueueManyAsync` takes a list of arguments of the same type and returns one result per item. Supply a `uniqueKeySelector` for per-item keys. Use bulk enqueue for independent jobs that are ready to run together.
-- **Managing a job by ID.** `GetAsync(id)` returns the job state or `null`. Use `TriggerAsync(id)` to bring forward a delayed job and `RequeueAsync(id)` to requeue a `Failed` or `Cancelled` job. [Client contract](src/PgBolt.Abstractions/IJobClient.cs)
+- **Managing jobs and DLQ.** `GetAsync(id)` returns the job state or `null`. Use `TriggerAsync(id)` to bring forward a delayed job, `RequeueAsync(id)` to requeue a `Failed` or `Cancelled` job, `ListFailedAsync(filter)` to inspect the dead-letter queue, and `RequeueManyAsync(filter)` for bulk requeues. [Client contract](src/PgBolt.Abstractions/IJobClient.cs)
 
 **Enqueue a job alongside application data.** Open a `ReadCommitted` Npgsql transaction in the same database. Run the application SQL and pass the transaction to the client before committing. A rollback discards both writes. A worker can see the job only after commit. Here, `connection` is an open Npgsql connection.
 
@@ -175,7 +177,7 @@ PgBolt provides **at-least-once execution**. A worker leases a job and renews th
 | A caller invokes `CancelAsync` | A pending job can be cancelled immediately. A running job returns `CancellationRequested`. The handler receives the request through its `CancellationToken`. Pass the token to queries and long-running operations. |
 | A job needs a timeout | Set `TimeoutSeconds` on `[Job]` or set the server’s `DefaultJobTimeout`. The handler must observe cancellation. |
 
-Set `MaxAttempts` and `RetryDelaysSeconds` on the contract, override `MaxAttempts` and `RetryDelays` when enqueuing, or configure the server’s `RetryPolicy`. `JobContext` exposes the attempt number, job ID and logger. [Job attribute](src/PgBolt.Abstractions/JobAttribute.cs) · [Retry policy](src/PgBolt.Server/RetryPolicy.cs)
+Set `MaxAttempts` and `RetryDelaysSeconds` on the contract, override `MaxAttempts` and `RetryDelays` when enqueuing, or configure the server’s `RetryPolicy`. `JobContext` exposes the attempt number, job ID, queue, headers and logger. Use `[JobAlias("old.name")]` when renaming a job during rolling deployments, and implement `IJobArgsUpcaster` to migrate older JSON payloads before deserialization. [Job attribute](src/PgBolt.Abstractions/JobAttribute.cs) · [Retry policy](src/PgBolt.Server/RetryPolicy.cs)
 
 <a id="queues"></a>
 
@@ -196,7 +198,7 @@ builder.Services.AddPgBoltServer("background", server =>
 });
 ```
 
-`MaxConcurrency` limits a queue within one virtual server. `Weight` sets a weighted queue’s relative share of the common pool. Use `IQueueSettingsManager` to change the cluster limit and weight at runtime. A runtime limit of `0` pauses new dequeues while jobs already leased continue to run. Other processes pick up a newly introduced limit on their next settings refresh, within ten seconds by default. [Queue options](src/PgBolt.Server/QueueOptions.cs) · [Runtime settings](src/PgBolt.Abstractions/IQueueSettingsManager.cs)
+`MaxConcurrency` limits a queue within one virtual server. `Weight` sets a weighted queue’s relative share of the common pool. Per-queue rate limiting can cap dispatch throughput on busy queues. Use `IQueueSettingsManager` to change the cluster limit and weight at runtime. A runtime limit of `0` pauses new dequeues while jobs already leased continue to run. Other processes pick up a newly introduced limit on their next settings refresh, within ten seconds by default. [Queue options](src/PgBolt.Server/QueueOptions.cs) · [Runtime settings](src/PgBolt.Abstractions/IQueueSettingsManager.cs)
 
 <a id="cron"></a>
 
@@ -211,7 +213,7 @@ options.AddRecurring("weekday-report", "0 8 * * 1-5", new ReportArgs(42));
 
 Cron accepts five fields, or six including seconds. Schedules use UTC by default. For local time, set `RecurringJobOptions.TimeZone`. After downtime, `FireOnce` creates one job for missed occurrences. `CatchUp` replays occurrences within the configured window. The default `OverlapPolicy.Skip` skips an occurrence while the previous job is active.
 
-Use `IRecurringJobManager.AddOrUpdateAsync` for user-managed schedules. The manager can pause, resume and trigger a schedule manually. For code-defined schedules, the owning application controls the definition and parameters. At least one server must have `RunScheduler = true` to fire scheduled jobs (the default). [Scheduling API](src/PgBolt.Abstractions/IRecurringJobManager.cs) · [Time zones and policies](src/PgBolt.Abstractions/RecurringJobOptions.cs)
+Use `IRecurringJobManager.AddOrUpdateAsync` for user-managed schedules. The manager can list (`ListAsync`), pause, resume (recording the actor), and trigger a schedule manually with optional argument, queue, or priority overrides. For code-defined schedules, the owning application controls the definition and parameters. At least one server must have `RunScheduler = true` to fire scheduled jobs (the default). [Scheduling API](src/PgBolt.Abstractions/IRecurringJobManager.cs) · [Time zones and policies](src/PgBolt.Abstractions/RecurringJobOptions.cs)
 
 <a id="workflows"></a>
 
@@ -225,8 +227,8 @@ var next = first.ContinueWith(new ReportArgs(43));
 await next.SubmitAsync();
 ```
 
-- `OnSuccess` is the default. If the parent fails, the continuation waits for the parent to be requeued. Cancelling the parent cancels the dependent continuation. `OnAnyFinished` runs the continuation after any terminal outcome.
-- `Batch` groups jobs under a shared state and counters. `ContinueWithBatch` creates a group after the preceding step. For example, prepare files in parallel and then assemble them into an archive.
+- `OnSuccess` is the default. If the parent fails, the continuation waits for the parent to be requeued. Cancelling the parent cancels the dependent continuation. `OnAnyFinished`, `OnFailed`, and `OnCancelled` run continuations on the corresponding terminal outcomes.
+- `Batch` groups jobs under a shared state and counters. `ContinueWithBatch` creates a group after the preceding step. Use `ListBatchJobsAsync`, `AddToBatchAsync`, and `CancelBatchAsync(id, reason)` to inspect and manage existing batches. For example, prepare files in parallel and then assemble them into an archive.
 - A server with `RunMaintenance = true` processes continuations and batches. If all servers disable maintenance, completion signals accumulate and continuations stay pending. [Workflow contract](src/PgBolt.Abstractions/Workflow.cs) · [End-to-end batch example](tests/E2E/PgBolt.E2E.Tests/WorkflowEndToEndTests.cs)
 
 <a id="dashboard"></a>
@@ -241,9 +243,9 @@ var app = builder.Build();
 app.MapPgBoltDashboard().RequireAuthorization("PgBoltReaders");
 ```
 
-The dashboard displays queues, jobs, batches and schedules. To allow operator actions, enable writes and set a separate `ActionsPolicy`. When `ReadOnly` is off and `ActionsPolicy` is empty, anyone who can view the dashboard can perform actions. For remote access, apply a viewing policy to the route group. [Dashboard options](src/PgBolt.Dashboard/PgBoltDashboardOptions.cs)
+The dashboard displays queues, jobs, batches and schedules, with localization (i18n) and role-based access control (RBAC) support. Implement `IJobArgsRedactor` to redact sensitive arguments and exception text before displaying or exporting them. To allow operator actions, enable writes and set a separate `ActionsPolicy`. When `ReadOnly` is off and `ActionsPolicy` is empty, anyone who can view the dashboard can perform actions. For remote access, apply a viewing policy to the route group. [Dashboard options](src/PgBolt.Dashboard/PgBoltDashboardOptions.cs)
 
-PgBolt correlates enqueue and execution in a single trace. When using OpenTelemetry, add `AddPgBoltInstrumentation()` to the tracing and metrics builders. The [observability guide](docs/observability.md) covers exporters, PromQL queries and the difference between process and cluster metrics.
+Register health checks with `AddHealthChecks().AddPgBoltPostgres()` and `.AddPgBoltServer()` for Kubernetes readiness probes. PgBolt correlates enqueue and execution in a single trace. When using OpenTelemetry, add `AddPgBoltInstrumentation()` to the tracing and metrics builders (optionally setting `CardinalityLimit`). The [observability guide](docs/observability.md), [production guide](docs/production-guide.md), and [security policy](SECURITY.md) cover exporters, PromQL queries, operational defaults and hardening.
 
 <a id="operations"></a>
 

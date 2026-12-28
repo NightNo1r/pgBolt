@@ -9,10 +9,16 @@ public enum ContinuationCondition
     /// <summary>
     /// Runs after Succeeded. A Failed parent leaves the continuation waiting for a requeue. A Cancelled parent cancels the continuation.
     /// </summary>
-    OnSuccess,
+    OnSuccess = 0,
 
     /// <summary>Runs after any terminal outcome.</summary>
-    OnAnyFinished,
+    OnAnyFinished = 1,
+
+    /// <summary>Runs after the parent fails.</summary>
+    OnFailed = 2,
+
+    /// <summary>Runs after the parent is cancelled.</summary>
+    OnCancelled = 3,
 }
 
 public sealed record WorkflowOptions
@@ -25,6 +31,9 @@ public sealed record WorkflowOptions
     /// of the parent's batch also waits on the locked row (Part 5 §6.2, §6.5).
     /// </summary>
     public DbTransaction? Transaction { get; init; }
+
+    /// <summary>Optional execution timeout for the workflow graph or batch.</summary>
+    public TimeSpan? Timeout { get; init; }
 }
 
 /// <summary>EnqueueOptions for a workflow step, without Transaction (Part 5 §5.1). Defaults come from [Job] or job_types.</summary>
@@ -44,6 +53,9 @@ public sealed record StepOptions
 
     public int? MaxAttempts { get; init; }
     public IReadOnlyList<TimeSpan>? RetryDelays { get; init; }
+
+    /// <summary>Custom metadata headers attached to the step.</summary>
+    public IReadOnlyDictionary<string, string>? Headers { get; init; }
 }
 
 /// <summary>

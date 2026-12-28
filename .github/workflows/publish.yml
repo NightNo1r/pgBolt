@@ -34,7 +34,7 @@ jobs:
       - name: Pack libraries
         shell: bash
         run: |
-          for name in Abstractions Postgres Server Dashboard OpenTelemetry; do
+          for name in Abstractions Postgres Server Dashboard OpenTelemetry Testing.Fakes; do
             dotnet pack "src/PgBolt.$name/PgBolt.$name.csproj" -c Release \
               -p:Version="$PACKAGE_VERSION" -o artifacts/packages
           done
@@ -50,7 +50,7 @@ jobs:
         env:
           NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
         run: |
-          for name in Abstractions Postgres Server Dashboard OpenTelemetry; do
+          for name in Abstractions Postgres Server Dashboard OpenTelemetry Testing.Fakes; do
             dotnet nuget push "artifacts/packages/PgBolt.$name.$PACKAGE_VERSION.nupkg" \
               --source https://api.nuget.org/v3/index.json --api-key "$NUGET_API_KEY" --skip-duplicate
           done

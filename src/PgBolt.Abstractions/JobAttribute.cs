@@ -16,3 +16,10 @@ public sealed class JobAttribute(string name) : Attribute
     /// </summary>
     public int TimeoutSeconds { get; init; }
 }
+
+/// <summary>Historical job name alias for safe renaming during rolling deployments.</summary>
+[AttributeUsage(AttributeTargets.Class | AttributeTargets.Struct, AllowMultiple = true, Inherited = false)]
+public sealed class JobAliasAttribute(string name) : Attribute
+{
+    public string Name { get; } = name;
+}

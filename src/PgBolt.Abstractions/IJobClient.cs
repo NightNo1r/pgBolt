@@ -37,4 +37,24 @@ public interface IJobClient
 
     /// <summary>Returns the batch record. Its nonnegative counters can temporarily undercount after a member is requeued (§6.6).</summary>
     ValueTask<BatchInfo?> GetBatchAsync(BatchId id, CancellationToken ct = default);
+
+    /// <summary>Cancels a batch with an optional reason.</summary>
+    ValueTask<BatchCancelResult> CancelBatchAsync(BatchId id, string? reason, CancellationToken ct = default) =>
+        CancelBatchAsync(id, ct);
+
+    /// <summary>Returns a page of failed jobs matching the filter.</summary>
+    ValueTask<IReadOnlyList<JobInfo>> ListFailedAsync(FailedJobFilter? filter = null, CancellationToken ct = default) =>
+        throw new NotSupportedException();
+
+    /// <summary>Bulk-requeues failed jobs matching the filter.</summary>
+    ValueTask<BulkRequeueResult> RequeueManyAsync(FailedJobFilter filter, CancellationToken ct = default) =>
+        throw new NotSupportedException();
+
+    /// <summary>Returns a page of jobs belonging to the specified batch.</summary>
+    ValueTask<IReadOnlyList<JobInfo>> ListBatchJobsAsync(BatchId id, int limit = 100, JobId? after = null, CancellationToken ct = default) =>
+        throw new NotSupportedException();
+
+    /// <summary>Adds a new job to an existing batch.</summary>
+    ValueTask<EnqueueResult> AddToBatchAsync<TArgs>(BatchId batchId, TArgs args, EnqueueOptions? options = null, CancellationToken ct = default) =>
+        throw new NotSupportedException();
 }

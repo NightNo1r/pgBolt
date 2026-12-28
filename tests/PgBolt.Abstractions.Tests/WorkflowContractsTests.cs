@@ -20,7 +20,8 @@ public sealed class WorkflowContractsTests
         Assert.Equal([0, 1, 2, 3, 4], Enum.GetValues<BatchState>().Select(s => (int)s));
         Assert.Equal([BatchState.Active, BatchState.Awaiting, BatchState.Succeeded, BatchState.Failed, BatchState.Cancelled],
             Enum.GetValues<BatchState>());
-        Assert.Equal([ContinuationCondition.OnSuccess, ContinuationCondition.OnAnyFinished], Enum.GetValues<ContinuationCondition>());
+        Assert.Equal([ContinuationCondition.OnSuccess, ContinuationCondition.OnAnyFinished, ContinuationCondition.OnFailed, ContinuationCondition.OnCancelled],
+            Enum.GetValues<ContinuationCondition>());
         Assert.Equal([BatchCancelResult.NotFound, BatchCancelResult.AlreadyFinished, BatchCancelResult.CancellationRequested],
             Enum.GetValues<BatchCancelResult>());
     }
