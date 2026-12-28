@@ -42,8 +42,8 @@ Separate process liveness from database/worker readiness so transient PostgreSQL
 
 ```csharp
 builder.Services.AddHealthChecks()
-    // Liveness: process responsiveness only (no DB dependency).
-    .AddCheck("self", () => HealthCheckResult.Healthy(), tags: ["live"])
+    // Liveness: in-process fatal worker/startup faults only (no transient DB dependency).
+    .AddPgBoltLivenessHealthCheck(tags: ["live"])
     // Readiness: PostgreSQL connectivity + schema initialization + worker health.
     .AddPgBoltHealthChecks(tags: ["ready"]);
 ```
@@ -120,7 +120,7 @@ With EF Core, retrieve the current `NpgsqlTransaction` via `dbContext.Database.C
 
 ## NativeAOT & `PgBolt.Dashboard`
 
-- `PgBolt.Abstractions`, `PgBolt.Postgres`, `PgBolt.Server`, `PgBolt.OpenTelemetry`, and `PgBolt.Testing.Fakes` set `IsAotCompatible = true` and carry the `aot` NuGet tag.
+- `PgBolt.Abstractions`, `PgBolt.Postgres`, `PgBolt.Server`, `PgBolt.OpenTelemetry`, `PgBolt.Testing.Fakes`, and `PgBolt.Cli` set `IsAotCompatible = true` and carry the `aot` NuGet tag.
 - `PgBolt.Dashboard` sets `IsAotCompatible = false` (Razor component reflection). If your worker services publish with NativeAOT, deploy `PgBolt.Dashboard` as a separate ASP.NET Core process sharing the same PostgreSQL database and schema.
 
 ## Reverse Proxy & `X-Forwarded-Prefix`

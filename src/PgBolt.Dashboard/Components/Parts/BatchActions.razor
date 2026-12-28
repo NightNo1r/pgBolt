@@ -1,4 +1,4 @@
-@if (Context.CanAct && Batch.State is (BatchState.Active or BatchState.Awaiting) && !Batch.CancellationRequested)
+@if (Context.CanAct && Batch.State is (BatchState.Active or BatchState.Awaiting or BatchState.Building) && !Batch.CancellationRequested)
 {
     <span class="pgbolt-actions">
         <button type="button" class="danger" hx-post="actions/batches/@Batch.Id/cancel" hx-target="closest article" hx-swap="outerHTML" hx-confirm="@DashboardText.ConfirmBatchCancel(Context.Language)">@DashboardText.ActionCancel(Context.Language)</button>

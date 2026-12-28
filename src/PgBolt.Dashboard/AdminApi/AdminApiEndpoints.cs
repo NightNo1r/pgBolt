@@ -369,9 +369,10 @@ internal static class AdminApiEndpoints
         var ct = http.RequestAborted;
         var req = await ReadJsonAsync(http, AdminApiJsonContext.Default.ApiFailedFilterRequest, ct);
         var limit = Math.Clamp(req?.Limit ?? DefaultPurgeLimit, 1, MaxFailedLimit);
-        var filter = new FailedJobFilter(req?.Queue, req?.Type, req?.From, req?.To, limit);
+        var filter = new FailedJobFilter(req?.Queue, req?.Type, req?.From, req?.To, limit,
+            BatchId: req?.BatchId is { } bid ? new BatchId(bid) : null);
         var result = await client.RequeueManyAsync(filter, ct);
-        var details = $"queue={req?.Queue},type={req?.Type},requeued={result.Requeued},skipped={result.Skipped}";
+        var details = $"queue={req?.Queue},type={req?.Type},batchId={req?.BatchId},requeued={result.Requeued},skipped={result.Skipped}";
         ActionEndpoints.Log(logger, http, "api requeue failed", "jobs Failed", details);
         await DashboardActionLog.WriteAuditAsync(http, "api.jobs.requeue_failed", "jobs", "Failed", details, ct);
         return AdminApiFilter.Json(new ApiActionResult(true, "requeued", Count: result.Requeued, Skipped: result.Skipped),
@@ -383,9 +384,10 @@ internal static class AdminApiEndpoints
         var ct = http.RequestAborted;
         var req = await ReadJsonAsync(http, AdminApiJsonContext.Default.ApiFailedFilterRequest, ct);
         var limit = Math.Clamp(req?.Limit ?? DefaultPurgeLimit, 1, MaxFailedLimit);
-        var filter = new FailedJobFilter(req?.Queue, req?.Type, req?.From, req?.To, limit);
+        var filter = new FailedJobFilter(req?.Queue, req?.Type, req?.From, req?.To, limit,
+            BatchId: req?.BatchId is { } bid ? new BatchId(bid) : null);
         var purged = await client.PurgeFailedAsync(filter, limit, ct);
-        var details = $"queue={req?.Queue},type={req?.Type},purged={purged}";
+        var details = $"queue={req?.Queue},type={req?.Type},batchId={req?.BatchId},purged={purged}";
         ActionEndpoints.Log(logger, http, "api purge failed", "jobs Failed", details);
         await DashboardActionLog.WriteAuditAsync(http, "api.jobs.purge_failed", "jobs", "Failed", details, ct);
         return AdminApiFilter.Json(new ApiActionResult(true, "purged", Count: purged),

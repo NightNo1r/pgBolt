@@ -39,7 +39,7 @@ jobs:
       - name: Pack libraries
         shell: bash
         run: |
-          for name in Abstractions Postgres Server Dashboard OpenTelemetry Testing.Fakes; do
+          for name in Abstractions Postgres Server Dashboard OpenTelemetry Testing.Fakes Cli; do
             dotnet pack "src/PgBolt.$name/PgBolt.$name.csproj" -c Release --no-build -o artifacts/packages
           done
 
@@ -76,11 +76,8 @@ jobs:
       - name: Publish NativeAOT smoke test
         shell: bash
         run: |
-          if [ -f tests/E2E/PgBolt.AotSmoke/PgBolt.AotSmoke.csproj ]; then
-            dotnet publish tests/E2E/PgBolt.AotSmoke/PgBolt.AotSmoke.csproj -c Release
-          else
-            echo "::warning::tests/E2E/PgBolt.AotSmoke/PgBolt.AotSmoke.csproj not found yet; skipping NativeAOT publish."
-          fi
+          dotnet publish tests/E2E/PgBolt.AotSmoke/PgBolt.AotSmoke.csproj -c Release -o artifacts/aot-smoke
+          ./artifacts/aot-smoke/PgBolt.AotSmoke --self-test
 
   load-smoke:
     if: github.event_name == 'workflow_dispatch' && inputs.run_load_smoke

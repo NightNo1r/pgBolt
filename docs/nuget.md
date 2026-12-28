@@ -11,7 +11,7 @@ PgBolt runs .NET 10 background jobs on PostgreSQL. Enqueue work in the same data
 | `PgBolt.OpenTelemetry` | Yes | OpenTelemetry trace source, meter, histogram views, and cardinality options |
 | `PgBolt.Testing.Fakes` | Yes | In-memory fakes and synchronous test harness for unit testing without PostgreSQL |
 
-The `PgBolt.Cli` (`dotnet-pgbolt`) tool supports offline schema migration inspection and execution alongside `PgBoltMigrations.GetScript(schema)`.
+The `PgBolt.Cli` .NET tool (`pgbolt` command) supports offline schema migration inspection and execution alongside `PgBoltMigrations.GetScript(schema)`.
 
 ## Quick start
 

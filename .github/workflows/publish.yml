@@ -40,14 +40,10 @@ jobs:
       - name: Pack libraries
         shell: bash
         run: |
-          for name in Abstractions Postgres Server Dashboard OpenTelemetry Testing.Fakes; do
+          for name in Abstractions Postgres Server Dashboard OpenTelemetry Testing.Fakes Cli; do
             dotnet pack "src/PgBolt.$name/PgBolt.$name.csproj" -c Release --no-build \
               -p:Version="$PACKAGE_VERSION" -o artifacts/packages
           done
-          if [ -f src/PgBolt.Cli/PgBolt.Cli.csproj ]; then
-            dotnet pack src/PgBolt.Cli/PgBolt.Cli.csproj -c Release --no-build \
-              -p:Version="$PACKAGE_VERSION" -o artifacts/packages
-          fi
 
       - name: Sign in to NuGet
         id: login
@@ -60,11 +56,7 @@ jobs:
         env:
           NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
         run: |
-          for name in Abstractions Postgres Server Dashboard OpenTelemetry Testing.Fakes; do
+          for name in Abstractions Postgres Server Dashboard OpenTelemetry Testing.Fakes Cli; do
             dotnet nuget push "artifacts/packages/PgBolt.$name.$PACKAGE_VERSION.nupkg" \
               --source https://api.nuget.org/v3/index.json --api-key "$NUGET_API_KEY" --skip-duplicate
           done
-          if [ -f "artifacts/packages/PgBolt.Cli.$PACKAGE_VERSION.nupkg" ]; then
-            dotnet nuget push "artifacts/packages/PgBolt.Cli.$PACKAGE_VERSION.nupkg" \
-              --source https://api.nuget.org/v3/index.json --api-key "$NUGET_API_KEY" --skip-duplicate
-          fi

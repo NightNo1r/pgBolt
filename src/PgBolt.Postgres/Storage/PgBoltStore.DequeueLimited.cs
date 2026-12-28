@@ -5,7 +5,7 @@ namespace PgBolt.Postgres.Storage;
 public sealed partial class PgBoltStore
 {
     // Транзакционный lock: снимается на коммите батча; сессионный остался бы на серверном соединении PgBouncer.
-    private const string QueueLockExpr = "pg_advisory_xact_lock(hashtextextended('pgbolt:{schema}:' || @queue, 0))";
+    private const string QueueLockExpr = "pg_advisory_xact_lock(hashtextextended('pgbolt:{schema}:' || @queue, 0)) AS queue_lock";
     private const string QueueLockTemplate = "SELECT " + QueueLockExpr;
 
     // Зависимости CTE гарантируют, что сервер снимет первую метку до захвата, а вторую после него.

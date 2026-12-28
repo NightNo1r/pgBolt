@@ -140,6 +140,7 @@ internal sealed record ApiFailedFilterRequest(
     string? Type,
     DateTimeOffset? From,
     DateTimeOffset? To,
-    int? Limit);
+    int? Limit,
+    Guid? BatchId = null);
 
 internal sealed record ApiActionResult(bool Ok, string Result, Guid? Id = null, int? Count = null, int? Skipped = null);

@@ -24,7 +24,7 @@ internal static class StatementClasses
         (Dequeue, "FROM c WHERE q.job_id = c.job_id"),
         (DequeueLimited, "AS room"),
         (ReadJobs, ".jobs AS leased_jobs WHERE id = ANY("),
-        (QueueLock, "pg_advisory_xact_lock(hashtextextended("),
+        (QueueLock, "AS queue_lock"),
         (Ack, "AS acked"),
         (Outcome, "AS signals FROM ev"),                      // повтор и окончательный отказ
         (Heartbeat, "AS server_present"),

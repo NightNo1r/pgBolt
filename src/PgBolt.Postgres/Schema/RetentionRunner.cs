@@ -710,6 +710,7 @@ internal sealed partial class RetentionRunner
     /// </summary>
     private static bool IsHoldTimeout(NpgsqlException e, NpgsqlConnection conn) =>
         e is PostgresException { SqlState: PostgresErrorCodes.QueryCanceled or IdleInTransactionTimeout }
+        || e.InnerException is TimeoutException
         || (conn.FullState & ConnectionState.Broken) != 0 || conn.FullState == ConnectionState.Closed;
 
     private enum LockedOutcome { Committed, RolledBack, LockTimeout, HoldTimeout }
