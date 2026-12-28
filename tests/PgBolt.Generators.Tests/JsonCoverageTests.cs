@@ -45,6 +45,22 @@ public sealed class JsonCoverageTests
         Diagnostic(Diagnostics.MissingJsonType).WithLocation(0).WithArguments("B", "AppJson"));
 
     [Fact]
+    public Task AddToBatch_BOLT001() => VerifyAsync(Head + """
+        public static class S
+        {
+            public static async Task Go(IJobClient c, BatchId batchId)
+            {
+                await {|#0:c.AddToBatchAsync(batchId, new B(1))|};
+                await c.AddToBatchAsync(batchId, new A(1));
+            }
+        }
+
+        [JsonSerializable(typeof(A))]
+        public abstract partial class AppJson : JsonSerializerContext { protected AppJson() : base(null) { } }
+        """,
+        Diagnostic(Diagnostics.MissingJsonType).WithLocation(0).WithArguments("B", "AppJson"));
+
+    [Fact]
     public Task Recurring_args_missing_in_context_BOLT001() => VerifyAsync(Head + """
         public static class S
         {

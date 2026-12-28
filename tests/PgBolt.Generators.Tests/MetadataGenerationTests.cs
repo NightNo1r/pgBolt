@@ -293,4 +293,63 @@ public sealed class MetadataGenerationTests
         Assert.Empty(GeneratorHarness.HintNames(driver));
         GeneratorHarness.AssertClean(output);
     }
+
+    [Fact]
+    public void AddToBatch_registers_metadata()
+    {
+        var contracts = GeneratorHarness.Library("""
+            namespace Contracts;
+
+            [PgBolt.Job("batch.item")] public sealed record BatchItemArgs(int Id);
+            [PgBolt.Job("batch.maybe")] public sealed record MaybeBatchArgs(int Id);
+            [PgBolt.Job("batch.unused")] public sealed record UnusedBatchArgs(int Id);
+            """, "Contracts");
+
+        var (driver, output) = GeneratorHarness.Run($$"""
+            using System.Threading.Tasks;
+            using Contracts;
+            using PgBolt;
+
+            [assembly: PgBoltJsonContext(typeof(AppJson))]
+
+            public static class Producer
+            {
+                public static async Task SendAsync(IJobClient client, IJobClient? maybe, BatchId batchId)
+                {
+                    await client.AddToBatchAsync(batchId, new BatchItemArgs(1));
+                    if (maybe?.AddToBatchAsync(batchId, new MaybeBatchArgs(2)) is { } pending)
+                    {
+                        await pending;
+                    }
+                }
+            }
+
+            [System.Text.Json.Serialization.JsonSerializable(typeof(BatchItemArgs))]
+            [System.Text.Json.Serialization.JsonSerializable(typeof(MaybeBatchArgs))]
+            {{HandWrittenContext}}
+            """, library: contracts);
+
+        var code = GeneratorHarness.Generated(driver, "PgBolt.Metadata.g.cs");
+        Assert.Contains("""global::PgBolt.JobMetadataRegistry.Register<global::Contracts.BatchItemArgs>(new global::PgBolt.JobDescriptor("batch.item", "default", 10, (short)0, null), (global::System.Text.Json.Serialization.Metadata.JsonTypeInfo<global::Contracts.BatchItemArgs>)global::AppJson.Default.GetTypeInfo(typeof(global::Contracts.BatchItemArgs))!);""", code);
+        Assert.Contains("""global::PgBolt.JobMetadataRegistry.Register<global::Contracts.MaybeBatchArgs>(new global::PgBolt.JobDescriptor("batch.maybe", "default", 10, (short)0, null), (global::System.Text.Json.Serialization.Metadata.JsonTypeInfo<global::Contracts.MaybeBatchArgs>)global::AppJson.Default.GetTypeInfo(typeof(global::Contracts.MaybeBatchArgs))!);""", code);
+        Assert.DoesNotContain("UnusedBatchArgs", code);
+        GeneratorHarness.AssertClean(output);
+    }
+
+    [Fact]
+    public void AddToBatch_generic_ignored()
+    {
+        var (driver, _) = GeneratorHarness.Run("""
+            using System.Threading.Tasks;
+            using PgBolt;
+
+            public static class Producer
+            {
+                public static async Task SendAsync<T>(IJobClient client, BatchId batchId, T args) =>
+                    await client.AddToBatchAsync(batchId, args);
+            }
+            """);
+
+        Assert.Empty(GeneratorHarness.HintNames(driver));
+    }
 }

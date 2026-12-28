@@ -3,7 +3,7 @@ using Microsoft.CodeAnalysis;
 
 namespace PgBolt.Generators
 {
-    /// <summary>Call sites requiring TArgs metadata: EnqueueAsync, EnqueueManyAsync, typed recurring calls (part 4) and typed workflow steps (part 5).</summary>
+    /// <summary>Call sites requiring TArgs metadata: EnqueueAsync, EnqueueManyAsync, AddToBatchAsync, typed recurring calls (part 4) and typed workflow steps (part 5).</summary>
     internal static class EnqueueCallModel
     {
         public static JobTypeModel? From(GeneratorSyntaxContext ctx, CancellationToken ct)
@@ -25,7 +25,7 @@ namespace PgBolt.Generators
             var compilation = ctx.SemanticModel.Compilation;
             var callSite = method.Name switch
             {
-                "EnqueueAsync" or "EnqueueManyAsync" =>
+                "EnqueueAsync" or "EnqueueManyAsync" or "AddToBatchAsync" =>
                     KnownNames.Implements(method.ContainingType, compilation.GetTypeByMetadataName(KnownNames.JobClientMetadata)),
                 "AddOrUpdateAsync" =>
                     KnownNames.Implements(method.ContainingType, compilation.GetTypeByMetadataName(KnownNames.RecurringManagerMetadata)),

@@ -71,14 +71,10 @@ namespace PgBolt.Generators
             sb.AppendLine("        public static void Register(global::PgBolt.IPgBoltJobsBuilder builder)");
             sb.AppendLine("        {");
             sb.AppendLine("            if (builder is null) throw new global::System.ArgumentNullException(nameof(builder));");
-            var seen = new HashSet<(string JobFqn, string ArgsTypeFqn)>();
+            // Executors are already deduplicated and sorted by (JobFqn, Args.TypeFqn) in JobGenerator.NormalizeExecutors.
             for (var i = 0; i < executors.Count; i++)
             {
                 var e = executors[i];
-                if (!seen.Add((e.JobFqn, e.Args.TypeFqn)))
-                {
-                    continue;
-                }
                 sb.Append("            builder.AddExecutor<")
                     .Append(e.Args.TypeFqn)
                     .Append(", ")

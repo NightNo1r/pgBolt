@@ -45,8 +45,8 @@ namespace PgBolt.Generators
             var calls = context.SyntaxProvider.CreateSyntaxProvider(
                     static (node, _) => node is InvocationExpressionSyntax
                     {
-                        Expression: MemberAccessExpressionSyntax { Name.Identifier.ValueText: "EnqueueAsync" or "EnqueueManyAsync" or "AddOrUpdateAsync" or "AddRecurring" or "Enqueue" or "ContinueWith" or "EnqueueMany" }
-                            or MemberBindingExpressionSyntax { Name.Identifier.ValueText: "EnqueueAsync" or "EnqueueManyAsync" or "AddOrUpdateAsync" or "AddRecurring" or "Enqueue" or "ContinueWith" or "EnqueueMany" },
+                        Expression: MemberAccessExpressionSyntax { Name.Identifier.ValueText: "EnqueueAsync" or "EnqueueManyAsync" or "AddToBatchAsync" or "AddOrUpdateAsync" or "AddRecurring" or "Enqueue" or "ContinueWith" or "EnqueueMany" }
+                            or MemberBindingExpressionSyntax { Name.Identifier.ValueText: "EnqueueAsync" or "EnqueueManyAsync" or "AddToBatchAsync" or "AddOrUpdateAsync" or "AddRecurring" or "Enqueue" or "ContinueWith" or "EnqueueMany" },
                     },
                     static (ctx, ct) => EnqueueCallModel.From(ctx, ct))
                 .Where(static m => m is not null)

@@ -25,7 +25,7 @@ namespace PgBolt.Generators
         public static readonly SymbolDisplayFormat Fq = SymbolDisplayFormat.FullyQualifiedFormat;
 
         public static bool IsClientMethod(IMethodSymbol method, INamedTypeSymbol client) =>
-            method.Name is "EnqueueAsync" or "EnqueueManyAsync"
+            method.Name is "EnqueueAsync" or "EnqueueManyAsync" or "AddToBatchAsync"
             && method.IsGenericMethod
             && Implements(method.ContainingType, client);
 
