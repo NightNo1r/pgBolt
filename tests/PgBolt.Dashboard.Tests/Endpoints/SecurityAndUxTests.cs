@@ -204,7 +204,11 @@ public sealed class SecurityAndUxTests(PostgresFixture pg)
         using (var enqueueAllowed = await host.PostAsync("/pgbolt/actions/types/enqueue?name=sec.job", [new("json", "{}")]))
             Assert.Equal(HttpStatusCode.OK, enqueueAllowed.StatusCode);
         using (var queueDenied = await host.PostAsync("/pgbolt/actions/queues/limit?queue=a", [new("op", "unlimited")]))
+        {
             Assert.Equal(HttpStatusCode.Forbidden, queueDenied.StatusCode);
+            var body = await queueDenied.Content.ReadAsStringAsync(Ct);
+            Assert.Contains("QueueSettingsPolicy", body, StringComparison.Ordinal);
+        }
     }
 
     [Fact]
@@ -262,11 +266,24 @@ public sealed class SecurityAndUxTests(PostgresFixture pg)
             var leased = await new JobSeeder(diDb, Core(diRedacted)).LeaseAsync();
             await Core(diRedacted).FailAsync(id, leased.LeaseId, Guid.CreateVersion7(), JobEventKind.Failed, "secret-msg", "secret-stack", Ct);
             var card = await (await diRedacted.GetAsync($"/pgbolt/jobs/{id}")).Content.ReadAsStringAsync(Ct);
+            var oracle = await (await diRedacted.GetAsync("/pgbolt/jobs/failed?q=secret-msg")).Content.ReadAsStringAsync(Ct);
             Assert.DoesNotContain("super-secret-value", card, StringComparison.Ordinal);
             Assert.Contains("[di-redacted-args]", card, StringComparison.Ordinal);
             Assert.DoesNotContain("secret-msg", card, StringComparison.Ordinal);
             Assert.DoesNotContain("secret-stack", card, StringComparison.Ordinal);
             Assert.Contains("[di-redacted-ex]", card, StringComparison.Ordinal);
+            Assert.DoesNotContain(id.ToString(), oracle, StringComparison.Ordinal);
+
+            await diDb.ExecAsync("""
+                INSERT INTO {schema}.maintenance_tasks (name, next_run_at, last_run_at, last_error)
+                VALUES ('stats', now() + interval '8 seconds', now(), 'secret-stats-error')
+                """);
+            var overview = await (await diRedacted.GetAsync("/pgbolt/")).Content.ReadAsStringAsync(Ct);
+            var servers = await (await diRedacted.GetAsync("/pgbolt/servers")).Content.ReadAsStringAsync(Ct);
+            Assert.DoesNotContain("secret-stats-error", overview, StringComparison.Ordinal);
+            Assert.Contains("[di-redacted-ex]", overview, StringComparison.Ordinal);
+            Assert.DoesNotContain("secret-stats-error", servers, StringComparison.Ordinal);
+            Assert.Contains("[di-redacted-ex]", servers, StringComparison.Ordinal);
         }
 
         await using (var nullRedactor = await DashboardHost.StartAsync(db, o => o.ArgsRedactor = (_, _) => null!))
@@ -407,6 +424,9 @@ public sealed class SecurityAndUxTests(PostgresFixture pg)
         using var guidResp = await noRedirectClient.GetAsync($"/pgbolt/jobs/enqueued?queue=default&q={order1}", Ct);
         Assert.Equal(HttpStatusCode.Redirect, guidResp.StatusCode);
         Assert.Equal($"/pgbolt/jobs/{order1}", guidResp.Headers.Location?.ToString());
+        Assert.Equal("DENY", guidResp.Headers.GetValues("X-Frame-Options").Single());
+        Assert.Equal("nosniff", guidResp.Headers.GetValues("X-Content-Type-Options").Single());
+        Assert.Equal("no-store", guidResp.Headers.CacheControl?.ToString());
 
         var byKey = await (await host.GetAsync("/pgbolt/jobs/enqueued?queue=default&q=order:")).Content.ReadAsStringAsync(Ct);
         Assert.Contains(order1.ToString(), byKey, StringComparison.Ordinal);
@@ -502,6 +522,39 @@ public sealed class SecurityAndUxTests(PostgresFixture pg)
         Assert.Equal(HttpStatusCode.OK, trig.StatusCode);
         using var payload = JsonDocument.Parse(trig.Headers.GetValues("HX-Trigger").Single());
         Assert.Equal("запущена", payload.RootElement.GetProperty("pgbolt:notify").GetString());
+
+        var batches = await (await host.GetAsync("/pgbolt/batches")).Content.ReadAsStringAsync(Ct);
+        var recurring = await (await host.GetAsync("/pgbolt/recurring")).Content.ReadAsStringAsync(Ct);
+        var servers = await (await host.GetAsync("/pgbolt/servers")).Content.ReadAsStringAsync(Ct);
+        var typesEmpty = await (await host.GetAsync("/pgbolt/types?q=nonexistent")).Content.ReadAsStringAsync(Ct);
+        Assert.Contains("<h1>Пакеты</h1>", batches, StringComparison.Ordinal);
+        Assert.Contains("<h1>Расписания</h1>", recurring, StringComparison.Ordinal);
+        Assert.Contains("серверов нет", servers, StringComparison.Ordinal);
+        Assert.Contains("типов задач нет", typesEmpty, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task MaxConcurrentQueries_returns_503_when_saturated()
+    {
+        await using var db = await TestDb.CreateAsync(pg, ConnectionMode.Direct);
+        await using var host = await DashboardHost.StartAsync(db, o => o.MaxConcurrentQueries = 1);
+        var store = host.Services.GetRequiredService<PgBolt.Dashboard.Data.DashboardStore>();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        store.OnStatement = async (_, _, _) =>
+        {
+            entered.TrySetResult();
+            await release.Task;
+        };
+
+        var first = host.GetAsync("/pgbolt/");
+        await entered.Task.WaitAsync(Ct);
+        using var second = await host.GetAsync("/pgbolt/");
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, second.StatusCode);
+
+        release.SetResult();
+        using var firstResp = await first;
+        Assert.Equal(HttpStatusCode.OK, firstResp.StatusCode);
     }
 
     private sealed class TestArgsRedactor : IJobArgsRedactor

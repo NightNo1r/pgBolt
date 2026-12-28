@@ -40,10 +40,25 @@ internal sealed partial class DashboardStore
         ORDER BY k.at DESC, k.job_id DESC LIMIT @need
         """;
 
+    private const string TerminalEventsSearchKeysTemplate = """
+        SELECT e.at, e.job_id, e.kind, e.message FROM {schema}.job_events e
+        WHERE e.kind {kinds}
+          AND (@from::timestamptz IS NULL OR e.at >= @from)
+          AND (@to::timestamptz IS NULL OR e.at <= @to)
+          {after}
+        ORDER BY e.at DESC, e.job_id DESC LIMIT {portion}
+        """;
+
     private const string SucceededSearchKeysTemplate = """
         SELECT j.id, j.type, j.queue, j.priority, j.attempt, j.max_attempts, j.created_at, j.started_at, j.server_id, j.finished_at, j.state, j.unique_key
-        FROM {schema}.jobs j {after} ORDER BY j.id DESC LIMIT {portion}
+        FROM {schema}.jobs j
+        WHERE (@from_id::uuid IS NULL OR j.id >= @from_id)
+          AND (@to_id::uuid IS NULL OR j.id <= @to_id)
+          {after}
+        ORDER BY j.id DESC LIMIT {portion}
         """;
+
+    private const string SucceededSearchAfter = "AND j.id < @after_id";
 
     private const string SucceededSearchMatches = """
         SELECT k.id, k.type, k.queue, k.priority, k.attempt, k.max_attempts, k.created_at, NULL::timestamptz, k.started_at, k.server_id,
@@ -66,9 +81,7 @@ internal sealed partial class DashboardStore
               AND (@queue::text IS NULL OR j.queue = @queue) AND (@type::text IS NULL OR j.type = @type)
             OFFSET 0
         ) j
-        WHERE (@from::timestamptz IS NULL OR k.at >= @from)
-          AND (@to::timestamptz IS NULL OR k.at <= @to)
-          AND (@q_prefix::text IS NULL OR j.unique_key LIKE @q_prefix ESCAPE '\' OR (@q_like::text IS NOT NULL AND k.message ILIKE @q_like ESCAPE '\'))
+        WHERE (@q_prefix::text IS NULL OR j.unique_key LIKE @q_prefix ESCAPE '\' OR (@q_like::text IS NOT NULL AND k.message ILIKE @q_like ESCAPE '\'))
         ORDER BY k.at DESC, k.job_id DESC LIMIT @need
         """;
 
@@ -86,7 +99,7 @@ internal sealed partial class DashboardStore
         morder: "m.o1 DESC, m.o2 DESC");
 
     private string TerminalEventsSearchPortion(bool failed, string after) => Portion(
-        TerminalEventsKeysTemplate.Replace("{kinds}", failed ? "IN (2, 3, 7)" : "= 4", StringComparison.Ordinal)
+        TerminalEventsSearchKeysTemplate.Replace("{kinds}", failed ? "IN (2, 3, 7)" : "= 4", StringComparison.Ordinal)
             .Replace("{after}", after, StringComparison.Ordinal),
         last: "at, job_id", desc: "at, job_id", m: TerminalEventsSearchTemplate.Replace("{state}", failed ? "3" : "4", StringComparison.Ordinal),
         morder: "m.o1 DESC, m.o2 DESC");
@@ -94,7 +107,7 @@ internal sealed partial class DashboardStore
     private string SucceededPortionSql => field ??= SucceededPortion("");
     private string SucceededAfterPortionSql => field ??= SucceededPortion(SucceededAfter);
     private string SucceededSearchPortionSql => field ??= SucceededSearchPortion("");
-    private string SucceededSearchAfterPortionSql => field ??= SucceededSearchPortion(SucceededAfter);
+    private string SucceededSearchAfterPortionSql => field ??= SucceededSearchPortion(SucceededSearchAfter);
     private string FailedPortionSql => field ??= TerminalEventsPortion(failed: true, "");
     private string FailedAfterPortionSql => field ??= TerminalEventsPortion(failed: true, TerminalEventsAfter);
     private string FailedSearchPortionSql => field ??= TerminalEventsSearchPortion(failed: true, "");

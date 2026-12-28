@@ -1,4 +1,5 @@
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using PgBolt;
 using PgBolt.Dashboard;
 using PgBolt.Dashboard.Data;
 using PgBolt.Dashboard.Endpoints;
@@ -24,8 +25,10 @@ public static class DashboardServiceCollectionExtensions
         services.AddSingleton(sp =>
         {
             var core = sp.GetRequiredService<PgBoltOptions>();
-            return new DashboardStore(sp.GetRequiredService<PgBoltDataSource>().Value, core.Schema, core.UsePreparedStatements, options,
-                sp.GetRequiredService<TimeProvider>());
+            var dataSource = options.ReadDataSource ?? sp.GetRequiredService<PgBoltDataSource>().Value;
+            var hasRedactors = sp.GetService<IJobArgsRedactor>() is not null;
+            return new DashboardStore(dataSource, core.Schema, core.UsePreparedStatements, options,
+                sp.GetRequiredService<TimeProvider>(), hasRedactors);
         });
         return services;
     }

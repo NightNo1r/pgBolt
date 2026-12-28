@@ -30,19 +30,23 @@ internal sealed class DashboardAccessFilter(PgBoltDashboardOptions options) : IE
         if (endpoint is { Asset: true })
             return await next(context);
 
-        var dashboard = await DashboardContext.ResolveAsync(http);
+        var dashboard = await DashboardContext.ResolveAsync(http, endpoint?.PolicyMask ?? DashboardCapabilities.All);
         if (HttpMethods.IsPost(http.Request.Method))
         {
-            var allowed = endpoint?.Capability switch
+            var (allowed, deniedMessage) = endpoint?.Capability switch
             {
-                DashboardCapability.QueueSettings => dashboard.CanManageQueues,
-                DashboardCapability.Enqueue => dashboard.CanEnqueue,
-                _ => dashboard.CanAct,
+                DashboardCapability.QueueSettings => (dashboard.CanManageQueues, DashboardText.QueueSettingsDisabled(options.Language)),
+                DashboardCapability.Enqueue => (dashboard.CanEnqueue, DashboardText.EnqueueDisabled(options.Language)),
+                _ => (dashboard.CanAct, DashboardText.ActionsDisabled(options.Language)),
             };
             if (!allowed)
-                return await DashboardView.ErrorAsync(http, 403, DashboardText.ActionsDisabled(options.Language));
+            {
+                return await DashboardView.ErrorAsync(http, 403, deniedMessage);
+            }
             if (!DashboardAccess.IsAllowedPost(http.Request))
+            {
                 return await DashboardView.ErrorAsync(http, 403, DashboardText.CsrfError(options.Language));
+            }
         }
         return await next(context);
     }

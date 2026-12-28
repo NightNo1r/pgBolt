@@ -9,9 +9,12 @@ internal static class DashboardText
     public static string NavOverview(DashboardLanguage l) => IsEn(l) ? "Overview" : "Обзор";
     public static string NavQueues(DashboardLanguage l) => IsEn(l) ? "Queues" : "Очереди";
     public static string NavJobs(DashboardLanguage l) => IsEn(l) ? "Jobs" : "Задачи";
+    public static string NavBatches(DashboardLanguage l) => IsEn(l) ? "Batches" : "Пакеты";
+    public static string NavRecurring(DashboardLanguage l) => IsEn(l) ? "Recurring" : "Расписания";
     public static string NavServers(DashboardLanguage l) => IsEn(l) ? "Servers" : "Серверы";
     public static string NavTypes(DashboardLanguage l) => IsEn(l) ? "Job types" : "Типы задач";
     public static string TitleJob(DashboardLanguage l) => IsEn(l) ? "Job" : "Задача";
+    public static string TitleBatch(DashboardLanguage l) => IsEn(l) ? "Batch" : "Пакет";
     public static string TitleRecurring(DashboardLanguage l) => IsEn(l) ? "Recurring job" : "Расписание";
     public static string TitleEnqueue(DashboardLanguage l, string name) => IsEn(l) ? $"Enqueue {name}" : $"Поставить {name}";
     public static string TitleError(DashboardLanguage l) => IsEn(l) ? "Error" : "Ошибка";
@@ -59,6 +62,7 @@ internal static class DashboardText
     public static string Snapshot(DashboardLanguage l) => IsEn(l) ? "Snapshot" : "Снимок";
     public static string Limit(DashboardLanguage l) => IsEn(l) ? "Limit" : "Лимит";
     public static string Weight(DashboardLanguage l) => IsEn(l) ? "Weight" : "Вес";
+    public static string LagHeader(DashboardLanguage l) => IsEn(l) ? "Lag" : "Задержка";
     public static string LimitLower(DashboardLanguage l) => IsEn(l) ? "limit" : "лимит";
     public static string WeightLower(DashboardLanguage l) => IsEn(l) ? "weight" : "вес";
     public static string SetLimit(DashboardLanguage l) => IsEn(l) ? "Set limit" : "Задать лимит";
@@ -126,6 +130,18 @@ internal static class DashboardText
     public static string ScheduleLabel(DashboardLanguage l) => IsEn(l) ? "Schedule" : "Расписание";
     public static string ParentLabel(DashboardLanguage l) => IsEn(l) ? "Parent" : "Родитель";
     public static string ConditionLabel(DashboardLanguage l) => IsEn(l) ? "Condition" : "Условие";
+    public static string UniqueKeyLabel(DashboardLanguage l) => IsEn(l) ? "Unique key" : "Уникальный ключ";
+    public static string HeadersLabel(DashboardLanguage l) => IsEn(l) ? "Headers" : "Заголовки";
+    public static string CancelReasonLabel(DashboardLanguage l) => IsEn(l) ? "Cancel reason" : "Причина отмены";
+    public static string CancelReasonPlaceholder(DashboardLanguage l) => IsEn(l) ? "reason (optional)" : "причина (необязательно)";
+    public static string? ContinuationLabel(DashboardLanguage l, short? code) => code switch
+    {
+        1 or 3 => IsEn(l) ? "OnSuccess" : "При успехе",
+        2 or 4 => IsEn(l) ? "OnAnyFinished" : "При любом завершении",
+        6 or 8 => IsEn(l) ? "OnFailed" : "При ошибке",
+        7 or 9 => IsEn(l) ? "OnCancelled" : "При отмене",
+        _ => null,
+    };
     public static string ArgumentsHeader(DashboardLanguage l) => IsEn(l) ? "Arguments" : "Аргументы";
     public static string EventsHeader(DashboardLanguage l) => IsEn(l) ? "Events" : "События";
     public static string NoEvents(DashboardLanguage l) => IsEn(l) ? "No events" : "событий нет";
@@ -181,6 +197,8 @@ internal static class DashboardText
     public static string FailedHour(DashboardLanguage l) => IsEn(l) ? "Failed (last hour)" : "Failed за час";
     public static string RetriedHour(DashboardLanguage l) => IsEn(l) ? "Retried (last hour)" : "Retried за час";
     public static string ServerNotResponding(DashboardLanguage l) => IsEn(l) ? "unresponsive" : "не отвечает";
+    public static string NoServers(DashboardLanguage l) => IsEn(l) ? "No servers" : "серверов нет";
+    public static string NoMaintenanceTasks(DashboardLanguage l) => IsEn(l) ? "No maintenance tasks" : "задач обслуживания нет";
     public static string MaintenanceTasksHeader(DashboardLanguage l) => IsEn(l) ? "Maintenance tasks" : "Задачи обслуживания";
     public static string TaskHeader(DashboardLanguage l) => IsEn(l) ? "Task" : "Задача";
     public static string RunningLower(DashboardLanguage l) => IsEn(l) ? "running" : "идёт";
@@ -190,6 +208,7 @@ internal static class DashboardText
     public static string PublishedByHeader(DashboardLanguage l) => IsEn(l) ? "Published by" : "Опубликовал";
     public static string LastSeenHeader(DashboardLanguage l) => IsEn(l) ? "Last seen" : "Виден";
     public static string EnqueueAction(DashboardLanguage l) => IsEn(l) ? "Enqueue" : "Поставить";
+    public static string NoJobTypes(DashboardLanguage l) => IsEn(l) ? "No job types" : "типов задач нет";
     public static string FormTab(DashboardLanguage l) => IsEn(l) ? "Form" : "Форма";
     public static string SchemaUnsupportedTitle(DashboardLanguage l) => IsEn(l)
         ? "The argument schema uses features outside the supported subset"
@@ -198,9 +217,15 @@ internal static class DashboardText
     public static string DelayLabel(DashboardLanguage l) => IsEn(l) ? "Delay (seconds)" : "Задержка, с";
     public static string RunAtLabel(DashboardLanguage l) => IsEn(l) ? "Run at" : "Время запуска";
     public static string MaxAttemptsLabel(DashboardLanguage l) => IsEn(l) ? "Max attempts" : "Попыток";
+    public static string UniqueConflictLabel(DashboardLanguage l) => IsEn(l) ? "Unique conflict" : "Конфликт unique_key";
+    public static string UniqueCooldownLabel(DashboardLanguage l) => IsEn(l) ? "Unique cooldown (seconds)" : "Cooldown unique_key, с";
+    public static string HeadersOptionLabel(DashboardLanguage l) => IsEn(l) ? "Headers (JSON)" : "Заголовки (JSON)";
     public static string ActionsDisabled(DashboardLanguage l) => IsEn(l)
         ? "Actions are unavailable in read-only mode or without ActionsPolicy permission"
         : "действия недоступны: режим только для чтения или нет прав ActionsPolicy";
+    public static string QueueSettingsDisabled(DashboardLanguage l) => IsEn(l)
+        ? "Queue settings are unavailable in read-only mode or without QueueSettingsPolicy permission"
+        : "настройки очередей недоступны: режим только для чтения или нет прав QueueSettingsPolicy";
     public static string EnqueueDisabled(DashboardLanguage l) => IsEn(l)
         ? "Actions are unavailable in read-only mode or without EnqueuePolicy permission"
         : "действия недоступны: режим только для чтения или нет прав EnqueuePolicy";
@@ -218,6 +243,9 @@ internal static class DashboardText
     public static string QueryTimeoutError(DashboardLanguage l) => IsEn(l)
         ? "Query exceeded QueryTimeout. Narrow the filter."
         : "запрос не уложился в QueryTimeout, сузьте фильтр";
+    public static string OverloadedError(DashboardLanguage l) => IsEn(l)
+        ? "Dashboard is busy (MaxConcurrentQueries reached). Retry shortly."
+        : "панель перегружена (достигнут лимит MaxConcurrentQueries), повторите позже";
     public static string InternalError(DashboardLanguage l, Exception e) => IsEn(l)
         ? $"internal error: {e.GetType().Name}"
         : $"внутренняя ошибка: {e.GetType().Name}";
@@ -282,4 +310,26 @@ internal static class DashboardText
     public static string OptDelayAndRunAtExclusive(DashboardLanguage l) => IsEn(l)
         ? "delay and runAt are mutually exclusive"
         : "задержка и время запуска взаимоисключимы";
+    public static string OptUniqueCooldownRange(DashboardLanguage l) => IsEn(l)
+        ? "expected an integer number of seconds ≥ 0"
+        : "ожидается целое число секунд ≥ 0";
+    public static string OptUniqueConflictInvalid(DashboardLanguage l) => IsEn(l)
+        ? "expected Skip or Replace"
+        : "ожидается Skip или Replace";
+    public static string OptHeadersInvalid(DashboardLanguage l) => IsEn(l)
+        ? "expected a JSON object with string values"
+        : "ожидается JSON-объект со строковыми значениями";
+    public static string ThroughputTitle(DashboardLanguage l, string utc, long ok, long fail, long retried) => IsEn(l)
+        ? $"{utc}: succeeded {ok}, failed {fail}, retried {retried}"
+        : $"{utc}: успешно {ok}, ошибок {fail}, повторов {retried}";
+    public static string ValExpectedObject(DashboardLanguage l) => IsEn(l) ? "expected an object" : "ожидается объект";
+    public static string ValRequired(DashboardLanguage l) => IsEn(l) ? "required field" : "обязательное поле";
+    public static string ValNotNull(DashboardLanguage l) => IsEn(l) ? "cannot be null" : "не может быть null";
+    public static string ValExpectedString(DashboardLanguage l) => IsEn(l) ? "expected a string" : "ожидается строка";
+    public static string ValExpectedIso(DashboardLanguage l) => IsEn(l) ? "expected an ISO 8601 timestamp" : "ожидается дата-время ISO 8601";
+    public static string ValExpectedUuid(DashboardLanguage l) => IsEn(l) ? "expected a UUID" : "ожидается UUID";
+    public static string ValExpectedInteger(DashboardLanguage l) => IsEn(l) ? "expected an integer" : "ожидается целое число";
+    public static string ValExpectedNumber(DashboardLanguage l) => IsEn(l) ? "expected a number" : "ожидается число";
+    public static string ValExpectedBool(DashboardLanguage l) => IsEn(l) ? "expected true or false" : "ожидается true или false";
+    public static string ValEnumInvalid(DashboardLanguage l) => IsEn(l) ? "value is not in the list" : "значение не из списка";
 }

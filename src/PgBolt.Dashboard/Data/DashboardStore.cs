@@ -1,6 +1,7 @@
 using System.Data;
 using System.Globalization;
 using Npgsql;
+using PgBolt.Dashboard.Endpoints;
 using PgBolt.Dashboard.Views;
 using PgBolt.Postgres;
 
@@ -12,38 +13,63 @@ namespace PgBolt.Dashboard.Data;
 /// file.
 /// </summary>
 internal sealed partial class DashboardStore(NpgsqlDataSource dataSource, string schema, bool usePreparedStatements,
-    PgBoltDashboardOptions options, TimeProvider time)
+    PgBoltDashboardOptions options, TimeProvider time, bool hasRedactors = false) : IDisposable
 {
     internal const int PageSize = 50;
 
     private readonly string _schema = SchemaName.Validate(schema);
     private readonly string _timeoutSql = string.Create(CultureInfo.InvariantCulture,
         $"SET LOCAL statement_timeout = {(long)Math.Ceiling(options.QueryTimeout.TotalMilliseconds)}");
+    private readonly SemaphoreSlim _queryGate = new(options.MaxConcurrentQueries, options.MaxConcurrentQueries);
 
     /// <summary>Test hook invoked before each statement with the SQL and parameter binding, so tests can EXPLAIN screen queries.</summary>
     internal Func<string, Action<NpgsqlParameterCollection>, CancellationToken, Task>? OnStatement { get; set; }
+
+    public void Dispose() => _queryGate.Dispose();
+
+    private async Task EnterQueryAsync(CancellationToken ct)
+    {
+        if (!await _queryGate.WaitAsync(0, ct))
+        {
+            throw new DashboardOverloadedException(DashboardText.OverloadedError(options.Language));
+        }
+    }
 
     private string Render(string template) => template.Replace("{schema}", _schema, StringComparison.Ordinal);
 
     internal async Task<T> ReadAsync<T>(string sql, Action<NpgsqlParameterCollection> bind,
         Func<NpgsqlDataReader, CancellationToken, Task<T>> read, CancellationToken ct)
     {
-        if (OnStatement is { } observe)
-            await observe(sql, bind, ct);
-        await using var conn = await dataSource.OpenConnectionAsync(ct);
-        await using var tx = await conn.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
-        await using var batch = new NpgsqlBatch(conn, tx)
+        await EnterQueryAsync(ct);
+        try
         {
-            BatchCommands = { new("SET TRANSACTION READ ONLY"), new(_timeoutSql), new(sql) },
-        };
-        bind(batch.BatchCommands[2].Parameters);
-        if (usePreparedStatements)
-            await batch.PrepareAsync(ct);
-        T result;
-        await using (var r = await batch.ExecuteReaderAsync(ct))
-            result = await read(r, ct);
-        await tx.CommitAsync(ct);
-        return result;
+            if (OnStatement is { } observe)
+            {
+                await observe(sql, bind, ct);
+            }
+            await using var conn = await dataSource.OpenConnectionAsync(ct);
+            await using var tx = await conn.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+            await using var batch = new NpgsqlBatch(conn, tx)
+            {
+                BatchCommands = { new("SET TRANSACTION READ ONLY"), new(_timeoutSql), new(sql) },
+            };
+            bind(batch.BatchCommands[2].Parameters);
+            if (usePreparedStatements)
+            {
+                await batch.PrepareAsync(ct);
+            }
+            T result;
+            await using (var r = await batch.ExecuteReaderAsync(ct))
+            {
+                result = await read(r, ct);
+            }
+            await tx.CommitAsync(ct);
+            return result;
+        }
+        finally
+        {
+            _queryGate.Release();
+        }
     }
 
     internal async Task<(T1, T2)> ReadBatch2Async<T1, T2>(
@@ -51,40 +77,58 @@ internal sealed partial class DashboardStore(NpgsqlDataSource dataSource, string
         string sql2, Action<NpgsqlParameterCollection> bind2, Func<NpgsqlDataReader, CancellationToken, Task<T2>> read2,
         CancellationToken ct)
     {
-        if (OnStatement is { } observe)
+        await EnterQueryAsync(ct);
+        try
         {
-            await observe(sql1, bind1, ct);
-            await observe(sql2, bind2, ct);
+            if (OnStatement is { } observe)
+            {
+                await observe(sql1, bind1, ct);
+                await observe(sql2, bind2, ct);
+            }
+            await using var conn = await dataSource.OpenConnectionAsync(ct);
+            await using var tx = await conn.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+            await using var batch = new NpgsqlBatch(conn, tx)
+            {
+                BatchCommands = { new("SET TRANSACTION READ ONLY"), new(_timeoutSql), new(sql1), new(sql2) },
+            };
+            bind1(batch.BatchCommands[2].Parameters);
+            bind2(batch.BatchCommands[3].Parameters);
+            if (usePreparedStatements)
+            {
+                await batch.PrepareAsync(ct);
+            }
+            T1 first;
+            T2 second;
+            await using (var r = await batch.ExecuteReaderAsync(ct))
+            {
+                first = await read1(r, ct);
+                await r.NextResultAsync(ct);
+                second = await read2(r, ct);
+            }
+            await tx.CommitAsync(ct);
+            return (first, second);
         }
-        await using var conn = await dataSource.OpenConnectionAsync(ct);
-        await using var tx = await conn.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
-        await using var batch = new NpgsqlBatch(conn, tx)
+        finally
         {
-            BatchCommands = { new("SET TRANSACTION READ ONLY"), new(_timeoutSql), new(sql1), new(sql2) },
-        };
-        bind1(batch.BatchCommands[2].Parameters);
-        bind2(batch.BatchCommands[3].Parameters);
-        if (usePreparedStatements)
-            await batch.PrepareAsync(ct);
-        T1 first;
-        T2 second;
-        await using (var r = await batch.ExecuteReaderAsync(ct))
-        {
-            first = await read1(r, ct);
-            await r.NextResultAsync(ct);
-            second = await read2(r, ct);
+            _queryGate.Release();
         }
-        await tx.CommitAsync(ct);
-        return (first, second);
     }
 
     internal async Task<T> InReadTransactionAsync<T>(Func<ReadSession, CancellationToken, Task<T>> work, CancellationToken ct)
     {
-        await using var conn = await dataSource.OpenConnectionAsync(ct);
-        await using var tx = await conn.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
-        var result = await work(new ReadSession(conn, tx, this, usePreparedStatements), ct);
-        await tx.CommitAsync(ct);
-        return result;
+        await EnterQueryAsync(ct);
+        try
+        {
+            await using var conn = await dataSource.OpenConnectionAsync(ct);
+            await using var tx = await conn.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+            var result = await work(new ReadSession(conn, tx, this, usePreparedStatements), ct);
+            await tx.CommitAsync(ct);
+            return result;
+        }
+        finally
+        {
+            _queryGate.Release();
+        }
     }
 
     internal sealed class ReadSession(NpgsqlConnection conn, NpgsqlTransaction tx, DashboardStore store, bool usePreparedStatements)

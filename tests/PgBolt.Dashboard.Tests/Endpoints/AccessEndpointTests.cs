@@ -184,6 +184,25 @@ public sealed class AccessEndpointTests(PostgresFixture pg)
     }
 
     [Fact]
+    public async Task Startup_reports_specific_unregistered_queue_settings_policy_option_name()
+    {
+        await using var db = await TestDb.CreateAsync(pg, ConnectionMode.Direct);
+        var logs = new ListLogger();
+
+        await using (await DashboardHost.StartAsync(db, o => o.QueueSettingsPolicy = "MissingQueue", b =>
+        {
+            b.Logging.AddProvider(logs);
+            TestAuthentication.Add(b.Services);
+        }))
+        {
+        }
+
+        var error = Assert.Single(logs.Entries, e => e.Level == LogLevel.Error);
+        Assert.Equal(7000, error.EventId.Id);
+        Assert.Contains("QueueSettingsPolicy 'MissingQueue'", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Unregistered_actions_policy_is_reported_once_for_several_groups()
     {
         await using var db = await TestDb.CreateAsync(pg, ConnectionMode.Direct);

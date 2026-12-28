@@ -3,6 +3,7 @@ using Npgsql;
 using NpgsqlTypes;
 using PgBolt.Dashboard.Endpoints;
 using PgBolt.Dashboard.Views;
+using PgBolt.Postgres;
 using PgBolt.Postgres.Storage;
 
 namespace PgBolt.Dashboard.Data;
@@ -69,7 +70,22 @@ internal sealed partial class DashboardStore
             WHERE j.id = q.job_id AND (@type::text IS NULL OR j.type = @type)
             OFFSET 0
         ) j
-        WHERE q.lease_owner IS NOT NULL AND (@queue::text IS NULL OR q.queue = @queue)
+        WHERE q.lease_owner IS NOT NULL
+          AND (@queue::text IS NULL OR q.queue = @queue)
+          AND (@after_at::timestamptz IS NULL OR (q.leased_at, q.job_id) > (@after_at, @after_id))
+        ORDER BY q.leased_at, q.job_id LIMIT @limit
+        """;
+
+    private const string ScheduledIdsTemplate = $$"""
+        SELECT q.job_id FROM {schema}.queue q WHERE {{ScheduledFilter}} ORDER BY q.run_at, q.job_id LIMIT @limit
+        """;
+
+    private const string EnqueuedIdsTemplate = $$"""
+        SELECT q.job_id FROM {schema}.queue q WHERE {{EnqueuedFilter}} ORDER BY q.priority DESC, q.run_at, q.job_id LIMIT @limit
+        """;
+
+    private const string AwaitingIdsTemplate = """
+        SELECT q.job_id FROM {schema}.queue q WHERE q.await_condition IS NOT NULL ORDER BY q.job_id DESC LIMIT @limit
         """;
 
     private const string AwaitingAfter = "AND q.job_id < @after_id";
@@ -109,12 +125,15 @@ internal sealed partial class DashboardStore
         SELECT {{QueueRowColumns}} FROM {schema}.queue q CROSS JOIN LATERAL (
             SELECT j.id, j.type, j.queue, j.priority, j.created_at FROM {schema}.jobs j
             WHERE j.id = q.job_id AND (@type::text IS NULL OR j.type = @type)
-              AND (@q_prefix::text IS NULL OR j.unique_key LIKE @q_prefix ESCAPE '\')
               AND (@from::timestamptz IS NULL OR j.created_at >= @from)
               AND (@to::timestamptz IS NULL OR j.created_at <= @to)
             OFFSET 0
         ) j
-        WHERE q.lease_owner IS NOT NULL AND (@queue::text IS NULL OR q.queue = @queue)
+        WHERE q.lease_owner IS NOT NULL
+          AND (@queue::text IS NULL OR q.queue = @queue)
+          AND (@q_prefix::text IS NULL OR q.unique_key LIKE @q_prefix ESCAPE '\')
+          AND (@after_at::timestamptz IS NULL OR (q.leased_at, q.job_id) > (@after_at, @after_id))
+        ORDER BY q.leased_at, q.job_id LIMIT @limit
         """;
 
     private const string QueueSearchPortionMatches = $$"""
@@ -122,12 +141,12 @@ internal sealed partial class DashboardStore
         FROM k q CROSS JOIN LATERAL (
             SELECT j.id, j.type, j.queue, j.priority, j.created_at FROM {schema}.jobs j
             WHERE j.id = q.job_id AND (@type::text IS NULL OR j.type = @type)
-              AND (@q_prefix::text IS NULL OR j.unique_key LIKE @q_prefix ESCAPE '\')
               AND (@from::timestamptz IS NULL OR j.created_at >= @from)
               AND (@to::timestamptz IS NULL OR j.created_at <= @to)
             OFFSET 0
         ) j
         WHERE (@queue::text IS NULL OR q.queue = @queue)
+          AND (@q_prefix::text IS NULL OR q.unique_key LIKE @q_prefix ESCAPE '\')
         ORDER BY {order} LIMIT @need
         """;
 
@@ -173,6 +192,9 @@ internal sealed partial class DashboardStore
     private string AwaitingAfterPortionSql => field ??= AwaitingPortion(AwaitingAfter);
     private string AwaitingSearchPortionSql => field ??= AwaitingSearchPortion("");
     private string AwaitingSearchAfterPortionSql => field ??= AwaitingSearchPortion(AwaitingAfter);
+    private string ScheduledIdsSql => field ??= Render(ScheduledIdsTemplate);
+    private string EnqueuedIdsSql => field ??= Render(EnqueuedIdsTemplate);
+    private string AwaitingIdsSql => field ??= Render(AwaitingIdsTemplate);
 
     /// <summary>Chunked query form over the queue table: keycols and order define match key and order.</summary>
     private string Portion(string keys, string last, string desc, string keycols, string order, string morder) => Portion(keys, last, desc,
@@ -201,46 +223,60 @@ internal sealed partial class DashboardStore
         {
             case JobState.Scheduled:
                 if (hasSearch)
+                {
                     return SearchPortionListAsync(ScheduledSearchPortionSql, ScheduledSearchAfterPortionSql, after, CursorShape.AtId,
-                        queue, type, q, from, to, includeLike: false, ScheduledKey, pageSize, ct);
+                        queue, type, q, from, to, includeLike: false, includeUuidBounds: false, ScheduledKey, pageSize, ct);
+                }
                 return queue is null && type is null
-                    ? KeysetAsync(ScheduledSql, ScheduledAfterSql, after, CursorShape.AtId, static _ => { }, ReadJobListRow, ScheduledKey, ct)
+                    ? KeysetAsync(ScheduledSql, ScheduledAfterSql, after, CursorShape.AtId, static _ => { }, ReadJobListRow, ScheduledKey, ct, pageSize)
                     : PortionListAsync(ScheduledPortionSql, ScheduledAfterPortionSql, after, CursorShape.AtId, queue, type, ScheduledKey, ct, pageSize);
             case JobState.Enqueued:
                 if (queue is null)
+                {
                     throw new DashboardBadRequestException("queue is required for Enqueued");
+                }
                 if (hasSearch)
+                {
                     return SearchPortionListAsync(EnqueuedSearchPortionSql, EnqueuedSearchAfterPortionSql, after, CursorShape.PriorityAtId,
-                        queue, type, q, from, to, includeLike: false, EnqueuedKey, pageSize, ct);
+                        queue, type, q, from, to, includeLike: false, includeUuidBounds: false, EnqueuedKey, pageSize, ct);
+                }
                 return type is null
                     ? KeysetAsync(EnqueuedSql, EnqueuedAfterSql, after, CursorShape.PriorityAtId, ps => P.Add(ps, "queue", queue),
-                        ReadJobListRow, EnqueuedKey, ct)
+                        ReadJobListRow, EnqueuedKey, ct, pageSize)
                     : PortionListAsync(EnqueuedPortionSql, EnqueuedAfterPortionSql, after, CursorShape.PriorityAtId, queue, type, EnqueuedKey, ct, pageSize);
             case JobState.Processing:
                 return ProcessingAsync(queue, type, after, q, from, to, pageSize, ct);
             case JobState.Awaiting:
                 if (hasSearch)
+                {
                     return SearchPortionListAsync(AwaitingSearchPortionSql, AwaitingSearchAfterPortionSql, after, CursorShape.Id,
-                        queue, type, q, from, to, includeLike: false, static r => new ListKey(r.Id), pageSize, ct);
+                        queue, type, q, from, to, includeLike: false, includeUuidBounds: false, static r => new ListKey(r.Id), pageSize, ct);
+                }
                 return queue is null && type is null
-                    ? KeysetAsync(AwaitingSql, AwaitingAfterSql, after, CursorShape.Id, static _ => { }, ReadJobListRow, static r => new ListKey(r.Id), ct)
+                    ? KeysetAsync(AwaitingSql, AwaitingAfterSql, after, CursorShape.Id, static _ => { }, ReadJobListRow, static r => new ListKey(r.Id), ct, pageSize)
                     : PortionListAsync(AwaitingPortionSql, AwaitingAfterPortionSql, after, CursorShape.Id, queue, type,
                         static r => new ListKey(r.Id), ct, pageSize);
             case JobState.Succeeded:
                 if (hasSearch)
+                {
                     return SearchPortionListAsync(SucceededSearchPortionSql, SucceededSearchAfterPortionSql, after, CursorShape.Id,
-                        queue, type, q, from, to, includeLike: false, static r => new ListKey(r.Id), pageSize, ct);
+                        queue, type, q, from, to, includeLike: false, includeUuidBounds: true, static r => new ListKey(r.Id), pageSize, ct);
+                }
                 return PortionListAsync(SucceededPortionSql, SucceededAfterPortionSql, after, CursorShape.Id, queue, type,
                     static r => new ListKey(r.Id), ct, pageSize);
             case JobState.Failed:
                 if (hasSearch)
+                {
                     return SearchPortionListAsync(FailedSearchPortionSql, FailedSearchAfterPortionSql, after, CursorShape.AtId,
-                        queue, type, q, from, to, includeLike: true, TerminalEventKey, pageSize, ct);
+                        queue, type, q, from, to, includeLike: true, includeUuidBounds: false, TerminalEventKey, pageSize, ct);
+                }
                 return PortionListAsync(FailedPortionSql, FailedAfterPortionSql, after, CursorShape.AtId, queue, type, TerminalEventKey, ct, pageSize);
             case JobState.Cancelled:
                 if (hasSearch)
+                {
                     return SearchPortionListAsync(CancelledSearchPortionSql, CancelledSearchAfterPortionSql, after, CursorShape.AtId,
-                        queue, type, q, from, to, includeLike: true, TerminalEventKey, pageSize, ct);
+                        queue, type, q, from, to, includeLike: true, includeUuidBounds: false, TerminalEventKey, pageSize, ct);
+                }
                 return PortionListAsync(CancelledPortionSql, CancelledAfterPortionSql, after, CursorShape.AtId, queue, type, TerminalEventKey, ct, pageSize);
             default:
                 throw new NotSupportedException($"Job list {kind} is not supported.");
@@ -252,18 +288,17 @@ internal sealed partial class DashboardStore
     {
         if (kind is JobState.Scheduled or JobState.Awaiting && queue is null && type is null && q is null && from is null && to is null)
         {
-            var sql = kind == JobState.Scheduled ? ScheduledSql : AwaitingSql;
-            var rows = await ReadAsync(sql, ps => P.Add(ps, "limit", maxCount), static (r, c) => r.ReadAllAsync(ReadJobListRow, c), ct);
-            return [.. rows.Select(r => r.Id)];
+            var sql = kind == JobState.Scheduled ? ScheduledIdsSql : AwaitingIdsSql;
+            return await ReadAsync<IReadOnlyList<Guid>>(sql, ps => P.Add(ps, "limit", maxCount),
+                static async (r, c) => await r.ReadAllAsync(static r => r.GetGuid(0), c), ct);
         }
         if (kind == JobState.Enqueued && queue is not null && type is null && q is null && from is null && to is null)
         {
-            var rows = await ReadAsync(EnqueuedSql, ps =>
+            return await ReadAsync<IReadOnlyList<Guid>>(EnqueuedIdsSql, ps =>
             {
                 P.Add(ps, "limit", maxCount);
                 P.Add(ps, "queue", queue);
-            }, static (r, c) => r.ReadAllAsync(ReadJobListRow, c), ct);
-            return [.. rows.Select(r => r.Id)];
+            }, static async (r, c) => await r.ReadAllAsync(static r => r.GetGuid(0), c), ct);
         }
         var page = await ListJobsAsync(kind, queue, type, after: null, ct, q, from, to, pageSize: maxCount);
         return [.. page.Rows.Select(r => r.Id)];
@@ -282,7 +317,7 @@ internal sealed partial class DashboardStore
         }, ReadJobListRow, keyOf, ct, pageSize);
 
     private Task<Page<JobListRow>> SearchPortionListAsync(string firstSql, string afterSql, string? after, CursorShape shape,
-        string? queue, string? type, string? q, DateTimeOffset? from, DateTimeOffset? to, bool includeLike,
+        string? queue, string? type, string? q, DateTimeOffset? from, DateTimeOffset? to, bool includeLike, bool includeUuidBounds,
         Func<JobListRow, ListKey> keyOf, int pageSize, CancellationToken ct) =>
         PortionPageAsync(firstSql, afterSql, after, shape, ps =>
         {
@@ -291,8 +326,14 @@ internal sealed partial class DashboardStore
             P.AddNullable(ps, "q_prefix", q is null ? null : EscapeLike(q) + "%", NpgsqlDbType.Text);
             if (includeLike)
             {
-                var likeValue = q is null || options.HideExceptionStackTraces ? null : "%" + EscapeLike(q) + "%";
+                // Suppress raw job_events.message probing when exception traces are hidden or DI redactors are active.
+                var likeValue = q is null || options.HideExceptionStackTraces || hasRedactors ? null : "%" + EscapeLike(q) + "%";
                 P.AddNullable(ps, "q_like", likeValue, NpgsqlDbType.Text);
+            }
+            if (includeUuidBounds)
+            {
+                P.AddValue(ps, "from_id", from is { } f ? UuidV7.LowerBound(f.AddDays(-1)) : (Guid?)null, NpgsqlDbType.Uuid);
+                P.AddValue(ps, "to_id", to is { } t ? UuidV7.LowerBound(t.AddDays(1)) : (Guid?)null, NpgsqlDbType.Uuid);
             }
             AddNullableTimestamp(ps, "from", from);
             AddNullableTimestamp(ps, "to", to);
@@ -345,16 +386,19 @@ internal sealed partial class DashboardStore
         return new Portion<T>(matches, scanned, last);
     }
 
-    /// <summary>Processing list: fetches leased rows and sorts/paginates by (leased_at, job_id) in memory.</summary>
+    /// <summary>Processing list: keyset paginated in SQL by (leased_at, job_id).</summary>
     private async Task<Page<JobListRow>> ProcessingAsync(string? queue, string? type, string? after,
         string? q, DateTimeOffset? from, DateTimeOffset? to, int pageSize, CancellationToken ct)
     {
         var key = Cursor.Decode(after, CursorShape.AtId);
         var hasSearch = q is not null || from is not null || to is not null;
-        var rows = await ReadAsync(hasSearch ? ProcessingSearchSql : ProcessingSql, ps =>
+        var fetched = await ReadAsync(hasSearch ? ProcessingSearchSql : ProcessingSql, ps =>
         {
             P.AddNullable(ps, "queue", queue, NpgsqlDbType.Text);
             P.AddNullable(ps, "type", type, NpgsqlDbType.Text);
+            P.Add(ps, "limit", pageSize + 1);
+            AddNullableTimestamp(ps, "after_at", key?.At);
+            P.AddValue(ps, "after_id", key?.Id, NpgsqlDbType.Uuid);
             if (hasSearch)
             {
                 P.AddNullable(ps, "q_prefix", q is null ? null : EscapeLike(q) + "%", NpgsqlDbType.Text);
@@ -362,11 +406,6 @@ internal sealed partial class DashboardStore
                 AddNullableTimestamp(ps, "to", to);
             }
         }, static async (r, c) => await r.ReadAllAsync(ReadJobListRow, c), ct);
-        var fetched = rows
-            .Where(r => key is not { } k || r.StartedAt > k.At || (r.StartedAt == k.At && r.Id.CompareTo(k.Id) > 0))
-            .OrderBy(r => r.StartedAt).ThenBy(r => r.Id)
-            .Take(pageSize + 1)
-            .ToList();
         return LimitPage(fetched, static r => new ListKey(r.Id, r.StartedAt), CursorShape.AtId, pageSize);
     }
 

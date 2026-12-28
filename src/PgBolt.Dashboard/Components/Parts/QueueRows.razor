@@ -34,6 +34,7 @@
             @(s?.EffectiveWeight?.ToString(CultureInfo.InvariantCulture) ?? "—")
             @Origin(lang, s?.OverrideWeightSet ?? false, s?.EffectiveWeight is not null, s?.OverrideWeightUpdatedBy, s?.OverrideWeightUpdatedAt)
         </td>
+        <td>@FormatLag(q.OldestReadySeconds)</td>
         @if (Context.CanManageQueues)
         {
             <td><QueueSettingsActions Queue="@q.Name" Context="Context" /></td>
@@ -42,12 +43,34 @@
 }
 @if (Queues.Count == 0)
 {
-    <tr><td colspan="@(Context.CanManageQueues ? 10 : 9)" class="muted">@DashboardText.NoQueues(lang)</td></tr>
+    <tr><td colspan="@(Context.CanManageQueues ? 11 : 10)" class="muted">@DashboardText.NoQueues(lang)</td></tr>
 }
 
 @code {
     [Parameter] public IReadOnlyList<QueueLine> Queues { get; set; } = [];
     [Parameter] public DashboardContext Context { get; set; } = null!;
+
+    private static string FormatLag(double? seconds)
+    {
+        if (seconds is not { } s || double.IsNaN(s) || double.IsInfinity(s))
+        {
+            return "—";
+        }
+        if (s < 1)
+        {
+            return string.Create(CultureInfo.InvariantCulture, $"{s:0.##}s");
+        }
+        if (s < 60)
+        {
+            return string.Create(CultureInfo.InvariantCulture, $"{s:0.#}s");
+        }
+        if (s < 3600)
+        {
+            return string.Create(CultureInfo.InvariantCulture, $"{Math.Floor(s / 60):0}m {Math.Floor(s % 60):0}s");
+        }
+        var totalMinutes = (long)Math.Floor(s / 60);
+        return string.Create(CultureInfo.InvariantCulture, $"{totalMinutes / 60}h {totalMinutes % 60}m");
+    }
 
     private static RenderFragment Origin(DashboardLanguage lang, bool overridden, bool hasValue, string? by, DateTimeOffset? at) => overridden
         ? @<span class="muted">@DashboardText.OverriddenPrefix(lang)@by, <Time Utc="at?.UtcDateTime" /></span>

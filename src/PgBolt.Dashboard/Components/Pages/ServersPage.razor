@@ -22,6 +22,10 @@
                     <td>@s.Retried</td>
                 </tr>
             }
+            @if (Data.Servers.Count == 0)
+            {
+                <tr><td colspan="9" class="muted">@DashboardText.NoServers(lang)</td></tr>
+            }
         </tbody>
     </table>
 </div>
@@ -40,8 +44,12 @@
                     <td><Time Utc="t.LastFinishedAt" /></td>
                     <td><Time Utc="t.NextRunAt" /></td>
                     <td>@(t.Running ? DashboardText.RunningLower(lang) : "")</td>
-                    <td>@if (t.LastError is { } error) { @if (Context?.HideExceptionStackTraces == true) { <span class="muted">@DashboardText.Redacted(lang)</span> } else { <pre>@error</pre> } }</td>
+                    <td>@if (t.LastError is { } error) { @if (Context?.HideExceptionStackTraces == true) { <span class="muted">@DashboardText.Redacted(lang)</span> } else { <pre>@(Context is not null ? JobCard.FormatException("maintenance." + t.Name, error, Context) : error)</pre> } }</td>
                 </tr>
+            }
+            @if (Data.Tasks.Count == 0)
+            {
+                <tr><td colspan="6" class="muted">@DashboardText.NoMaintenanceTasks(lang)</td></tr>
             }
         </tbody>
     </table>

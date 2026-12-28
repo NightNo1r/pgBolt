@@ -4,7 +4,8 @@
 }
 @foreach (var r in Page.Rows)
 {
-    <li><a href="jobs/@r.Id">@r.Id</a> @r.Type · @r.Queue <StateBadge Job="r.State" /> <Time Utc="r.CreatedAt" /></li>
+    var cond = DashboardText.ContinuationLabel(lang, r.Continuation);
+    <li><a href="jobs/@r.Id">@r.Id</a> @r.Type · @r.Queue <StateBadge Job="r.State" />@if (cond is not null) { <text> <span class="muted">@cond</span></text> } <Time Utc="r.CreatedAt" /></li>
 }
 @if (Page.Rows.Count == 0)
 {

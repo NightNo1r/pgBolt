@@ -35,33 +35,75 @@ public sealed record DashboardContext(string BasePath, bool CanAct, TimeSpan Ref
         return Create(http, options, canAct, canManageQueues, canEnqueue);
     }
 
-    /// <summary>Resolves request context including CanAct, CanManageQueues, and CanEnqueue and caches it in Items.</summary>
-    internal static async Task<DashboardContext> ResolveAsync(HttpContext http)
+    /// <summary>Resolves request context evaluating only policies requested by <paramref name="mask"/> and caches it in Items.</summary>
+    internal static async Task<DashboardContext> ResolveAsync(HttpContext http, DashboardCapabilities mask = DashboardCapabilities.All)
     {
         if (http.Items.TryGetValue(typeof(DashboardContext), out var cached) && cached is DashboardContext existing)
+        {
             return existing;
+        }
         var options = http.RequestServices.GetRequiredService<PgBoltDashboardOptions>();
         var canAct = false;
         var canManageQueues = false;
         var canEnqueue = false;
-        if (!options.ReadOnly)
+        if (!options.ReadOnly && mask != DashboardCapabilities.None)
         {
             var auth = http.RequestServices.GetService<IAuthorizationService>();
-            var evaluated = new Dictionary<string, bool>(StringComparer.Ordinal);
+            var needAct = (mask & DashboardCapabilities.Action) != 0;
+            var needQueues = (mask & DashboardCapabilities.QueueSettings) != 0;
+            var needEnqueue = (mask & DashboardCapabilities.Enqueue) != 0;
+
+            var actPolicy = options.ActionsPolicy;
+            var queuePolicy = options.QueueSettingsPolicy ?? actPolicy;
+            var enqueuePolicy = options.EnqueuePolicy ?? actPolicy;
+
+            // Avoid allocating a dictionary for at most three policy names.
+            string? cached1 = null;
+            var value1 = false;
+            string? cached2 = null;
+            var value2 = false;
+
             async Task<bool> CheckAsync(string? policy)
             {
                 if (policy is null)
+                {
                     return true;
-                if (evaluated.TryGetValue(policy, out var cachedResult))
-                    return cachedResult;
+                }
+                if (string.Equals(policy, cached1, StringComparison.Ordinal))
+                {
+                    return value1;
+                }
+                if (string.Equals(policy, cached2, StringComparison.Ordinal))
+                {
+                    return value2;
+                }
                 var service = auth ?? http.RequestServices.GetRequiredService<IAuthorizationService>();
                 var allowed = (await service.AuthorizeAsync(http.User, policy)).Succeeded;
-                evaluated[policy] = allowed;
+                if (cached1 is null)
+                {
+                    cached1 = policy;
+                    value1 = allowed;
+                }
+                else if (cached2 is null)
+                {
+                    cached2 = policy;
+                    value2 = allowed;
+                }
                 return allowed;
             }
-            canAct = await CheckAsync(options.ActionsPolicy);
-            canManageQueues = await CheckAsync(options.QueueSettingsPolicy ?? options.ActionsPolicy);
-            canEnqueue = await CheckAsync(options.EnqueuePolicy ?? options.ActionsPolicy);
+
+            if (needAct)
+            {
+                canAct = await CheckAsync(actPolicy);
+            }
+            if (needQueues)
+            {
+                canManageQueues = await CheckAsync(queuePolicy);
+            }
+            if (needEnqueue)
+            {
+                canEnqueue = await CheckAsync(enqueuePolicy);
+            }
         }
         return Create(http, options, canAct, canManageQueues, canEnqueue);
     }
@@ -70,9 +112,9 @@ public sealed record DashboardContext(string BasePath, bool CanAct, TimeSpan Ref
     {
         var services = http.RequestServices;
         var assets = services.GetRequiredService<DashboardAssets>();
-        IReadOnlyList<IJobArgsRedactor>? redactors = null;
-        if (services.GetService<IJobArgsRedactor>() is not null)
-            redactors = [.. services.GetServices<IJobArgsRedactor>()];
+        IReadOnlyList<IJobArgsRedactor> redactors = services.GetService<IJobArgsRedactor>() is null
+            ? Array.Empty<IJobArgsRedactor>()
+            : [.. services.GetServices<IJobArgsRedactor>()];
         var context = new DashboardContext(
             DashboardPaths.BasePath(http),
             canAct,
@@ -87,7 +129,7 @@ public sealed record DashboardContext(string BasePath, bool CanAct, TimeSpan Ref
             options.HideJobArgs,
             options.HideExceptionStackTraces,
             options.ArgsRedactor,
-            redactors);
+            redactors.Count == 0 ? null : redactors);
         http.Items[typeof(DashboardContext)] = context;
         return context;
     }

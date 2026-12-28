@@ -7,7 +7,7 @@
         <div class="pgbolt-banner">@DashboardText.StatsNotRunningPrefix(lang)<code>RunMaintenance</code>)</div>
         break;
     case StatsFreshnessKind.Failing:
-        <div class="pgbolt-banner">@DashboardText.StatsFailing(lang)@if (Context?.HideExceptionStackTraces == true) { <span class="muted"> @DashboardText.Redacted(lang)</span> } else { <pre>@Freshness.Error</pre> }</div>
+        <div class="pgbolt-banner">@DashboardText.StatsFailing(lang)@if (Context?.HideExceptionStackTraces == true) { <span class="muted"> @DashboardText.Redacted(lang)</span> } else { <pre>@(Context is not null && Freshness.Error is not null ? JobCard.FormatException("maintenance.stats", Freshness.Error, Context) : Freshness.Error)</pre> }</div>
         break;
 }
 

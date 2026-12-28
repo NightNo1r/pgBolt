@@ -28,6 +28,10 @@
                     }
                 </tr>
             }
+            @if (Types.Count == 0)
+            {
+                <tr><td colspan="@(Context.CanEnqueue ? 7 : 6)" class="muted">@DashboardText.NoJobTypes(lang)</td></tr>
+            }
         </tbody>
     </table>
 </div>

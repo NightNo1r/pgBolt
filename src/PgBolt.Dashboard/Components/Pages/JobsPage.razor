@@ -41,17 +41,29 @@ else
         <button>@DashboardText.Apply(lang)</button>
         <a href="@baseUrl">@DashboardText.Refresh(lang)</a>
     </form>
-    @if (Context.CanAct)
+    @if (Context.CanAct && Kind != JobState.Succeeded)
     {
+        var canCancel = Kind is JobState.Scheduled or JobState.Enqueued or JobState.Processing or JobState.Awaiting;
+        var canTrigger = Kind == JobState.Scheduled;
+        var canRequeue = Kind is JobState.Failed or JobState.Cancelled;
         <form class="pgbolt-bulk">
             <p>
-                <button type="button" class="danger" hx-post="actions/jobs/cancel" hx-target="#bulk-result" hx-swap="innerHTML" hx-confirm="@DashboardText.ConfirmBulkCancel(lang)">@DashboardText.CancelSelected(lang)</button>
-                <button type="button" hx-post="actions/jobs/trigger" hx-target="#bulk-result" hx-swap="innerHTML">@DashboardText.TriggerSelected(lang)</button>
-                <button type="button" hx-post="actions/jobs/requeue" hx-target="#bulk-result" hx-swap="innerHTML">@DashboardText.RequeueSelected(lang)</button>
+                @if (canCancel)
+                {
+                    <button type="button" class="danger" hx-post="actions/jobs/cancel" hx-target="#bulk-result" hx-swap="innerHTML" hx-confirm="@DashboardText.ConfirmBulkCancel(lang)">@DashboardText.CancelSelected(lang)</button>
+                }
+                @if (canTrigger)
+                {
+                    <button type="button" hx-post="actions/jobs/trigger" hx-target="#bulk-result" hx-swap="innerHTML">@DashboardText.TriggerSelected(lang)</button>
+                }
+                @if (canRequeue)
+                {
+                    <button type="button" hx-post="actions/jobs/requeue" hx-target="#bulk-result" hx-swap="innerHTML">@DashboardText.RequeueSelected(lang)</button>
+                }
             </p>
             @Table
         </form>
-        @if (Kind is JobState.Failed or JobState.Cancelled)
+        @if (canRequeue)
         {
             <form class="pgbolt-bulk-filter" hx-post="actions/jobs/bulk-filter" hx-target="#bulk-result" hx-swap="innerHTML" hx-confirm="@DashboardText.ConfirmFilterBulkRequeue(lang)">
                 <input type="hidden" name="action" value="requeue">
@@ -64,7 +76,7 @@ else
                 <button type="submit">@DashboardText.RequeueMatching(lang)</button>
             </form>
         }
-        else if (Kind is JobState.Scheduled or JobState.Enqueued or JobState.Processing or JobState.Awaiting)
+        else if (canCancel)
         {
             <form class="pgbolt-bulk-filter" hx-post="actions/jobs/bulk-filter" hx-target="#bulk-result" hx-swap="innerHTML" hx-confirm="@DashboardText.ConfirmFilterBulkCancel(lang)">
                 <input type="hidden" name="action" value="cancel">
@@ -111,7 +123,7 @@ else
         <table>
             <thead>
                 <tr>
-                    @if (Context.CanAct)
+                    @if (Context.CanAct && Kind != JobState.Succeeded)
                     {
                         <th><input type="checkbox" data-pgbolt-select-all aria-label="@DashboardText.SelectAll(Context.Language)"></th>
                     }

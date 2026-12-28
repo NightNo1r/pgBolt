@@ -22,6 +22,8 @@ internal static class JobEndpoints
             q = string.IsNullOrWhiteSpace(q) ? null : q.Trim();
             if (q is not null && Guid.TryParse(q, out var targetId))
             {
+                DashboardView.ApplySecurityHeaders(http);
+                http.Response.Headers.CacheControl = "no-store";
                 var target = $"{DashboardPaths.BasePath(http)}/jobs/{targetId}";
                 return Results.Redirect(target);
             }
@@ -41,7 +43,7 @@ internal static class JobEndpoints
                 [nameof(JobsPage.Queues)] = chooseQueue ? await store.ListQueuesAsync(http.RequestAborted) : null,
                 [nameof(JobsPage.Context)] = context,
             });
-        });
+        }, policyMask: DashboardCapabilities.Action);
         DashboardRoutes.Get(g, "/jobs/{id:guid}", async (Guid id, HttpContext http, IJobClient client) =>
         {
             var context = DashboardContext.Of(http);
@@ -50,30 +52,34 @@ internal static class JobEndpoints
                 [nameof(JobPage.Job)] = await GetJobAsync(client, id, http.RequestAborted),
                 [nameof(JobPage.Context)] = context,
             });
-        });
+        }, policyMask: DashboardCapabilities.Action);
         DashboardRoutes.Get(g, "/jobs/{id:guid}/continuations", async (Guid id, string? after, HttpContext http,
             DashboardStore store) =>
         {
-            var createdAt = await GetJobCreatedAtAsync(store, id, http.RequestAborted);
-            return await FragmentAsync(http, $"jobs/{id}/continuations",
-                await store.ListContinuationsAsync(id, batchParent: false, createdAt, after, http.RequestAborted));
-        });
+            var page = await store.GetJobContinuationsFragmentAsync(id, after, http.RequestAborted)
+                ?? throw new DashboardNotFoundException($"job {id} not found");
+            return await FragmentAsync(http, $"jobs/{id}/continuations", page);
+        }, policyMask: DashboardCapabilities.None);
         DashboardRoutes.Get(g, "/jobs/{id:guid}/batch-continuations", async (Guid id, string? after, HttpContext http,
             DashboardStore store) =>
         {
-            await GetJobCreatedAtAsync(store, id, http.RequestAborted);
-            return await FragmentAsync(http, $"jobs/{id}/batch-continuations",
-                await store.ListBatchContinuationsAsync(id, after, http.RequestAborted));
-        });
+            var page = await store.GetJobBatchContinuationsFragmentAsync(id, after, http.RequestAborted)
+                ?? throw new DashboardNotFoundException($"job {id} not found");
+            return await FragmentAsync(http, $"jobs/{id}/batch-continuations", page);
+        }, policyMask: DashboardCapabilities.None);
     }
 
     internal static DateTimeOffset? ParseOptionalUtc(string? value, string name)
     {
         if (string.IsNullOrWhiteSpace(value))
+        {
             return null;
+        }
         if (DateTimeOffset.TryParse(value.Trim(), CultureInfo.InvariantCulture,
                 DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var parsed))
+        {
             return parsed;
+        }
         throw new DashboardBadRequestException($"invalid {name} timestamp: {value}");
     }
 
@@ -97,7 +103,4 @@ internal static class JobEndpoints
 
     internal static async Task<JobInfo> GetJobAsync(IJobClient client, Guid id, CancellationToken ct) =>
         await client.GetAsync(new JobId(id), ct) ?? throw new DashboardNotFoundException($"job {id} not found");
-
-    private static async Task<DateTimeOffset> GetJobCreatedAtAsync(DashboardStore store, Guid id, CancellationToken ct) =>
-        await store.GetJobCreatedAtAsync(id, ct) ?? throw new DashboardNotFoundException($"job {id} not found");
 }

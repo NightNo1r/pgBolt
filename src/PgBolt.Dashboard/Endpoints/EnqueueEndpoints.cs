@@ -32,7 +32,7 @@ internal static class EnqueueEndpoints
 {
     public static void Map(RouteGroupBuilder g, ILogger logger)
     {
-        DashboardRoutes.Get(g, "/types/enqueue", GetPageAsync);
+        DashboardRoutes.Get(g, "/types/enqueue", GetPageAsync, policyMask: DashboardCapabilities.Enqueue);
         DashboardRoutes.Post(g, "/actions/types/json", PostJsonAsync, DashboardCapability.Enqueue);
         DashboardRoutes.Post(g, "/actions/types/enqueue", (string? name, HttpContext http,
             DashboardStore store, IJobClient client) => PostEnqueueAsync(name, http, store, client, logger),
@@ -58,7 +58,7 @@ internal static class EnqueueEndpoints
         var fields = SchemaForm.TryBuild(type.ArgsSchemaJson);
         var json = form.TryGetValue("json", out var current) ? current.ToString()
             : fields is null ? "{}"
-            : FormArgs.Read(fields, form, bestEffort: true).Args.ToJsonString(JobCard.Indented);
+            : FormArgs.Read(fields, form, bestEffort: true, lang).Args.ToJsonString(JobCard.Indented);
         if (Encoding.UTF8.GetByteCount(json) > maxBytes)
             throw new DashboardBadRequestException(DashboardText.PayloadTooLarge(lang, maxBytes));
         return await RenderAsync(http, EnqueuePart.Body, type, fields, json);
@@ -141,8 +141,8 @@ internal static class EnqueueEndpoints
     {
         if (json is null)
         {
-            var (doc, readErrors) = FormArgs.ReadDocument(fields!, form);
-            var validated = ArgsValidator.Validate(fields!, doc.RootElement);
+            var (doc, readErrors) = FormArgs.ReadDocument(fields!, form, lang);
+            var validated = ArgsValidator.Validate(fields!, doc.RootElement, lang);
             var errors = new List<FieldError>(readErrors.Count + validated.Count);
             HashSet<string>? readErrorPaths = null;
             if (readErrors.Count > 0)
@@ -157,7 +157,9 @@ internal static class EnqueueEndpoints
             foreach (var error in validated)
             {
                 if (readErrorPaths is null || !readErrorPaths.Contains(error.Path))
+                {
                     errors.Add(error with { Path = "args." + error.Path });
+                }
             }
             return (doc, errors);
         }
@@ -171,7 +173,7 @@ internal static class EnqueueEndpoints
         {
             return (null, [new("json", DashboardText.InvalidJson(lang))]);
         }
-        var schemaErrors = fields is null ? [] : ArgsValidator.Validate(fields, parsed.RootElement);
+        var schemaErrors = fields is null ? [] : ArgsValidator.Validate(fields, parsed.RootElement, lang);
         var jsonErrors = new List<FieldError>(schemaErrors.Count);
         foreach (var e in schemaErrors)
             jsonErrors.Add(new FieldError("json", e.Path.Length == 0 ? e.Message : $"{e.Path}: {e.Message}"));
@@ -277,7 +279,23 @@ internal static class EnqueueEndpoints
                 errors.Add(new("runAt", DashboardText.OptRunAtFormat(lang)));
         }
         if (delay is not null && runAt is not null)
+        {
             errors.Add(new("runAt", DashboardText.OptDelayAndRunAtExclusive(lang)));
+        }
+        var uniqueConflict = UniqueConflictPolicy.Skip;
+        if (Text("uniqueConflict") is { } conflictRaw)
+        {
+            if (DashboardRoutes.ParseEnum<UniqueConflictPolicy>(conflictRaw) is { } parsedConflict)
+            {
+                uniqueConflict = parsedConflict;
+            }
+            else
+            {
+                errors.Add(new("uniqueConflict", DashboardText.OptUniqueConflictInvalid(lang)));
+            }
+        }
+        var uniqueCooldown = Number("uniqueCooldown", 0, DashboardText.OptUniqueCooldownRange(lang));
+        var headers = ParseHeaders(Text("headers"), errors, lang);
         return new EnqueueOptions
         {
             Queue = Text("queue"),
@@ -285,8 +303,44 @@ internal static class EnqueueEndpoints
             Delay = delay is { } seconds ? TimeSpan.FromSeconds(seconds) : null,
             RunAt = runAt,
             UniqueKey = Text("uniqueKey"),
+            UniqueConflict = uniqueConflict,
+            UniqueCooldown = uniqueCooldown is { } cooldownSeconds ? TimeSpan.FromSeconds(cooldownSeconds) : null,
+            Headers = headers,
             MaxAttempts = maxAttempts,
         };
+    }
+
+    private static Dictionary<string, string>? ParseHeaders(string? raw, List<FieldError> errors, DashboardLanguage lang)
+    {
+        if (raw is null)
+        {
+            return null;
+        }
+        try
+        {
+            using var doc = JsonDocument.Parse(raw);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                errors.Add(new("headers", DashboardText.OptHeadersInvalid(lang)));
+                return null;
+            }
+            var result = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var prop in doc.RootElement.EnumerateObject())
+            {
+                if (prop.Value.ValueKind != JsonValueKind.String)
+                {
+                    errors.Add(new("headers", DashboardText.OptHeadersInvalid(lang)));
+                    return null;
+                }
+                result[prop.Name] = prop.Value.GetString()!;
+            }
+            return result.Count == 0 ? null : result;
+        }
+        catch (JsonException)
+        {
+            errors.Add(new("headers", DashboardText.OptHeadersInvalid(lang)));
+            return null;
+        }
     }
 
     private static Task<IResult> RenderAsync(HttpContext http, EnqueuePart part, JobTypeRow type, IReadOnlyList<FormField>? fields, string? json,

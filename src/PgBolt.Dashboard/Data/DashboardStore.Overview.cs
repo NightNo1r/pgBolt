@@ -56,7 +56,7 @@ internal sealed partial class DashboardStore
             UNION SELECT queue FROM {schema}.queue_settings WHERE override_concurrency_set OR override_weight_set
         )
         SELECT n.queue, coalesce(q.scheduled, 0), coalesce(q.enqueued, 0), coalesce(q.processing, 0),
-               coalesce(q.awaiting, 0), coalesce(l.servers, 0), q.measured_at
+               coalesce(q.awaiting, 0), coalesce(l.servers, 0), q.measured_at, q.oldest_ready_seconds
         FROM names n LEFT JOIN {schema}.queue_stats q ON q.queue = n.queue LEFT JOIN live l ON l.queue = n.queue
         ORDER BY 1
         """;
@@ -94,7 +94,7 @@ internal sealed partial class DashboardStore
                OR EXISTS (SELECT 1 FROM {schema}.queue_settings WHERE queue = @queue AND (override_concurrency_set OR override_weight_set))
         )
         SELECT @queue, coalesce(q.scheduled, 0), coalesce(q.enqueued, 0), coalesce(q.processing, 0),
-               coalesce(q.awaiting, 0), l.servers, q.measured_at
+               coalesce(q.awaiting, 0), l.servers, q.measured_at, q.oldest_ready_seconds
         FROM present CROSS JOIN live l LEFT JOIN {schema}.queue_stats q ON q.queue = @queue
         """;
 
@@ -180,7 +180,8 @@ internal sealed partial class DashboardStore
 
     private static async Task<IReadOnlyList<QueueRow>> ReadQueueRowsAsync(NpgsqlDataReader r, CancellationToken c) =>
         await r.ReadAllAsync(static r => new QueueRow(
-            r.GetString(0), r.GetInt64(1), r.GetInt64(2), r.GetInt64(3), r.GetInt64(4), r.GetInt32(5), r.GetNullableValue<DateTime>(6)), c);
+            r.GetString(0), r.GetInt64(1), r.GetInt64(2), r.GetInt64(3), r.GetInt64(4), r.GetInt32(5), r.GetNullableValue<DateTime>(6),
+            r.GetNullableValue<double>(7)), c);
 
     /// <summary>Leased job counts by queue; queues with zero leased jobs are omitted from the result.</summary>
     public Task<IReadOnlyDictionary<string, int>> CountLeasedAsync(string[] queues, CancellationToken ct) =>

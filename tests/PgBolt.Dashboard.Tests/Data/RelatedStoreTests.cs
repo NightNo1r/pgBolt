@@ -188,6 +188,46 @@ public abstract class RelatedStoreTests(PostgresFixture pg, ConnectionMode mode)
         Assert.Equal([JobState.Enqueued, JobState.Enqueued, JobState.Processing], rows.Select(r => r.State));
         Assert.Equal(leased.Id, rows[2].Id);
     }
+
+    [Fact]
+    public async Task OnFailed_and_OnCancelled_continuations_are_listed_for_job_and_batch_parents()
+    {
+        await PublishTypeAsync();
+        var wf = Client.Workflow();
+        var parent = wf.Enqueue("dash.job", Args);
+        var onFailJob = parent.ContinueWith("dash.job", Args, ContinuationCondition.OnFailed);
+        var onCancelJob = parent.ContinueWith("dash.job", Args, ContinuationCondition.OnCancelled);
+        var batch = wf.StartBatch(b => b.Enqueue("dash.job", Args));
+        var onFailBatch = batch.ContinueWith("dash.job", Args, ContinuationCondition.OnFailed);
+        var onCancelBatch = batch.ContinueWith("dash.job", Args, ContinuationCondition.OnCancelled);
+        await wf.SubmitAsync(Ct);
+
+        var jobRows = (await Store.GetJobContinuationsFragmentAsync(parent.Id.Value, null, Ct))!.Rows;
+        Assert.Equal([onFailJob.Id.Value, onCancelJob.Id.Value], jobRows.OrderBy(r => r.Continuation).Select(r => r.Id));
+        Assert.Equal([(short)6, (short)7], jobRows.OrderBy(r => r.Continuation).Select(r => r.Continuation!.Value));
+
+        var batchRows = (await Store.GetBatchContinuationsFragmentAsync(batch.Id.Value, null, Ct))!.Rows;
+        Assert.Equal([onFailBatch.Id.Value, onCancelBatch.Id.Value], batchRows.OrderBy(r => r.Continuation).Select(r => r.Id));
+        Assert.Equal([(short)8, (short)9], batchRows.OrderBy(r => r.Continuation).Select(r => r.Continuation!.Value));
+    }
+
+    [Fact]
+    public async Task Non_succeeded_batch_filters_use_batches_open_predicate()
+    {
+        var statements = new List<string>();
+        Store.OnStatement = (sql, _, _) =>
+        {
+            statements.Add(sql);
+            return Task.CompletedTask;
+        };
+
+        await Store.ListBatchesAsync(BatchState.Failed, null, Ct);
+        await Store.ListBatchesAsync(BatchState.Succeeded, null, Ct);
+
+        Assert.Equal(2, statements.Count);
+        Assert.Contains("WHERE state <> 2", statements[0], StringComparison.Ordinal);
+        Assert.DoesNotContain("WHERE state <> 2", statements[1], StringComparison.Ordinal);
+    }
 }
 
 public sealed class RelatedStoreTests_Direct(PostgresFixture pg) : RelatedStoreTests(pg, ConnectionMode.Direct);

@@ -17,7 +17,7 @@
             var dt = el.getAttribute('datetime');
             var date = new Date(dt);
             if (isNaN(date.getTime())) return;
-            el.textContent = date.toLocaleString();
+            el.textContent = date.toLocaleString(lang);
             el.title = dt + ' (' + ago(date) + ')';
         });
     });

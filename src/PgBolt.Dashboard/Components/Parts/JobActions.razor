@@ -9,7 +9,15 @@
         }
         @if (State is JobState.Scheduled or JobState.Enqueued or JobState.Processing or JobState.Awaiting)
         {
-            <button type="button" class="danger" hx-post="@Url("cancel")" hx-target="@target" hx-swap="outerHTML">@DashboardText.ActionCancel(lang)</button>
+            if (View == "card")
+            {
+                <input type="text" name="reason" placeholder="@DashboardText.CancelReasonPlaceholder(lang)">
+                <button type="button" class="danger" hx-post="@Url("cancel")" hx-include="closest span" hx-target="@target" hx-swap="outerHTML">@DashboardText.ActionCancel(lang)</button>
+            }
+            else
+            {
+                <button type="button" class="danger" hx-post="@Url("cancel")" hx-target="@target" hx-swap="outerHTML">@DashboardText.ActionCancel(lang)</button>
+            }
         }
         @if (State is JobState.Failed or JobState.Cancelled)
         {

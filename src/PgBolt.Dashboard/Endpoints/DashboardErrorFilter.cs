@@ -29,7 +29,8 @@ internal sealed partial class DashboardErrorFilter(ILogger<DashboardErrorFilter>
     private static (int Status, string Message) Classify(Exception e, DashboardLanguage lang) => e switch
     {
         DashboardNotFoundException => (404, e.Message),
-        DashboardBadRequestException or BadHttpRequestException => (400, e.Message),
+        DashboardBadRequestException or BadHttpRequestException or InvalidDataException => (400, e.Message),
+        DashboardOverloadedException => (503, e.Message),
         PostgresException { SqlState: "57014" } => (503, DashboardText.QueryTimeoutError(lang)),
         PostgresException { SqlState: var state } when state.StartsWith("08", StringComparison.Ordinal)
             || state.StartsWith("57P0", StringComparison.Ordinal) || state == "53300" => (503, DashboardText.DbUnavailable(lang)),

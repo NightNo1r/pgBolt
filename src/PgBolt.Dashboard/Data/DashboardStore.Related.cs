@@ -41,6 +41,7 @@ internal sealed partial class DashboardStore
         """;
 
     private const string BatchesAfter = "WHERE id < @after_id";
+    private const string BatchesOpenAfter = "AND id < @after_id";
 
     private const string BatchesTemplate = $$"""
         SELECT {{BatchColumns}} FROM {schema}.batches {after} ORDER BY id DESC LIMIT @limit
@@ -48,6 +49,10 @@ internal sealed partial class DashboardStore
 
     private const string BatchesKeysTemplate = $$"""
         SELECT {{BatchColumns}} FROM {schema}.batches {after} ORDER BY id DESC LIMIT {portion}
+        """;
+
+    private const string BatchesOpenKeysTemplate = $$"""
+        SELECT {{BatchColumns}} FROM {schema}.batches WHERE state <> 2 {after} ORDER BY id DESC LIMIT {portion}
         """;
 
     private const string BatchesMatches = """
@@ -76,10 +81,13 @@ internal sealed partial class DashboardStore
     private string BatchesPortion(string after) => Portion(BatchesKeysTemplate.Replace("{after}", after, StringComparison.Ordinal),
         last: "id", desc: "id", m: BatchesMatches, morder: "m.o1 DESC");
 
-    private string JobContinuationsSql => field ??= WithAfter(ContinuationsTemplate.Replace("{codes}", "(1, 2)", StringComparison.Ordinal), "");
-    private string JobContinuationsAfterSql => field ??= WithAfter(ContinuationsTemplate.Replace("{codes}", "(1, 2)", StringComparison.Ordinal), JobIdAfter);
-    private string BatchParentContinuationsSql => field ??= WithAfter(ContinuationsTemplate.Replace("{codes}", "(3, 4)", StringComparison.Ordinal), "");
-    private string BatchParentContinuationsAfterSql => field ??= WithAfter(ContinuationsTemplate.Replace("{codes}", "(3, 4)", StringComparison.Ordinal), JobIdAfter);
+    private string BatchesOpenPortion(string after) => Portion(BatchesOpenKeysTemplate.Replace("{after}", after, StringComparison.Ordinal),
+        last: "id", desc: "id", m: BatchesMatches, morder: "m.o1 DESC");
+
+    private string JobContinuationsSql => field ??= WithAfter(ContinuationsTemplate.Replace("{codes}", "(1, 2, 6, 7)", StringComparison.Ordinal), "");
+    private string JobContinuationsAfterSql => field ??= WithAfter(ContinuationsTemplate.Replace("{codes}", "(1, 2, 6, 7)", StringComparison.Ordinal), JobIdAfter);
+    private string BatchParentContinuationsSql => field ??= WithAfter(ContinuationsTemplate.Replace("{codes}", "(3, 4, 8, 9)", StringComparison.Ordinal), "");
+    private string BatchParentContinuationsAfterSql => field ??= WithAfter(ContinuationsTemplate.Replace("{codes}", "(3, 4, 8, 9)", StringComparison.Ordinal), JobIdAfter);
     private string BatchJobsSql => field ??= WithAfter(BatchJobsTemplate, "");
     private string BatchJobsAfterSql => field ??= WithAfter(BatchJobsTemplate, JobIdAfter);
     private string BatchContinuationsSql => field ??= WithAfter(BatchContinuationsTemplate, "");
@@ -90,6 +98,8 @@ internal sealed partial class DashboardStore
     private string BatchesAfterSql => field ??= WithAfter(BatchesTemplate, BatchesAfter);
     private string BatchesPortionSql => field ??= BatchesPortion("");
     private string BatchesAfterPortionSql => field ??= BatchesPortion(BatchesAfter);
+    private string BatchesOpenPortionSql => field ??= BatchesOpenPortion("");
+    private string BatchesOpenAfterPortionSql => field ??= BatchesOpenPortion(BatchesOpenAfter);
     private string RecurringSql => field ??= WithAfter(RecurringTemplate, "");
     private string RecurringAfterSql => field ??= WithAfter(RecurringTemplate, "WHERE id > @after_text");
     private string RecurringSearchSql => field ??= WithAfter(RecurringSearchTemplate, "");
@@ -97,7 +107,7 @@ internal sealed partial class DashboardStore
     private string RecurringRunsSql => field ??= WithAfter(RecurringRunsTemplate, "");
     private string RecurringRunsAfterSql => field ??= WithAfter(RecurringRunsTemplate, "AND j.id < @after_id");
 
-    /// <summary>Continuation jobs (§6.2): codes 1, 2 for job parents and 3, 4 for batch parents (excludes batch continuation members code 5).</summary>
+    /// <summary>Continuation jobs (§6.2): codes 1, 2, 6, 7 for job parents and 3, 4, 8, 9 for batch parents (excludes batch continuation members code 5).</summary>
     public Task<Page<RelatedJobRow>> ListContinuationsAsync(Guid parentId, bool batchParent, DateTimeOffset parentCreatedAt, string? after,
         CancellationToken ct) =>
         KeysetAsync(batchParent ? BatchParentContinuationsSql : JobContinuationsSql,
@@ -106,6 +116,48 @@ internal sealed partial class DashboardStore
                 P.Add(ps, "parent", parentId);
                 P.Add(ps, "lower", LowerBound(parentCreatedAt));
             }, ReadRelatedJobRow, static r => new ListKey(r.Id), ct);
+
+    /// <summary>Checks job existence and loads its continuation jobs inside one read-only transaction.</summary>
+    public Task<Page<RelatedJobRow>?> GetJobContinuationsFragmentAsync(Guid jobId, string? after, CancellationToken ct) =>
+        LoadCreatedAtThenKeysetAsync(JobCreatedAtSql, jobId, after, CursorShape.Id, JobContinuationsSql, JobContinuationsAfterSql,
+            created => ps =>
+            {
+                P.Add(ps, "parent", jobId);
+                P.Add(ps, "lower", LowerBound(created));
+            }, ReadRelatedJobRow, static r => new ListKey(r.Id), ct);
+
+    /// <summary>Checks job existence and loads its batch continuations inside one read-only transaction.</summary>
+    public Task<Page<BatchRow>?> GetJobBatchContinuationsFragmentAsync(Guid jobId, string? after, CancellationToken ct) =>
+        LoadCreatedAtThenKeysetAsync(JobCreatedAtSql, jobId, after, CursorShape.Id, BatchContinuationsSql, BatchContinuationsAfterSql,
+            _ => ps => P.Add(ps, "parent", jobId), static r => ReadBatchRow(r, 0), static r => new ListKey(r.Id), ct);
+
+    /// <summary>Checks batch existence and loads its member jobs inside one read-only transaction.</summary>
+    public Task<Page<RelatedJobRow>?> GetBatchJobsFragmentAsync(Guid batchId, string? after, CancellationToken ct) =>
+        LoadCreatedAtThenKeysetAsync(BatchCreatedAtSql, batchId, after, CursorShape.Id, BatchJobsSql, BatchJobsAfterSql,
+            created => ps =>
+            {
+                P.Add(ps, "batch", batchId);
+                P.Add(ps, "lower", LowerBound(created));
+            }, ReadRelatedJobRow, static r => new ListKey(r.Id), ct);
+
+    /// <summary>Checks batch existence and loads its nested batches inside one read-only transaction.</summary>
+    public Task<Page<BatchRow>?> GetBatchNestedFragmentAsync(Guid batchId, string? after, CancellationToken ct) =>
+        LoadCreatedAtThenKeysetAsync(BatchCreatedAtSql, batchId, after, CursorShape.Id, NestedBatchesSql, NestedBatchesAfterSql,
+            _ => ps => P.Add(ps, "batch", batchId), static r => ReadBatchRow(r, 0), static r => new ListKey(r.Id), ct);
+
+    /// <summary>Checks batch existence and loads its job continuations inside one read-only transaction.</summary>
+    public Task<Page<RelatedJobRow>?> GetBatchContinuationsFragmentAsync(Guid batchId, string? after, CancellationToken ct) =>
+        LoadCreatedAtThenKeysetAsync(BatchCreatedAtSql, batchId, after, CursorShape.Id, BatchParentContinuationsSql,
+            BatchParentContinuationsAfterSql, created => ps =>
+            {
+                P.Add(ps, "parent", batchId);
+                P.Add(ps, "lower", LowerBound(created));
+            }, ReadRelatedJobRow, static r => new ListKey(r.Id), ct);
+
+    /// <summary>Checks batch existence and loads its batch continuations inside one read-only transaction.</summary>
+    public Task<Page<BatchRow>?> GetBatchBatchContinuationsFragmentAsync(Guid batchId, string? after, CancellationToken ct) =>
+        LoadCreatedAtThenKeysetAsync(BatchCreatedAtSql, batchId, after, CursorShape.Id, BatchContinuationsSql, BatchContinuationsAfterSql,
+            _ => ps => P.Add(ps, "parent", batchId), static r => ReadBatchRow(r, 0), static r => new ListKey(r.Id), ct);
 
     public Task<Page<BatchRow>> ListBatchContinuationsAsync(Guid parentId, string? after, CancellationToken ct) =>
         KeysetAsync(BatchContinuationsSql, BatchContinuationsAfterSql, after, CursorShape.Id, ps => P.Add(ps, "parent", parentId),
@@ -122,12 +174,19 @@ internal sealed partial class DashboardStore
         KeysetAsync(NestedBatchesSql, NestedBatchesAfterSql, after, CursorShape.Id, ps => P.Add(ps, "batch", batchId),
             static r => ReadBatchRow(r, 0), static r => new ListKey(r.Id), ct);
 
-    /// <summary>Lists batches (§6.1): direct PK LIMIT when unfiltered, chunked scan when filtered by state (§6.3).</summary>
+    /// <summary>Lists batches (§6.1): direct PK LIMIT when unfiltered, batches_open partial index for non-Succeeded filters, chunked scan for Succeeded.</summary>
     public Task<Page<BatchRow>> ListBatchesAsync(BatchState? state, string? after, CancellationToken ct)
     {
         if (state is not { } filter)
+        {
             return KeysetAsync(BatchesSql, BatchesAfterSql, after, CursorShape.Id, static _ => { },
                 static r => ReadBatchRow(r, 0), static r => new ListKey(r.Id), ct);
+        }
+        if (filter != BatchState.Succeeded)
+        {
+            return PortionPageAsync(BatchesOpenPortionSql, BatchesOpenAfterPortionSql, after, CursorShape.Id,
+                ps => P.Add(ps, "state", (short)filter), ReadBatchRow, static r => new ListKey(r.Id), ct);
+        }
         return PortionPageAsync(BatchesPortionSql, BatchesAfterPortionSql, after, CursorShape.Id, ps => P.Add(ps, "state", (short)filter),
             ReadBatchRow, static r => new ListKey(r.Id), ct);
     }
@@ -152,21 +211,51 @@ internal sealed partial class DashboardStore
     /// <summary>UUIDv7 lower bound one day before creation to allow for client clock skew (§6.2).</summary>
     private static Guid LowerBound(DateTimeOffset createdAt) => UuidV7.LowerBound(createdAt.AddDays(-1));
 
-    /// <summary>Keyset page returning up to PageSize + 1 rows after the cursor (or after_text for Text shape).</summary>
+    /// <summary>Keyset page returning up to pageSize + 1 rows after the cursor (or after_text for Text shape).</summary>
     private async Task<Page<T>> KeysetAsync<T>(string firstSql, string afterSql, string? after, CursorShape shape,
-        Action<NpgsqlParameterCollection> bind, Func<NpgsqlDataReader, T> readRow, Func<T, ListKey> keyOf, CancellationToken ct)
+        Action<NpgsqlParameterCollection> bind, Func<NpgsqlDataReader, T> readRow, Func<T, ListKey> keyOf, CancellationToken ct,
+        int pageSize = PageSize)
     {
         var key = Cursor.Decode(after, shape);
         var fetched = await ReadAsync(key is null ? firstSql : afterSql, ps =>
         {
-            P.Add(ps, "limit", PageSize + 1);
+            P.Add(ps, "limit", pageSize + 1);
             bind(ps);
             if (shape != CursorShape.Text)
+            {
                 BindAfter(ps, key);
+            }
             else if (key is { } k)
+            {
                 P.Add(ps, "after_text", k.Text!);
+            }
         }, (r, c) => r.ReadAllAsync(readRow, c), ct);
-        return LimitPage(fetched, keyOf, shape);
+        return LimitPage(fetched, keyOf, shape, pageSize);
+    }
+
+    private async Task<Page<T>?> LoadCreatedAtThenKeysetAsync<T>(string createdAtSql, Guid parentId, string? after, CursorShape shape,
+        string firstSql, string afterSql, Func<DateTimeOffset, Action<NpgsqlParameterCollection>> bindFactory,
+        Func<NpgsqlDataReader, T> readRow, Func<T, ListKey> keyOf, CancellationToken ct, int pageSize = PageSize)
+    {
+        // Decode cursor before acquiring a connection or transaction.
+        var key = Cursor.Decode(after, shape);
+        return await InReadTransactionAsync<Page<T>?>(async (session, txCt) =>
+        {
+            var createdAt = await session.QueryAsync(createdAtSql, ps => P.Add(ps, "id", parentId),
+                static async (r, c) => await r.ReadAsync(c) ? r.GetFieldValue<DateTimeOffset>(0) : (DateTimeOffset?)null, txCt);
+            if (createdAt is not { } created)
+            {
+                return null;
+            }
+            var bind = bindFactory(created);
+            var fetched = await session.QueryAsync(key is null ? firstSql : afterSql, ps =>
+            {
+                P.Add(ps, "limit", pageSize + 1);
+                bind(ps);
+                BindAfter(ps, key);
+            }, (r, c) => r.ReadAllAsync(readRow, c), txCt);
+            return LimitPage(fetched, keyOf, shape, pageSize);
+        }, ct);
     }
 
     private static RelatedJobRow ReadRelatedJobRow(NpgsqlDataReader r) => new(r.GetGuid(0), r.GetString(1), r.GetString(2),

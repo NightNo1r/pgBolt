@@ -4,7 +4,8 @@
 }
 @foreach (var b in Page.Rows)
 {
-    <li><a href="batches/@b.Id">@b.Id</a> <StateBadge Batch="b.State" /> @b.Succeeded / @b.Total <Time Utc="b.CreatedAt" /></li>
+    var cond = DashboardText.ContinuationLabel(lang, b.Condition);
+    <li><a href="batches/@b.Id">@b.Id</a> <StateBadge Batch="b.State" />@if (cond is not null) { <text> <span class="muted">@cond</span></text> } @b.Succeeded / @b.Total <Time Utc="b.CreatedAt" /></li>
 }
 @if (Page.Rows.Count == 0)
 {

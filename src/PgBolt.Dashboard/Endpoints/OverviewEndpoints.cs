@@ -20,7 +20,7 @@ internal static class OverviewEndpoints
                 [nameof(OverviewPage.Data)] = await store.GetOverviewAsync(http.RequestAborted),
                 [nameof(OverviewPage.Context)] = context,
             });
-        });
+        }, policyMask: DashboardCapabilities.None);
         DashboardRoutes.Get(g, "/overview/hour", async (HttpContext http, DashboardStore store) =>
         {
             var context = DashboardContext.Of(http);
@@ -29,7 +29,7 @@ internal static class OverviewEndpoints
                 [nameof(HourPanel.Data)] = await store.GetOverviewAsync(http.RequestAborted),
                 [nameof(HourPanel.Context)] = context,
             }, partial: true);
-        });
+        }, policyMask: DashboardCapabilities.None);
         DashboardRoutes.Get(g, "/overview/day", async (HttpContext http, DashboardStore store) =>
         {
             var context = DashboardContext.Of(http);
@@ -38,7 +38,7 @@ internal static class OverviewEndpoints
                 [nameof(DayPanel.Points)] = await store.GetThroughputDayAsync(http.RequestAborted),
                 [nameof(DayPanel.Context)] = context,
             }, partial: true);
-        });
+        }, policyMask: DashboardCapabilities.None);
         DashboardRoutes.Get(g, "/queues", async (HttpContext http, DashboardStore store, IQueueSettingsManager settings) =>
         {
             var context = DashboardContext.Of(http);
@@ -47,7 +47,7 @@ internal static class OverviewEndpoints
                 [nameof(QueuesPage.Queues)] = await QueueLinesAsync(store, settings, null, http.RequestAborted),
                 [nameof(QueuesPage.Context)] = context,
             });
-        });
+        }, policyMask: DashboardCapabilities.QueueSettings);
         DashboardRoutes.Get(g, "/queues/rows", async (HttpContext http, DashboardStore store, IQueueSettingsManager settings) =>
         {
             var context = DashboardContext.Of(http);
@@ -56,7 +56,7 @@ internal static class OverviewEndpoints
                 [nameof(QueueRows.Queues)] = await QueueLinesAsync(store, settings, null, http.RequestAborted),
                 [nameof(QueueRows.Context)] = context,
             }, partial: true);
-        });
+        }, policyMask: DashboardCapabilities.QueueSettings);
         DashboardRoutes.Get(g, "/servers", async (HttpContext http, DashboardStore store) =>
         {
             var context = DashboardContext.Of(http);
@@ -65,22 +65,24 @@ internal static class OverviewEndpoints
                 [nameof(ServersPage.Data)] = await store.GetServersAsync(http.RequestAborted),
                 [nameof(ServersPage.Context)] = context,
             });
-        });
+        }, policyMask: DashboardCapabilities.None);
         DashboardRoutes.Get(g, "/types", async (string? q, HttpContext http, DashboardStore store) =>
         {
             var context = DashboardContext.Of(http);
             q = string.IsNullOrWhiteSpace(q) ? null : q.Trim();
             var types = await store.ListJobTypesAsync(http.RequestAborted);
             if (q is not null)
+            {
                 types = [.. types.Where(t => t.Name.Contains(q, StringComparison.OrdinalIgnoreCase)
                     || t.DefaultQueue.Contains(q, StringComparison.OrdinalIgnoreCase))];
+            }
             return await DashboardView.PageAsync<JobTypesPage>(http, DashboardText.NavTypes(context.Language), new Dictionary<string, object?>
             {
                 [nameof(JobTypesPage.Types)] = types,
                 [nameof(JobTypesPage.Search)] = q,
                 [nameof(JobTypesPage.Context)] = context,
             });
-        });
+        }, policyMask: DashboardCapabilities.Enqueue);
     }
 
     /// <summary>

@@ -349,6 +349,33 @@ public sealed class EnqueueTests(PostgresFixture pg)
         Assert.Equal(HttpStatusCode.NotFound, status);
     }
 
+    [Fact]
+    public async Task Enqueue_accepts_unique_conflict_cooldown_and_headers()
+    {
+        await using var db = await TestDb.CreateAsync(pg, ConnectionMode.Direct);
+        await using var host = await DashboardHost.StartAsync(db);
+        await PublishAsync(host);
+
+        var form = await OkAsync(host.GetAsync("/pgbolt/types/enqueue?name=" + Order));
+        Assert.Contains("name=\"uniqueConflict\"", form, StringComparison.Ordinal);
+        Assert.Contains("name=\"uniqueCooldown\"", form, StringComparison.Ordinal);
+        Assert.Contains("name=\"headers\"", form, StringComparison.Ordinal);
+
+        var badHeaders = await BadRequestAsync(host.PostAsync(EnqueuePath,
+            TestSchemas.OrderForm().With("headers", """{"a":123}""")));
+        Assert.Contains("pgbolt-field-error", badHeaders, StringComparison.Ordinal);
+
+        var created = await OkAsync(host.PostAsync(EnqueuePath,
+            TestSchemas.OrderForm()
+                .With("uniqueKey", "uk-v004")
+                .With("uniqueConflict", "Replace")
+                .With("uniqueCooldown", "30")
+                .With("headers", """{"tenant":"acme"}""")));
+        var job = (await Client(host).GetAsync(new JobId(JobLink(created)), Ct))!;
+        Assert.NotNull(job.Headers);
+        Assert.Equal("acme", job.Headers!["tenant"]);
+    }
+
     /// <summary>Клиент, у которого задача с ключом успела завершиться между запросами (core §5.1): EnqueueResult(null, false).</summary>
     /// <summary>EnqueueAsync по имени — заданный ответ вместо core.</summary>
     private sealed class EnqueueStubClient(IJobClient inner, Func<string, EnqueueResult> enqueue) : DelegatingJobClient(inner)

@@ -33,7 +33,7 @@ else
             var ok = (int)Math.Round(p.Succeeded * 100.0 / max);
             var fail = (int)Math.Round((p.Succeeded + p.Failed) * 100.0 / max) - ok;
             <g>
-                <title>@p.BucketUtc.ToString("yyyy-MM-dd HH:mm 'UTC'", CultureInfo.InvariantCulture): succeeded @p.Succeeded, failed @p.Failed, retried @p.Retried</title>
+                <title>@DashboardText.ThroughputTitle(Context?.Language ?? DashboardLanguage.English, p.BucketUtc.ToString("yyyy-MM-dd HH:mm 'UTC'", CultureInfo.InvariantCulture), p.Succeeded, p.Failed, p.Retried)</title>
                 <rect class="ok" x="@(i * 10 + 1)" y="@(100 - ok)" width="8" height="@ok"></rect>
                 <rect class="fail" x="@(i * 10 + 1)" y="@(100 - ok - fail)" width="8" height="@fail"></rect>
             </g>

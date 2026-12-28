@@ -252,6 +252,19 @@ public sealed partial class OverviewPagesTests(PostgresFixture pg)
         Assert.DoesNotContain("types/enqueue", hidden, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task Queues_page_shows_oldest_ready_seconds_lag()
+    {
+        await using var db = await TestDb.CreateAsync(pg, ConnectionMode.Direct);
+        await db.ExecAsync("INSERT INTO {schema}.queue_stats (queue, scheduled, enqueued, processing, awaiting, measured_at, oldest_ready_seconds) VALUES ('laggy', 0, 5, 0, 0, now(), 125.4)");
+        await using var host = await DashboardHost.StartAsync(db);
+
+        var page = await BodyAsync(host.GetAsync("/pgbolt/queues"));
+
+        Assert.Contains("<th>Lag</th>", page, StringComparison.Ordinal);
+        Assert.Contains("2m 5s", page, StringComparison.Ordinal);
+    }
+
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     private static async Task<string> BodyAsync(Task<HttpResponseMessage> request)

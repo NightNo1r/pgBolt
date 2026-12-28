@@ -1,4 +1,5 @@
 using Microsoft.AspNetCore.Http;
+using Npgsql;
 
 namespace PgBolt.Dashboard;
 
@@ -57,6 +58,12 @@ public sealed class PgBoltDashboardOptions
     /// <summary>Maximum request body or JSON arguments size when enqueuing a job through the UI (default 256 KB).</summary>
     public int MaxEnqueueBodyBytes { get; set; } = 256 * 1024;
 
+    /// <summary>Maximum number of dashboard database queries executed concurrently (default 16).</summary>
+    public int MaxConcurrentQueries { get; set; } = 16;
+
+    /// <summary>Optional dedicated data source (for example a read replica) for dashboard reads. Defaults to the primary PgBolt data source.</summary>
+    public NpgsqlDataSource? ReadDataSource { get; set; }
+
     /// <summary>
     /// Allows remote access without authorization on the dashboard route group.
     /// </summary>
@@ -85,9 +92,13 @@ public sealed class PgBoltDashboardOptions
     internal void Validate()
     {
         if (QueryTimeout < TimeSpan.FromMilliseconds(1) || QueryTimeout > MaxInterval)
+        {
             throw new InvalidOperationException("PgBolt dashboard: QueryTimeout must be in [1 ms, 1 day].");
+        }
         if (RefreshInterval < TimeSpan.FromSeconds(1) || RefreshInterval > MaxInterval)
+        {
             throw new InvalidOperationException("PgBolt dashboard: RefreshInterval must be in [1 s, 1 day].");
+        }
         ValidateInterval(ScanBudget, nameof(ScanBudget));
         ValidateInterval(ServerStaleAfter, nameof(ServerStaleAfter));
         ValidateInterval(StatsStaleAfter, nameof(StatsStaleAfter));
@@ -95,7 +106,13 @@ public sealed class PgBoltDashboardOptions
         ValidatePolicy(QueueSettingsPolicy, nameof(QueueSettingsPolicy));
         ValidatePolicy(EnqueuePolicy, nameof(EnqueuePolicy));
         if (MaxEnqueueBodyBytes <= 0)
+        {
             throw new InvalidOperationException("PgBolt dashboard: MaxEnqueueBodyBytes must be positive.");
+        }
+        if (MaxConcurrentQueries < 1)
+        {
+            throw new InvalidOperationException("PgBolt dashboard: MaxConcurrentQueries must be at least 1.");
+        }
     }
 
     private static void ValidatePolicy(string? policy, string name)

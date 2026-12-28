@@ -72,9 +72,17 @@ internal static class ActionEndpoints
         var jobView = ParseView(view);
         var tab = DashboardRoutes.OptionalEnum<JobState>(kind, "kind");
         var audit = AuditContext.From(http);
-        var outcome = await RunJobAsync(client, action, id, audit, logger, http.RequestAborted);
+        string? customReason = null;
+        if (action == "cancel" && http.Request.HasFormContentType)
+        {
+            var form = await http.Request.ReadFormAsync(http.RequestAborted);
+            customReason = CleanOptional(form, "reason");
+        }
+        var outcome = await RunJobAsync(client, action, id, audit, customReason, logger, logResult: true, http.RequestAborted);
         if (!outcome.Found)
+        {
             throw new DashboardNotFoundException($"job {id} not found");
+        }
         var job = outcome.Job ?? await JobEndpoints.GetJobAsync(client, id, http.RequestAborted);
         Notify(http, outcome.Message);
         var context = DashboardContext.Of(http);
@@ -100,8 +108,13 @@ internal static class ActionEndpoints
         var ids = form["ids"].Select(v => Guid.TryParse(v, out var id) ? id : throw new DashboardBadRequestException($"invalid job id: {v}"))
             .Distinct().ToList();
         if (ids.Count > MaxSelected)
+        {
             throw new DashboardBadRequestException($"at most {MaxSelected} jobs per request");
-        var (done, notApplicable) = await RunBulkIdsAsync(ids, action, http, client, logger);
+        }
+        var customReason = action == "cancel" ? CleanOptional(form, "reason") : null;
+        var (done, notApplicable) = await RunBulkIdsAsync(ids, action, customReason, http, client, logger);
+        Log(logger, http, $"bulk {action}", "jobs", $"done={done}, na={notApplicable.Count}",
+            $"count={ids.Count},sampleIds={SampleIds(ids)}");
         var context = DashboardContext.Of(http);
         return await DashboardView.PageAsync<ActionSummary>(http, "", new Dictionary<string, object?>
         {
@@ -116,28 +129,46 @@ internal static class ActionEndpoints
     {
         var action = form["action"].ToString();
         if (action is not ("cancel" or "requeue"))
+        {
             throw new DashboardBadRequestException($"invalid bulk filter action: {action}");
+        }
         var kind = DashboardRoutes.OptionalEnum<JobState>(form["kind"].ToString(), "kind")
             ?? throw new DashboardBadRequestException("kind is required");
         if (action == "requeue" && kind is not (JobState.Failed or JobState.Cancelled))
+        {
             throw new DashboardBadRequestException("bulk requeue is allowed only for Failed or Cancelled jobs");
+        }
         if (action == "cancel" && kind is not (JobState.Scheduled or JobState.Enqueued or JobState.Processing or JobState.Awaiting))
+        {
             throw new DashboardBadRequestException("bulk cancel is allowed only for non-terminal jobs");
+        }
 
-        static string? Clean(IFormCollection f, string key) =>
-            f[key].ToString().Trim() is { Length: > 0 } value ? value : null;
+        var queue = CleanOptional(form, "queue");
+        var type = CleanOptional(form, "type");
+        var q = CleanOptional(form, "q");
+        var customReason = action == "cancel" ? CleanOptional(form, "reason") : null;
+        var from = JobEndpoints.ParseOptionalUtc(CleanOptional(form, "from"), "from");
+        var to = JobEndpoints.ParseOptionalUtc(CleanOptional(form, "to"), "to");
+        var context = DashboardContext.Of(http);
 
-        var queue = Clean(form, "queue");
-        var type = Clean(form, "type");
-        var q = Clean(form, "q");
-        var from = JobEndpoints.ParseOptionalUtc(Clean(form, "from"), "from");
-        var to = JobEndpoints.ParseOptionalUtc(Clean(form, "to"), "to");
+        if (action == "requeue" && kind == JobState.Failed && q is null)
+        {
+            var bulk = await client.RequeueManyAsync(new FailedJobFilter(queue, type, from, to, MaxFilterBulk), http.RequestAborted);
+            Log(logger, http, $"bulk-filter {action}", $"jobs {kind}", $"done={bulk.Requeued}, na={bulk.Skipped}",
+                $"kind={kind},queue={queue},type={type},count={bulk.Requeued + bulk.Skipped}");
+            return await DashboardView.PageAsync<ActionSummary>(http, "", new Dictionary<string, object?>
+            {
+                [nameof(ActionSummary.Done)] = bulk.Requeued,
+                [nameof(ActionSummary.NotApplicable)] = Array.Empty<(Guid, string)>(),
+                [nameof(ActionSummary.SkippedCount)] = bulk.Skipped,
+                [nameof(ActionSummary.Context)] = context,
+            }, partial: true);
+        }
 
         var ids = await store.ListJobIdsForBulkAsync(kind, queue, type, q, from, to, MaxFilterBulk, http.RequestAborted);
-        var (done, notApplicable) = await RunBulkIdsAsync(ids, action, http, client, logger);
+        var (done, notApplicable) = await RunBulkIdsAsync(ids, action, customReason, http, client, logger);
         Log(logger, http, $"bulk-filter {action}", $"jobs {kind}", $"done={done}, na={notApplicable.Count}",
-            $"kind={kind},queue={queue},type={type},q={q},count={ids.Count}");
-        var context = DashboardContext.Of(http);
+            $"kind={kind},queue={queue},type={type},q={q},count={ids.Count},sampleIds={SampleIds(ids)}");
         return await DashboardView.PageAsync<ActionSummary>(http, "", new Dictionary<string, object?>
         {
             [nameof(ActionSummary.Done)] = done,
@@ -146,8 +177,21 @@ internal static class ActionEndpoints
         }, partial: true);
     }
 
+    private static string? CleanOptional(IFormCollection f, string key) =>
+        f[key].ToString().Trim() is { Length: > 0 } value ? value : null;
+
+    private static string SampleIds(IReadOnlyList<Guid> ids)
+    {
+        if (ids.Count == 0)
+        {
+            return "";
+        }
+        var take = Math.Min(ids.Count, 5);
+        return string.Join(',', ids.Take(take));
+    }
+
     private static async Task<(int Done, List<(Guid Id, string Message)> NotApplicable)> RunBulkIdsAsync(
-        IReadOnlyList<Guid> ids, string action, HttpContext http, IJobClient client, ILogger logger)
+        IReadOnlyList<Guid> ids, string action, string? customReason, HttpContext http, IJobClient client, ILogger logger)
     {
         // Resolve request-scoped audit metadata once before parallel execution so worker threads never touch HttpContext.
         var audit = AuditContext.From(http);
@@ -160,11 +204,15 @@ internal static class ActionEndpoints
         };
         await Parallel.ForEachAsync(ids, parallelOptions, async (id, ct) =>
         {
-            var outcome = await RunJobAsync(client, action, id, audit, logger, ct);
+            var outcome = await RunJobAsync(client, action, id, audit, customReason, logger, logResult: false, ct);
             if (outcome.Done)
+            {
                 Interlocked.Increment(ref done);
+            }
             else
+            {
                 notApplicable.Add((id, outcome.Message));
+            }
         });
         return (done, [.. notApplicable]);
     }
@@ -324,14 +372,15 @@ internal static class ActionEndpoints
             : throw new DashboardBadRequestException($"value must be an integer between 1 and {max}");
 
     private static async Task<JobOutcome> RunJobAsync(IJobClient client, string action, Guid id,
-        AuditContext audit, ILogger logger, CancellationToken ct)
+        AuditContext audit, string? customReason, ILogger logger, bool logResult, CancellationToken ct)
     {
         var lang = audit.Lang;
         var job = new JobId(id);
         var notFound = new JobOutcome(false, false, DashboardText.NotifJobNotFound(lang));
+        var cancelReason = customReason ?? $"dashboard: {audit.OperatorName}";
         JobOutcome outcome = action switch
         {
-            "cancel" => await client.CancelAsync(job, $"dashboard: {audit.OperatorName}", ct) switch
+            "cancel" => await client.CancelAsync(job, cancelReason, ct) switch
             {
                 CancelResult.NotFound => notFound,
                 CancelResult.AlreadyFinished => new(true, false, DashboardText.NotifAlreadyFinished(lang)),
@@ -349,7 +398,10 @@ internal static class ActionEndpoints
                 _ => new(true, true, DashboardText.NotifRequeued(lang)),
             },
         };
-        Log(logger, audit, action, $"job {id}", outcome.Message);
+        if (logResult)
+        {
+            Log(logger, audit, action, $"job {id}", outcome.Message);
+        }
         return outcome;
     }
 

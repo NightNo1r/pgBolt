@@ -18,7 +18,8 @@ public sealed record BatchRow(Guid Id, BatchState State, int Total, int Succeede
 
 /// <summary>Internal dashboard queue snapshot from queue_stats with a count of live servers.</summary>
 [EditorBrowsable(EditorBrowsableState.Never)]
-public sealed record QueueRow(string Name, long Scheduled, long Enqueued, long Processing, long Awaiting, int Servers, DateTime? MeasuredAt);
+public sealed record QueueRow(string Name, long Scheduled, long Enqueued, long Processing, long Awaiting, int Servers, DateTime? MeasuredAt,
+    double? OldestReadySeconds = null);
 
 /// <summary>
 /// Internal dashboard queue row with snapshot, settings and live lease count. Without a queue_settings row, both

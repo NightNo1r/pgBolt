@@ -1,4 +1,5 @@
 using System.Text.Json;
+using PgBolt.Dashboard.Views;
 
 namespace PgBolt.Dashboard.Forms;
 
@@ -8,52 +9,65 @@ namespace PgBolt.Dashboard.Forms;
 /// </summary>
 internal static class ArgsValidator
 {
-    public static IReadOnlyList<FieldError> Validate(IReadOnlyList<FormField> fields, JsonElement args)
+    public static IReadOnlyList<FieldError> Validate(IReadOnlyList<FormField> fields, JsonElement args,
+        DashboardLanguage lang = DashboardLanguage.English)
     {
         if (args.ValueKind != JsonValueKind.Object)
-            return [new("", "expected an object")];
+        {
+            return [new("", DashboardText.ValExpectedObject(lang))];
+        }
         List<FieldError>? errors = null;
-        ValidateObject(fields, args, ref errors);
+        ValidateObject(fields, args, lang, ref errors);
         return errors ?? (IReadOnlyList<FieldError>)[];
     }
 
-    private static void ValidateObject(IReadOnlyList<FormField> fields, JsonElement obj, ref List<FieldError>? errors)
+    private static void ValidateObject(IReadOnlyList<FormField> fields, JsonElement obj, DashboardLanguage lang,
+        ref List<FieldError>? errors)
     {
         foreach (var field in fields)
         {
             if (!obj.TryGetProperty(field.Name, out var value))
             {
                 if (field.Required)
-                    (errors ??= []).Add(new(field.Path, "required field"));
+                {
+                    (errors ??= []).Add(new(field.Path, DashboardText.ValRequired(lang)));
+                }
                 continue;
             }
             if (value.ValueKind == JsonValueKind.Null)
             {
                 if (!field.Nullable)
-                    (errors ??= []).Add(new(field.Path, "cannot be null"));
+                {
+                    (errors ??= []).Add(new(field.Path, DashboardText.ValNotNull(lang)));
+                }
                 continue;
             }
             if (field.Kind == FieldKind.Object && value.ValueKind == JsonValueKind.Object)
             {
-                ValidateObject(field.Children, value, ref errors);
+                ValidateObject(field.Children, value, lang, ref errors);
                 continue;
             }
-            if (Error(field, value) is { } message)
+            if (Error(field, value, lang) is { } message)
+            {
                 (errors ??= []).Add(new(field.Path, message));
+            }
         }
     }
 
-    private static string? Error(FormField field, JsonElement value) => field.Kind switch
+    private static string? Error(FormField field, JsonElement value, DashboardLanguage lang) => field.Kind switch
     {
-        FieldKind.String when value.ValueKind != JsonValueKind.String => "expected a string",
+        FieldKind.String when value.ValueKind != JsonValueKind.String => DashboardText.ValExpectedString(lang),
         // Parsed with System.Text.Json rules to match deserialization at job execution time.
-        FieldKind.DateTime when value.ValueKind != JsonValueKind.String || !value.TryGetDateTimeOffset(out _) => "expected an ISO 8601 timestamp",
-        FieldKind.Uuid when value.ValueKind != JsonValueKind.String || !value.TryGetGuid(out _) => "expected a UUID",
-        FieldKind.Integer when value.ValueKind != JsonValueKind.Number || !value.TryGetInt64(out _) => "expected an integer",
-        FieldKind.Number when value.ValueKind != JsonValueKind.Number => "expected a number",
-        FieldKind.Boolean when value.ValueKind is not (JsonValueKind.True or JsonValueKind.False) => "expected true or false",
-        FieldKind.Enum when value.ValueKind != JsonValueKind.String || !EnumContains(field.EnumValues, value) => "value is not in the list",
-        FieldKind.Object => "expected an object",
+        FieldKind.DateTime when value.ValueKind != JsonValueKind.String || !value.TryGetDateTimeOffset(out _) =>
+            DashboardText.ValExpectedIso(lang),
+        FieldKind.Uuid when value.ValueKind != JsonValueKind.String || !value.TryGetGuid(out _) => DashboardText.ValExpectedUuid(lang),
+        FieldKind.Integer when value.ValueKind != JsonValueKind.Number || !value.TryGetInt64(out _) =>
+            DashboardText.ValExpectedInteger(lang),
+        FieldKind.Number when value.ValueKind != JsonValueKind.Number => DashboardText.ValExpectedNumber(lang),
+        FieldKind.Boolean when value.ValueKind is not (JsonValueKind.True or JsonValueKind.False) => DashboardText.ValExpectedBool(lang),
+        FieldKind.Enum when value.ValueKind != JsonValueKind.String || !EnumContains(field.EnumValues, value) =>
+            DashboardText.ValEnumInvalid(lang),
+        FieldKind.Object => DashboardText.ValExpectedObject(lang),
         _ => null,
     };
 

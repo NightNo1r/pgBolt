@@ -1,7 +1,7 @@
 @{
     var lang = Context?.Language ?? DashboardLanguage.English;
 }
-<h1>Batches</h1>
+<h1>@DashboardText.NavBatches(lang)</h1>
 <nav class="pgbolt-tabs">
     <a href="batches" aria-current="@(State is null ? "page" : null)">@DashboardText.All(lang)</a>
     @foreach (var s in AllStates)

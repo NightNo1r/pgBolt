@@ -2,7 +2,7 @@
     var lang = Context.Language;
 }
 <tr>
-    @if (Context.CanAct)
+    @if (Context.CanAct && Kind != JobState.Succeeded)
     {
         <td><input type="checkbox" name="ids" value="@Row.Id" aria-label="@DashboardText.Select(lang)"></td>
     }

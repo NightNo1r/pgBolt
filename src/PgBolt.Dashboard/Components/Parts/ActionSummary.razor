@@ -1,7 +1,8 @@
 @{
     var lang = Context?.Language ?? DashboardLanguage.English;
+    var totalSkipped = NotApplicable.Count + SkippedCount;
 }
-<p>@DashboardText.SummaryPrefix(lang, Done, NotApplicable.Count)</p>
+<p>@DashboardText.SummaryPrefix(lang, Done, totalSkipped)</p>
 @if (NotApplicable.Count > 0)
 {
     <ul>
@@ -15,5 +16,6 @@
 @code {
     [Parameter] public int Done { get; set; }
     [Parameter] public IReadOnlyList<(Guid Id, string Message)> NotApplicable { get; set; } = [];
+    [Parameter] public int SkippedCount { get; set; }
     [Parameter] public DashboardContext? Context { get; set; }
 }

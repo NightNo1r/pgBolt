@@ -3,6 +3,16 @@ using Microsoft.AspNetCore.Routing;
 
 namespace PgBolt.Dashboard.Endpoints;
 
+[Flags]
+internal enum DashboardCapabilities : byte
+{
+    None = 0,
+    Action = 1,
+    QueueSettings = 2,
+    Enqueue = 4,
+    All = Action | QueueSettings | Enqueue,
+}
+
 internal enum DashboardCapability : byte
 {
     View = 0,
@@ -12,18 +22,29 @@ internal enum DashboardCapability : byte
 }
 
 /// <summary>
-/// Endpoint metadata marker storing local template segment count (for base path calculation), asset flag, and required capability.
+/// Endpoint metadata marker storing local template segment count (for base path calculation), asset flag, required
+/// POST capability, and policy evaluation mask.
 /// </summary>
-internal sealed record DashboardEndpoint(int LocalSegments, bool Asset = false, DashboardCapability Capability = DashboardCapability.View);
+internal sealed record DashboardEndpoint(int LocalSegments, bool Asset = false, DashboardCapability Capability = DashboardCapability.View,
+    DashboardCapabilities PolicyMask = DashboardCapabilities.All);
 
 internal static class DashboardRoutes
 {
-    public static RouteHandlerBuilder Get(RouteGroupBuilder g, string pattern, Delegate handler, bool asset = false) =>
-        g.MapGet(pattern, handler).WithMetadata(new DashboardEndpoint(Segments(pattern), asset, DashboardCapability.View));
+    public static RouteHandlerBuilder Get(RouteGroupBuilder g, string pattern, Delegate handler, bool asset = false,
+        DashboardCapabilities policyMask = DashboardCapabilities.All) =>
+        g.MapGet(pattern, handler).WithMetadata(new DashboardEndpoint(Segments(pattern), asset, DashboardCapability.View, policyMask));
 
     public static RouteHandlerBuilder Post(RouteGroupBuilder g, string pattern, Delegate handler,
-        DashboardCapability capability = DashboardCapability.Action) =>
-        g.MapPost(pattern, handler).WithMetadata(new DashboardEndpoint(Segments(pattern), Asset: false, capability));
+        DashboardCapability capability = DashboardCapability.Action)
+    {
+        var mask = capability switch
+        {
+            DashboardCapability.QueueSettings => DashboardCapabilities.QueueSettings,
+            DashboardCapability.Enqueue => DashboardCapabilities.Enqueue,
+            _ => DashboardCapabilities.Action,
+        };
+        return g.MapPost(pattern, handler).WithMetadata(new DashboardEndpoint(Segments(pattern), Asset: false, capability, mask));
+    }
 
     /// <summary>Optional enum query parameter: returns null when empty, throws 400 on unknown value.</summary>
     public static T? OptionalEnum<T>(string? value, string what) where T : struct, Enum =>

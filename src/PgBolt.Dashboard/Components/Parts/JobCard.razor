@@ -15,10 +15,18 @@
         <dt>@DashboardText.StartedHeader(lang)</dt><dd><Time Utc="Job.StartedAt?.UtcDateTime" /></dd>
         <dt>@DashboardText.FinishedHeader(lang)</dt><dd><Time Utc="Job.FinishedAt?.UtcDateTime" /></dd>
         <dt>@DashboardText.ServerHeader(lang)</dt><dd>@Job.ServerId</dd>
-        <dt>Unique key</dt><dd>@Job.UniqueKey</dd>
+        <dt>@DashboardText.UniqueKeyLabel(lang)</dt><dd>@Job.UniqueKey</dd>
         @if (Job.CancellationRequested)
         {
             <dt>@DashboardText.CancelLabel(lang)</dt><dd>@DashboardText.RequestedLabel(lang)</dd>
+        }
+        @if (!string.IsNullOrEmpty(Job.CancelReason))
+        {
+            <dt>@DashboardText.CancelReasonLabel(lang)</dt><dd>@Job.CancelReason</dd>
+        }
+        @if (Job.Headers is { Count: > 0 } headers)
+        {
+            <dt>@DashboardText.HeadersLabel(lang)</dt><dd><pre>@FormatHeaders(Job.Name, headers, Context)</pre></dd>
         }
         @if (Job.RecurringJobId is { } recurring)
         {
@@ -91,8 +99,24 @@
     internal static string FormatArgs(string jobType, JsonElement args, DashboardContext context)
     {
         if (context.HideJobArgs)
+        {
             return DashboardText.Redacted(context.Language);
-        var json = Json(args);
+        }
+        return RedactJson(jobType, Json(args), context);
+    }
+
+    /// <summary>Formats job metadata headers with HideJobArgs and redactor policies applied fail-closed.</summary>
+    internal static string FormatHeaders(string jobType, IReadOnlyDictionary<string, string> headers, DashboardContext context)
+    {
+        if (context.HideJobArgs)
+        {
+            return DashboardText.Redacted(context.Language);
+        }
+        return RedactJson(jobType, JsonSerializer.Serialize(headers, Indented), context);
+    }
+
+    private static string RedactJson(string jobType, string json, DashboardContext context)
+    {
         try
         {
             if (context.Redactors is { Count: > 0 } redactors)
@@ -101,11 +125,15 @@
                 {
                     json = redactors[i].RedactArgs(jobType, json);
                     if (json is null)
+                    {
                         return DashboardText.Redacted(context.Language);
+                    }
                 }
             }
             if (context.ArgsRedactor is { } redactor)
+            {
                 json = redactor(jobType, json);
+            }
             return json ?? DashboardText.Redacted(context.Language);
         }
         catch

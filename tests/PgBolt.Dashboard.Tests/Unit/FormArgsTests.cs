@@ -75,4 +75,16 @@ public sealed class FormArgsTests
                 System.Buffers.ArrayPool<byte>.Shared.Return(buf);
         }
     }
+
+    [Fact]
+    public void Russian_language_localizes_form_errors()
+    {
+        var form = new FormCollection(new Dictionary<string, StringValues> { ["args.Ship.City"] = "", ["args.Ship.Zip"] = "x" });
+        var requiredFields = SchemaForm.TryBuild(TestSchemas.Of<Address>())!;
+
+        var (doc, errors) = FormArgs.ReadDocument(requiredFields, form, DashboardLanguage.Russian);
+        using var _ = doc;
+
+        Assert.Contains(errors, e => e.Path == "City" && e.Message == "обязательное поле");
+    }
 }

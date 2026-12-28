@@ -89,6 +89,9 @@
                 <label><span>@DashboardText.DelayLabel(Lang)</span> <input type="number" step="1" min="0" name="delay" value="@Value("delay")"> @FieldErrors("delay")</label>
                 <label><span>@DashboardText.RunAtLabel(Lang)</span> <input type="text" name="runAt" value="@Value("runAt")" placeholder="2026-10-05T12:00:00Z"> @FieldErrors("runAt")</label>
                 <label><span>unique_key</span> <input type="text" name="uniqueKey" value="@Value("uniqueKey")"> @FieldErrors("uniqueKey")</label>
+                <label><span>@DashboardText.UniqueConflictLabel(Lang)</span> <select name="uniqueConflict"><option value="Skip" selected="@(Value("uniqueConflict", "Skip") == "Skip")">Skip</option><option value="Replace" selected="@(Value("uniqueConflict") == "Replace")">Replace</option></select> @FieldErrors("uniqueConflict")</label>
+                <label><span>@DashboardText.UniqueCooldownLabel(Lang)</span> <input type="number" step="1" min="0" name="uniqueCooldown" value="@Value("uniqueCooldown")"> @FieldErrors("uniqueCooldown")</label>
+                <label><span>@DashboardText.HeadersOptionLabel(Lang)</span> <textarea name="headers" rows="3" placeholder="{&quot;correlationId&quot;:&quot;...&quot;}">@Value("headers")</textarea> @FieldErrors("headers")</label>
                 <label><span>@DashboardText.MaxAttemptsLabel(Lang)</span> <input type="number" step="1" min="1" name="maxAttempts" value="@Value("maxAttempts")" placeholder="@Type.DefaultMaxAttempts"> @FieldErrors("maxAttempts")</label>
                 @FieldErrors("options")
             </fieldset>

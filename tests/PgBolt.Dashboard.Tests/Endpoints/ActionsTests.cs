@@ -254,7 +254,9 @@ public sealed partial class ActionsTests(PostgresFixture pg)
     {
         await using var db = await TestDb.CreateAsync(pg, ConnectionMode.Direct);
         await using var host = await DashboardHost.StartAsync(db);
-        var id = await SeedAsync(db, host, 0, "scheduled");
+        var scheduled = await SeedAsync(db, host, 0, "scheduled");
+        var failed = await SeedAsync(db, host, 3, "none");
+        var succeeded = await SeedAsync(db, host, 2, "none");
 
         var page = await BodyAsync(host.GetAsync("/pgbolt/jobs/scheduled"));
 
@@ -263,8 +265,8 @@ public sealed partial class ActionsTests(PostgresFixture pg)
         var open = Regex.Match(form, "<form[^>]*>").Value;
         foreach (var attribute in new[] { "hx-post", "hx-target", "hx-swap" })
             Assert.DoesNotContain(attribute, open, StringComparison.Ordinal);
-        Assert.Contains($"name=\"ids\" value=\"{id}\"", form, StringComparison.Ordinal);
-        foreach (var action in new[] { "cancel", "trigger", "requeue" })
+        Assert.Contains($"name=\"ids\" value=\"{scheduled}\"", form, StringComparison.Ordinal);
+        foreach (var action in new[] { "cancel", "trigger" })
         {
             var button = Tag(form, $"hx-post=\"actions/jobs/{action}\"");
             Assert.StartsWith("<button", button, StringComparison.Ordinal);
@@ -272,6 +274,7 @@ public sealed partial class ActionsTests(PostgresFixture pg)
             Assert.Contains("hx-target=\"#bulk-result\"", button, StringComparison.Ordinal);
             Assert.Contains("hx-swap=\"innerHTML\"", button, StringComparison.Ordinal);
         }
+        Assert.DoesNotContain("hx-post=\"actions/jobs/requeue\"", form, StringComparison.Ordinal);
         Assert.All(Regex.Matches(form, "<a [^>]*href=\"jobs/[^\"]*\"[^>]*>").Select(m => m.Value), a =>
         {
             Assert.DoesNotContain("hx-target", a, StringComparison.Ordinal);
@@ -281,7 +284,19 @@ public sealed partial class ActionsTests(PostgresFixture pg)
         Assert.DoesNotContain("bulk-result", form.Replace("hx-target=\"#bulk-result\"", "", StringComparison.Ordinal), StringComparison.Ordinal);
         Assert.Contains("<div id=\"bulk-result\"", page, StringComparison.Ordinal);
 
-        var summary = await BodyAsync(PostAsync(host, "actions/jobs/trigger", id.ToString()));
+        await db.ExecAsync("INSERT INTO {schema}.job_events (job_id, at, kind) SELECT id, finished_at, 2 FROM {schema}.jobs WHERE id = @id",
+            ("id", failed));
+        var failedPage = await BodyAsync(host.GetAsync("/pgbolt/jobs/failed"));
+        Assert.Contains("hx-post=\"actions/jobs/requeue\"", failedPage, StringComparison.Ordinal);
+        Assert.DoesNotContain("hx-post=\"actions/jobs/cancel\"", failedPage, StringComparison.Ordinal);
+        Assert.DoesNotContain("hx-post=\"actions/jobs/trigger\"", failedPage, StringComparison.Ordinal);
+
+        var succeededPage = await BodyAsync(host.GetAsync("/pgbolt/jobs/succeeded"));
+        Assert.DoesNotContain("pgbolt-bulk", succeededPage, StringComparison.Ordinal);
+        Assert.DoesNotContain("data-pgbolt-select-all", succeededPage, StringComparison.Ordinal);
+        Assert.DoesNotContain($"name=\"ids\" value=\"{succeeded}\"", succeededPage, StringComparison.Ordinal);
+
+        var summary = await BodyAsync(PostAsync(host, "actions/jobs/trigger", scheduled.ToString()));
         Assert.Contains("Applied 1, not applicable 0", summary, StringComparison.Ordinal);
     }
 
@@ -418,6 +433,81 @@ public sealed partial class ActionsTests(PostgresFixture pg)
         Assert.Equal("not applicable: job is not Scheduled", message);
         Assert.Contains(">Enqueued</span>", row, StringComparison.Ordinal);
         Assert.Equal(1, reads);
+    }
+
+    [Fact]
+    public async Task Cancel_accepts_custom_reason_and_card_shows_reason_and_headers()
+    {
+        await using var db = await TestDb.CreateAsync(pg, ConnectionMode.Direct);
+        await using var host = await DashboardHost.StartAsync(db);
+        await PublishAsync(host);
+        var id = (await Client(host).EnqueueAsync("dash.job", EmptyArgs,
+            new EnqueueOptions { Headers = new Dictionary<string, string> { ["correlationId"] = "corr-42" } }, Ct)).Id!.Value.Value;
+
+        var before = await BodyAsync(host.GetAsync($"/pgbolt/jobs/{id}"));
+        Assert.Contains("name=\"reason\"", before, StringComparison.Ordinal);
+        Assert.Contains("corr-42", before, StringComparison.Ordinal);
+
+        var (card, message) = await ActAsync(host.PostAsync($"/pgbolt/actions/jobs/{id}/cancel?view=card",
+            [new("reason", "manual abort")]));
+
+        Assert.Equal("cancelled", message);
+        Assert.Contains("manual abort", card, StringComparison.Ordinal);
+        Assert.Equal("manual abort", (await Client(host).GetAsync(new JobId(id), Ct))!.CancelReason);
+    }
+
+    [Fact]
+    public async Task Bulk_filter_requeue_failed_without_q_delegates_to_RequeueManyAsync_and_logs_summary()
+    {
+        var logs = new ListLogger();
+        var requeueManyCalls = 0;
+        await using var db = await TestDb.CreateAsync(pg, ConnectionMode.Direct);
+        await using var host = await DashboardHost.StartAsync(db, builder: b =>
+        {
+            b.Logging.AddProvider(logs);
+            DelegatingJobClient.Replace(b, inner => new RequeueManySpyClient(inner, () => Interlocked.Increment(ref requeueManyCalls)));
+        });
+        await PublishAsync(host);
+        var ids = await Seeder(db, host).SeedJobsAsync(3, "dash.job", "default", 3, "none");
+        await db.ExecAsync("INSERT INTO {schema}.job_events (job_id, at, kind) SELECT id, finished_at, 2 FROM {schema}.jobs WHERE id = ANY(@ids)",
+            ("ids", ids));
+
+        var summary = await BodyAsync(host.PostAsync("/pgbolt/actions/jobs/bulk-filter",
+        [
+            new("action", "requeue"),
+            new("kind", "failed"),
+        ]));
+
+        Assert.Equal(1, requeueManyCalls);
+        Assert.Contains("Applied 3, not applicable 0", summary, StringComparison.Ordinal);
+        var auditLogs = logs.Entries.Where(e => e.Category == "PgBolt.Dashboard.Actions").ToList();
+        Assert.Single(auditLogs);
+        Assert.Contains("bulk-filter requeue", auditLogs[0].Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Bulk_ids_action_emits_single_summary_audit_log()
+    {
+        var logs = new ListLogger();
+        await using var db = await TestDb.CreateAsync(pg, ConnectionMode.Direct);
+        await using var host = await DashboardHost.StartAsync(db, builder: b => b.Logging.AddProvider(logs));
+        var ids = await Seeder(db, host).SeedJobsAsync(3, "dash.job", "default", 0, "scheduled");
+
+        var summary = await BodyAsync(PostAsync(host, "actions/jobs/trigger", [.. ids.Select(i => i.ToString())]));
+
+        Assert.Contains("Applied 3, not applicable 0", summary, StringComparison.Ordinal);
+        var auditLogs = logs.Entries.Where(e => e.Category == "PgBolt.Dashboard.Actions").ToList();
+        Assert.Single(auditLogs);
+        Assert.Contains("bulk trigger", auditLogs[0].Message, StringComparison.Ordinal);
+    }
+
+    private sealed class RequeueManySpyClient(IJobClient inner, Action onCall) : DelegatingJobClient(inner)
+    {
+        public override ValueTask<BulkRequeueResult> RequeueManyAsync(FailedJobFilter filter, CancellationToken ct = default)
+        {
+            onCall();
+            return base.RequeueManyAsync(filter, ct);
+        }
     }
 
     private sealed class CountingClient(IJobClient inner, Action onGet) : DelegatingJobClient(inner)

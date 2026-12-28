@@ -3,7 +3,7 @@
     var lang = Context.Language;
     var baseUrl = Search is null ? "recurring" : QueryHelpers.AddQueryString("recurring", "q", Search);
 }
-<h1>Recurring</h1>
+<h1>@DashboardText.NavRecurring(lang)</h1>
 <form class="pgbolt-filter" method="get" action="recurring" hx-push-url="true">
     <input name="q" value="@Search" placeholder="@DashboardText.FilterByNamePlaceholder(lang)">
     <button>@DashboardText.Apply(lang)</button>

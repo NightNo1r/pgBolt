@@ -77,6 +77,7 @@ button { cursor: pointer; background: var(--surface); }
 button.danger { color: var(--danger); }
 
 .pgbolt-error { border-left: 4px solid var(--danger); padding: 0.5rem 1rem; }
+.pgbolt-field-error { color: var(--danger); }
 .pgbolt-banner { border-left: 4px solid var(--warn); padding: 0.5rem 1rem; background: var(--surface); margin-bottom: 1rem; }
 .failed { color: var(--danger); }
 .muted { color: var(--muted); }

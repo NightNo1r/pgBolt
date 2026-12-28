@@ -22,6 +22,8 @@ public sealed class OptionsTests
         ["EnqueuePolicy blank"] = o => o.EnqueuePolicy = "",
         ["MaxEnqueueBodyBytes zero"] = o => o.MaxEnqueueBodyBytes = 0,
         ["MaxEnqueueBodyBytes negative"] = o => o.MaxEnqueueBodyBytes = -1,
+        ["MaxConcurrentQueries zero"] = o => o.MaxConcurrentQueries = 0,
+        ["MaxConcurrentQueries negative"] = o => o.MaxConcurrentQueries = -1,
     };
 
     public static TheoryData<string> InvalidCases => [.. Invalid.Keys];
@@ -50,6 +52,8 @@ public sealed class OptionsTests
         Assert.False(o.HideExceptionStackTraces);
         Assert.Null(o.ArgsRedactor);
         Assert.Equal(256 * 1024, o.MaxEnqueueBodyBytes);
+        Assert.Equal(16, o.MaxConcurrentQueries);
+        Assert.Null(o.ReadDataSource);
     }
 
     [Theory]
