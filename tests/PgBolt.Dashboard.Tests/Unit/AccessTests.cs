@@ -30,6 +30,10 @@ public sealed class AccessTests
     [InlineData("127.0.0.1", "X-Forwarded-For", "1.2.3.4", false)]
     [InlineData("127.0.0.1", "Forwarded", "for=1.2.3.4", false)]
     [InlineData("127.0.0.1", "X-Real-IP", "1.2.3.4", false)]
+    [InlineData("127.0.0.1", "X-Original-For", "1.2.3.4", false)]
+    [InlineData("127.0.0.1", "CF-Connecting-IP", "1.2.3.4", false)]
+    [InlineData("127.0.0.1", "True-Client-IP", "1.2.3.4", false)]
+    [InlineData("127.0.0.1", "X-Azure-ClientIP", "1.2.3.4", false)]
     public void IsLocal_requires_loopback_without_proxy_headers(string? remote, string? header, string? value, bool expected)
     {
         var http = new DefaultHttpContext();

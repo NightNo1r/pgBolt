@@ -1,4 +1,7 @@
 @using System.Globalization
+@{
+    var lang = Context.Language;
+}
 @foreach (var line in Queues)
 {
     var q = line.Stats;
@@ -17,37 +20,36 @@
                 @($"{line.Leased ?? 0} / {limit}")
                 @if (s.Paused)
                 {
-                    <span class="pgbolt-state">Paused</span>
+                    <span class="pgbolt-state">@DashboardText.PauseTitle(lang)</span>
                 }
             }
             else
             {
                 @("—")
             }
-            @Origin(s?.OverrideConcurrencySet ?? false, s?.EffectiveMaxConcurrency is not null, s?.OverrideConcurrencyUpdatedBy,
+            @Origin(lang, s?.OverrideConcurrencySet ?? false, s?.EffectiveMaxConcurrency is not null, s?.OverrideConcurrencyUpdatedBy,
                 s?.OverrideConcurrencyUpdatedAt)
         </td>
         <td>
             @(s?.EffectiveWeight?.ToString(CultureInfo.InvariantCulture) ?? "—")
-            @Origin(s?.OverrideWeightSet ?? false, s?.EffectiveWeight is not null, s?.OverrideWeightUpdatedBy, s?.OverrideWeightUpdatedAt)
+            @Origin(lang, s?.OverrideWeightSet ?? false, s?.EffectiveWeight is not null, s?.OverrideWeightUpdatedBy, s?.OverrideWeightUpdatedAt)
         </td>
-        @if (Context.CanAct)
+        @if (Context.CanManageQueues)
         {
-            <td><QueueSettingsActions Queue="@q.Name" /></td>
+            <td><QueueSettingsActions Queue="@q.Name" Context="Context" /></td>
         }
     </tr>
 }
 @if (Queues.Count == 0)
 {
-    <tr><td colspan="@(Context.CanAct ? 10 : 9)" class="muted">No queues</td></tr>
+    <tr><td colspan="@(Context.CanManageQueues ? 10 : 9)" class="muted">@DashboardText.NoQueues(lang)</td></tr>
 }
 
 @code {
     [Parameter] public IReadOnlyList<QueueLine> Queues { get; set; } = [];
     [Parameter] public DashboardContext Context { get; set; } = null!;
 
-    /// <summary>Shows the override author and time or the configured default. Leaves the cell empty when neither applies.</summary>
-    private static RenderFragment Origin(bool overridden, bool hasValue, string? by, DateTimeOffset? at) => overridden
-        ? @<span class="muted">overridden by @by, <Time Utc="at?.UtcDateTime" /></span>
-        : hasValue ? @<span class="muted">configured default</span> : _ => { };
+    private static RenderFragment Origin(DashboardLanguage lang, bool overridden, bool hasValue, string? by, DateTimeOffset? at) => overridden
+        ? @<span class="muted">@DashboardText.OverriddenPrefix(lang)@by, <Time Utc="at?.UtcDateTime" /></span>
+        : hasValue ? @<span class="muted">@DashboardText.FromCode(lang)</span> : _ => { };
 }

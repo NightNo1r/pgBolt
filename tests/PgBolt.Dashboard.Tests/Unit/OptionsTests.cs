@@ -18,6 +18,10 @@ public sealed class OptionsTests
         ["StatsStaleAfter above 1 day"] = o => o.StatsStaleAfter = TimeSpan.FromDays(2),
         ["ActionsPolicy empty"] = o => o.ActionsPolicy = "",
         ["ActionsPolicy blank"] = o => o.ActionsPolicy = "  ",
+        ["QueueSettingsPolicy blank"] = o => o.QueueSettingsPolicy = "  ",
+        ["EnqueuePolicy blank"] = o => o.EnqueuePolicy = "",
+        ["MaxEnqueueBodyBytes zero"] = o => o.MaxEnqueueBodyBytes = 0,
+        ["MaxEnqueueBodyBytes negative"] = o => o.MaxEnqueueBodyBytes = -1,
     };
 
     public static TheoryData<string> InvalidCases => [.. Invalid.Keys];
@@ -33,8 +37,19 @@ public sealed class OptionsTests
         Assert.Equal(TimeSpan.FromMinutes(1), o.ServerStaleAfter);
         Assert.Equal(TimeSpan.FromMinutes(1), o.StatsStaleAfter);
         Assert.Null(o.ActionsPolicy);
+        Assert.Null(o.QueueSettingsPolicy);
+        Assert.Null(o.EnqueuePolicy);
         Assert.False(o.ReadOnly);
         Assert.False(o.AllowAnonymousRemote);
+        Assert.Equal(DashboardLanguage.English, o.Language);
+        Assert.Equal(PgBoltDashboardOptions.DefaultContentSecurityPolicy, o.ContentSecurityPolicy);
+        Assert.False(o.PrivateAssetCache);
+        Assert.False(o.TrustForwardedPrefix);
+        Assert.Null(o.OperatorNameResolver);
+        Assert.False(o.HideJobArgs);
+        Assert.False(o.HideExceptionStackTraces);
+        Assert.Null(o.ArgsRedactor);
+        Assert.Equal(256 * 1024, o.MaxEnqueueBodyBytes);
     }
 
     [Theory]

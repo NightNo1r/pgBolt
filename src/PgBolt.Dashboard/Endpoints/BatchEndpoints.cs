@@ -1,12 +1,11 @@
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
 using PgBolt.Dashboard.Components.Pages;
-using PgBolt.Dashboard.Components.Parts;
 using PgBolt.Dashboard.Data;
 
 namespace PgBolt.Dashboard.Endpoints;
 
-/// <summary>Lists batches with an optional state filter and renders batch details and related list fragments (§6.1, §6.2).</summary>
+/// <summary>Batch list, batch detail card, and fragment endpoints for members, nested batches, and continuations (§6.1, §6.2, §9).</summary>
 internal static class BatchEndpoints
 {
     public static void Map(RouteGroupBuilder g)
@@ -18,6 +17,7 @@ internal static class BatchEndpoints
             {
                 [nameof(BatchesPage.State)] = filter,
                 [nameof(BatchesPage.Page)] = await store.ListBatchesAsync(filter, after, http.RequestAborted),
+                [nameof(BatchesPage.Context)] = DashboardContext.Of(http),
             });
         });
         DashboardRoutes.Get(g, "/batches/{id:guid}", async (Guid id, HttpContext http, IJobClient client) =>
@@ -26,31 +26,28 @@ internal static class BatchEndpoints
                 [nameof(BatchPage.Batch)] = await GetBatchAsync(client, id, http.RequestAborted),
                 [nameof(BatchPage.Context)] = DashboardContext.Of(http),
             }));
-        DashboardRoutes.Get(g, "/batches/{id:guid}/jobs", async (Guid id, string? after, HttpContext http, IJobClient client,
-            DashboardStore store) =>
+        DashboardRoutes.Get(g, "/batches/{id:guid}/jobs", async (Guid id, string? after, HttpContext http, DashboardStore store) =>
         {
-            var batch = await GetBatchAsync(client, id, http.RequestAborted);
+            var createdAt = await GetBatchCreatedAtAsync(store, id, http.RequestAborted);
             return await JobEndpoints.FragmentAsync(http, $"batches/{id}/jobs",
-                await store.ListBatchJobsAsync(id, batch.CreatedAt, after, http.RequestAborted));
+                await store.ListBatchJobsAsync(id, createdAt, after, http.RequestAborted));
         });
-        DashboardRoutes.Get(g, "/batches/{id:guid}/nested", async (Guid id, string? after, HttpContext http, IJobClient client,
-            DashboardStore store) =>
+        DashboardRoutes.Get(g, "/batches/{id:guid}/nested", async (Guid id, string? after, HttpContext http, DashboardStore store) =>
         {
-            await GetBatchAsync(client, id, http.RequestAborted);   // §10: несуществующий batch — 404
+            await GetBatchCreatedAtAsync(store, id, http.RequestAborted);
             return await JobEndpoints.FragmentAsync(http, $"batches/{id}/nested",
                 await store.ListNestedBatchesAsync(id, after, http.RequestAborted));
         });
-        DashboardRoutes.Get(g, "/batches/{id:guid}/continuations", async (Guid id, string? after, HttpContext http, IJobClient client,
-            DashboardStore store) =>
+        DashboardRoutes.Get(g, "/batches/{id:guid}/continuations", async (Guid id, string? after, HttpContext http, DashboardStore store) =>
         {
-            var batch = await GetBatchAsync(client, id, http.RequestAborted);
+            var createdAt = await GetBatchCreatedAtAsync(store, id, http.RequestAborted);
             return await JobEndpoints.FragmentAsync(http, $"batches/{id}/continuations",
-                await store.ListContinuationsAsync(id, batchParent: true, batch.CreatedAt, after, http.RequestAborted));
+                await store.ListContinuationsAsync(id, batchParent: true, createdAt, after, http.RequestAborted));
         });
-        DashboardRoutes.Get(g, "/batches/{id:guid}/batch-continuations", async (Guid id, string? after, HttpContext http, IJobClient client,
+        DashboardRoutes.Get(g, "/batches/{id:guid}/batch-continuations", async (Guid id, string? after, HttpContext http,
             DashboardStore store) =>
         {
-            await GetBatchAsync(client, id, http.RequestAborted);
+            await GetBatchCreatedAtAsync(store, id, http.RequestAborted);
             return await JobEndpoints.FragmentAsync(http, $"batches/{id}/batch-continuations",
                 await store.ListBatchContinuationsAsync(id, after, http.RequestAborted));
         });
@@ -58,4 +55,7 @@ internal static class BatchEndpoints
 
     internal static async Task<BatchInfo> GetBatchAsync(IJobClient client, Guid id, CancellationToken ct) =>
         await client.GetBatchAsync(new BatchId(id), ct) ?? throw new DashboardNotFoundException($"batch {id} not found");
+
+    private static async Task<DateTimeOffset> GetBatchCreatedAtAsync(DashboardStore store, Guid id, CancellationToken ct) =>
+        await store.GetBatchCreatedAtAsync(id, ct) ?? throw new DashboardNotFoundException($"batch {id} not found");
 }

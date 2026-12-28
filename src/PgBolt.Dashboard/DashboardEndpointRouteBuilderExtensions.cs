@@ -27,8 +27,10 @@ public static class DashboardEndpointRouteBuilderExtensions
         var options = services.GetService<PgBoltDashboardOptions>()
             ?? throw new InvalidOperationException("PgBolt dashboard is not registered: call services.AddPgBoltDashboard(...) before MapPgBoltDashboard.");
 
-        if (options.ActionsPolicy is not null && services.GetService<IAuthorizationService>() is null)
-            throw new InvalidOperationException("PgBolt dashboard: ActionsPolicy requires services.AddAuthorization().");
+        if ((options.ActionsPolicy is not null || options.QueueSettingsPolicy is not null || options.EnqueuePolicy is not null)
+            && services.GetService<IAuthorizationService>() is null)
+            throw new InvalidOperationException(
+                "PgBolt dashboard: ActionsPolicy, QueueSettingsPolicy, and EnqueuePolicy require services.AddAuthorization().");
 
         // Фильтр доступа — внешний: отказ 403 не проходит через фильтр ошибок. Метка группы — проверка при старте только своих endpoint'ов.
         var marker = new object();
@@ -36,18 +38,15 @@ public static class DashboardEndpointRouteBuilderExtensions
             .AddEndpointFilter<DashboardAccessFilter>()
             .AddEndpointFilter<DashboardErrorFilter>();
         DashboardRoutes.Get(group, "/assets/{hash}/{file}", (string hash, string file, DashboardAssets assets, HttpContext http) =>
-        {
-            if (!assets.TryGet(hash, file, out var asset))
-                return Results.NotFound();
-            http.Response.Headers.CacheControl = "public, max-age=31536000, immutable";
-            return Results.Bytes(asset.Content, asset.ContentType);
-        }, asset: true);
+            assets.TryGet(hash, file, out var asset) ? DashboardAssets.Serve(http, asset, options.PrivateAssetCache) : Results.NotFound(),
+            asset: true);
         OverviewEndpoints.Map(group);
         JobEndpoints.Map(group);
         BatchEndpoints.Map(group);
         RecurringEndpoints.Map(group);
-        ActionEndpoints.Map(group);
-        EnqueueEndpoints.Map(group);
+        var actionLogger = services.GetRequiredService<Microsoft.Extensions.Logging.ILoggerFactory>().CreateLogger(ActionEndpoints.LogCategory);
+        ActionEndpoints.Map(group, actionLogger);
+        EnqueueEndpoints.Map(group, actionLogger);
         DashboardStartupCheck.Register(services, marker);
         return group;
     }

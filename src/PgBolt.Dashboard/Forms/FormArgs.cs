@@ -1,4 +1,6 @@
+using System.Buffers;
 using System.Globalization;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Http;
 
@@ -14,26 +16,63 @@ internal static class FormArgs
 {
     public static (JsonObject Args, IReadOnlyList<FieldError> Errors) Read(IReadOnlyList<FormField> fields, IFormCollection form, bool bestEffort)
     {
-        var errors = new List<FieldError>();
-        return (ReadObject(fields, form, bestEffort, errors), errors);
+        List<FieldError>? errors = null;
+        var args = ReadObject(fields, form, bestEffort, ref errors, out _);
+        return (args, errors ?? (IReadOnlyList<FieldError>)[]);
     }
 
-    private static JsonObject ReadObject(IReadOnlyList<FormField> fields, IFormCollection form, bool bestEffort, List<FieldError> errors)
+    /// <summary>Writes form fields directly into pooled UTF-8 JSON and parses into an owned JsonDocument.</summary>
+    public static (JsonDocument Document, IReadOnlyList<FieldError> Errors) ReadDocument(IReadOnlyList<FormField> fields, IFormCollection form)
+    {
+        List<FieldError>? errors = null;
+        using var buffer = new PooledBufferWriter();
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            WriteObject(writer, fields, form, ref errors);
+        }
+        // Parse via Utf8JsonReader so JsonDocument copies bytes into its own storage instead of aliasing the pooled array.
+        var reader = new Utf8JsonReader(buffer.WrittenSpan);
+        return (JsonDocument.ParseValue(ref reader), errors ?? (IReadOnlyList<FieldError>)[]);
+    }
+
+    private static JsonObject ReadObject(IReadOnlyList<FormField> fields, IFormCollection form, bool bestEffort,
+        ref List<FieldError>? errors, out bool hasAnyValue)
     {
         var obj = new JsonObject();
+        hasAnyValue = false;
         foreach (var field in fields)
         {
-            var text = form["args." + field.Path].ToString();
             if (field.Kind == FieldKind.Object)
-                obj[field.Name] = field.Nullable && IsEmpty(field, form) ? null : ReadObject(field.Children, form, bestEffort, errors);
-            else if (field.Kind == FieldKind.Boolean)
+            {
+                List<FieldError>? childErrors = null;
+                var child = ReadObject(field.Children, form, bestEffort, ref childErrors, out var childHasValue);
+                if (field.Nullable && !childHasValue)
+                {
+                    obj[field.Name] = null;
+                    continue;
+                }
+                if (childHasValue)
+                    hasAnyValue = true;
+                if (childErrors is not null)
+                    (errors ??= []).AddRange(childErrors);
+                obj[field.Name] = child;
+                continue;
+            }
+
+            var text = form[field.FormKey].ToString();
+            if (text.Length > 0)
+                hasAnyValue = true;
+
+            if (field.Kind == FieldKind.Boolean)
+            {
                 obj[field.Name] = text == "true";
+            }
             else if (text.Length == 0)
             {
                 if (field.Nullable)
                     obj[field.Name] = null;
                 else if (field.Required && !bestEffort)
-                    errors.Add(new(field.Path, "required field"));
+                    (errors ??= []).Add(new(field.Path, "required field"));
             }
             else
             {
@@ -41,16 +80,85 @@ internal static class FormArgs
                 if (error is null || bestEffort)
                     obj[field.Name] = value ?? JsonValue.Create(text);
                 else
-                    errors.Add(new(field.Path, error));
+                    (errors ??= []).Add(new(field.Path, error));
             }
         }
         return obj;
     }
 
+    private static void WriteObject(Utf8JsonWriter writer, IReadOnlyList<FormField> fields, IFormCollection form, ref List<FieldError>? errors)
+    {
+        writer.WriteStartObject();
+        foreach (var field in fields)
+        {
+            if (field.Kind == FieldKind.Object)
+            {
+                if (field.Nullable && IsEmpty(field, form))
+                {
+                    writer.WriteNull(field.Name);
+                }
+                else
+                {
+                    writer.WritePropertyName(field.Name);
+                    WriteObject(writer, field.Children, form, ref errors);
+                }
+                continue;
+            }
+
+            var text = form[field.FormKey].ToString();
+            if (field.Kind == FieldKind.Boolean)
+            {
+                writer.WriteBoolean(field.Name, text == "true");
+            }
+            else if (text.Length == 0)
+            {
+                if (field.Nullable)
+                    writer.WriteNull(field.Name);
+                else if (field.Required)
+                    (errors ??= []).Add(new(field.Path, "required field"));
+            }
+            else
+            {
+                WriteValue(writer, field, text, ref errors);
+            }
+        }
+        writer.WriteEndObject();
+    }
+
+    private static void WriteValue(Utf8JsonWriter writer, FormField field, string text, ref List<FieldError>? errors)
+    {
+        switch (field.Kind)
+        {
+            case FieldKind.Integer:
+                if (long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var l))
+                    writer.WriteNumber(field.Name, l);
+                else
+                    (errors ??= []).Add(new(field.Path, "expected an integer"));
+                break;
+            case FieldKind.Number:
+                if (decimal.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var d))
+                    writer.WriteNumber(field.Name, d);
+                else
+                    (errors ??= []).Add(new(field.Path, "expected a number"));
+                break;
+            default:
+                writer.WriteString(field.Name, text);
+                break;
+        }
+    }
+
     /// <summary>Tests for an empty field or an object containing only empty fields. An unchecked box counts as empty.</summary>
-    private static bool IsEmpty(FormField field, IFormCollection form) => field.Kind == FieldKind.Object
-        ? field.Children.All(c => IsEmpty(c, form))
-        : form["args." + field.Path].ToString().Length == 0;
+    private static bool IsEmpty(FormField field, IFormCollection form)
+    {
+        if (field.Kind != FieldKind.Object)
+            return form[field.FormKey].ToString().Length == 0;
+        foreach (var child in field.Children)
+        {
+            if (!IsEmpty(child, form))
+                return false;
+        }
+        return true;
+    }
 
     /// <summary>The field value or its parse error message.</summary>
     private static (JsonNode? Value, string? Error) Parse(FieldKind kind, string text) => kind switch
@@ -61,4 +169,45 @@ internal static class FormArgs
             ? (JsonValue.Create(d), null) : (null, "expected a number"),
         _ => (JsonValue.Create(text), null),
     };
+
+    private sealed class PooledBufferWriter : IBufferWriter<byte>, IDisposable
+    {
+        private byte[] _buffer = ArrayPool<byte>.Shared.Rent(1024);
+        private int _written;
+
+        public ReadOnlySpan<byte> WrittenSpan => _buffer.AsSpan(0, _written);
+
+        public void Advance(int count) => _written += count;
+
+        public Memory<byte> GetMemory(int sizeHint = 0)
+        {
+            EnsureCapacity(sizeHint);
+            return _buffer.AsMemory(_written);
+        }
+
+        public Span<byte> GetSpan(int sizeHint = 0)
+        {
+            EnsureCapacity(sizeHint);
+            return _buffer.AsSpan(_written);
+        }
+
+        public void Dispose()
+        {
+            var buffer = _buffer;
+            _buffer = [];
+            if (buffer.Length > 0)
+                ArrayPool<byte>.Shared.Return(buffer);
+        }
+
+        private void EnsureCapacity(int sizeHint)
+        {
+            var required = Math.Max(sizeHint, 256);
+            if (_buffer.Length - _written >= required)
+                return;
+            var next = ArrayPool<byte>.Shared.Rent(Math.Max(_buffer.Length * 2, _written + required));
+            _buffer.AsSpan(0, _written).CopyTo(next);
+            ArrayPool<byte>.Shared.Return(_buffer);
+            _buffer = next;
+        }
+    }
 }

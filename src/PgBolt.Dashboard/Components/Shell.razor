@@ -1,6 +1,9 @@
 @namespace PgBolt.Dashboard.Components
+@{
+    var lang = Context.Language;
+}
 <!DOCTYPE html>
-<html lang="en">
+<html lang="@Context.Lang">
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -15,16 +18,16 @@
     <header class="pgbolt-header">
         <a class="pgbolt-brand" href="./">PgBolt</a>
         <nav class="pgbolt-nav">
-            <a href="./">Overview</a>
-            <a href="queues">Queues</a>
-            <a href="jobs/scheduled">Jobs</a>
+            <a href="./">@DashboardText.NavOverview(lang)</a>
+            <a href="queues">@DashboardText.NavQueues(lang)</a>
+            <a href="jobs/scheduled">@DashboardText.NavJobs(lang)</a>
             <a href="batches">Batches</a>
             <a href="recurring">Recurring</a>
-            <a href="servers">Servers</a>
-            <a href="types">Job types</a>
+            <a href="servers">@DashboardText.NavServers(lang)</a>
+            <a href="types">@DashboardText.NavTypes(lang)</a>
         </nav>
     </header>
-    <main id="main"><DynamicComponent Type="Body" Parameters="BodyParameters.ToDictionary(p => p.Key, p => p.Value!)" /></main>
+    <main id="main">@RenderBody</main>
     <div id="pgbolt-notify" role="status" aria-live="polite"></div>
 </body>
 </html>
@@ -34,4 +37,13 @@
     [Parameter] public DashboardContext Context { get; set; } = null!;
     [Parameter] public Type Body { get; set; } = null!;
     [Parameter] public IReadOnlyDictionary<string, object?> BodyParameters { get; set; } = null!;
+
+    // Render page component directly without copying BodyParameters into a new Dictionary for DynamicComponent.
+    private RenderFragment RenderBody => builder =>
+    {
+        builder.OpenComponent(0, Body);
+        foreach (var pair in BodyParameters)
+            builder.AddComponentParameter(1, pair.Key, pair.Value);
+        builder.CloseComponent();
+    };
 }

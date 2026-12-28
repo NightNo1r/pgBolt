@@ -1,7 +1,10 @@
+@{
+    var lang = Context?.Language ?? DashboardLanguage.English;
+}
 <h1>Batches</h1>
 <nav class="pgbolt-tabs">
-    <a href="batches" aria-current="@(State is null ? "page" : null)">All</a>
-    @foreach (var s in Enum.GetValues<BatchState>())
+    <a href="batches" aria-current="@(State is null ? "page" : null)">@DashboardText.All(lang)</a>
+    @foreach (var s in AllStates)
     {
         <a href="batches?state=@s" aria-current="@(s == State ? "page" : null)">@s</a>
     }
@@ -9,14 +12,14 @@
 <div class="pgbolt-table-wrap">
     <table>
         <thead>
-            <tr><th>Id</th><th>State</th><th>Succeeded / total</th><th>Failed</th><th>Cancelled</th><th>Created</th><th>Finished</th></tr>
+            <tr><th>Id</th><th>@DashboardText.StateHeader(lang)</th><th>@DashboardText.SucceededOfTotal(lang)</th><th>Failed</th><th>Cancelled</th><th>@DashboardText.CreatedMale(lang)</th><th>@DashboardText.FinishedMale(lang)</th></tr>
         </thead>
         <tbody>
             @foreach (var b in Page.Rows)
             {
                 <tr>
-                    <td><a href="batches/@b.Id">@b.Id</a>@if (b.CancelRequested) { <span class="muted"> cancellation requested</span> }</td>
-                    <td><StateBadge State="b.State" /></td>
+                    <td><a href="batches/@b.Id">@b.Id</a>@if (b.CancelRequested) { <span class="muted"> @DashboardText.CancelRequested(lang)</span> }</td>
+                    <td><StateBadge Batch="b.State" /></td>
                     <td>@b.Succeeded / @b.Total</td>
                     <td>@b.Failed</td>
                     <td>@b.Cancelled</td>
@@ -29,11 +32,14 @@
 </div>
 @if (Page.Rows.Count == 0)
 {
-    <p class="muted">No batches</p>
+    <p class="muted">@DashboardText.NoBatches(lang)</p>
 }
-<Pager Next="@Page.Next" ScannedTo="Page.ScannedTo" BaseUrl="@(State is null ? "batches" : $"batches?state={State}")" />
+<Pager Next="@Page.Next" ScannedTo="Page.ScannedTo" BaseUrl="@(State is { } filter ? $"batches?state={filter}" : "batches")" Context="Context" />
 
 @code {
+    private static readonly BatchState[] AllStates = Enum.GetValues<BatchState>();
+
     [Parameter] public BatchState? State { get; set; }
     [Parameter] public Page<BatchRow> Page { get; set; } = null!;
+    [Parameter] public DashboardContext? Context { get; set; }
 }

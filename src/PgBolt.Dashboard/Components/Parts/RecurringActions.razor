@@ -1,19 +1,20 @@
-@* Действия над расписанием (§7): pause / resume по Paused, trigger, delete — только без Owner (code-first строки API не удаляет). *@
 @if (Context.CanAct)
 {
+    var lang = Context.Language;
+    var target = View == "card" ? "closest article" : "closest tr";
     <span class="pgbolt-actions">
         @if (Paused)
         {
-            <button type="button" hx-post="@Url("resume")" hx-target="@Target" hx-swap="outerHTML">Resume</button>
+            <button type="button" hx-post="@Url("resume")" hx-target="@target" hx-swap="outerHTML">@DashboardText.ActionResume(lang)</button>
         }
         else
         {
-            <button type="button" hx-post="@Url("pause")" hx-target="@Target" hx-swap="outerHTML">Pause</button>
+            <button type="button" hx-post="@Url("pause")" hx-target="@target" hx-swap="outerHTML">@DashboardText.ActionPause(lang)</button>
         }
-        <button type="button" hx-post="@Url("trigger")" hx-target="@Target" hx-swap="outerHTML">Trigger</button>
+        <button type="button" hx-post="@Url("trigger")" hx-target="@target" hx-swap="outerHTML">@DashboardText.ActionTrigger(lang)</button>
         @if (Owner is null)
         {
-            <button type="button" class="danger" hx-post="@Url("delete")" hx-target="@Target" hx-swap="outerHTML">Delete</button>
+            <button type="button" class="danger" hx-post="@Url("delete")" hx-target="@target" hx-swap="outerHTML" hx-confirm="@DashboardText.ConfirmRecurringDelete(lang, Id)">@DashboardText.ActionDelete(lang)</button>
         }
     </span>
 }
@@ -27,8 +28,6 @@
     [Parameter] public string View { get; set; } = "row";
 
     [Parameter] public DashboardContext Context { get; set; } = null!;
-
-    private string Target => View == "card" ? "closest article" : "closest tr";
 
     private string Url(string action) => $"actions/recurring/{action}?id={Uri.EscapeDataString(Id)}&view={View}";
 }

@@ -1,14 +1,18 @@
-<StatsBanner Freshness="Data.Freshness" />
+@{
+    var lang = Context?.Language ?? DashboardLanguage.English;
+}
+<StatsBanner Freshness="Data.Freshness" Context="Context" />
 <dl class="pgbolt-totals">
     <div><dt><a href="jobs/scheduled">Scheduled</a></dt><dd>@Data.Totals.Scheduled</dd></div>
     <div><dt><a href="jobs/enqueued">Enqueued</a></dt><dd>@Data.Totals.Enqueued</dd></div>
     <div><dt><a href="jobs/processing">Processing</a></dt><dd>@Data.Totals.Processing</dd></div>
     <div><dt><a href="jobs/awaiting">Awaiting</a></dt><dd>@Data.Totals.Awaiting</dd></div>
-    <div><dt><a href="servers">Live servers</a></dt><dd>@Data.LiveServers</dd></div>
+    <div><dt><a href="servers">@DashboardText.LiveServers(lang)</a></dt><dd>@Data.LiveServers</dd></div>
 </dl>
-<h2>Last hour</h2>
-<ThroughputChart Points="Data.LastHour" />
+<h2>@DashboardText.LastHour(lang)</h2>
+<ThroughputChart Points="Data.LastHour" Context="Context" />
 
 @code {
     [Parameter] public OverviewData Data { get; set; } = null!;
+    [Parameter] public DashboardContext? Context { get; set; }
 }

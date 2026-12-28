@@ -1,15 +1,16 @@
 @using Microsoft.AspNetCore.WebUtilities
 @if (Next is { } next)
 {
+    var lang = Context?.Language ?? DashboardLanguage.English;
     var href = QueryHelpers.AddQueryString(BaseUrl, "after", next);
     <p class="pgbolt-pager">
         @if (ScannedTo is { } scanned)
         {
-            <text>Scanned through </text><Time Utc="scanned.UtcDateTime" /><text> — </text><a href="@href" hx-push-url="true">Continue search</a>
+            <text>@DashboardText.ScannedTo(lang)</text><Time Utc="scanned.UtcDateTime" /><text> — </text><a href="@href" hx-push-url="true">@DashboardText.ContinueSearch(lang)</a>
         }
         else
         {
-            <a href="@href" hx-push-url="true">Next page</a>
+            <a href="@href" hx-push-url="true">@DashboardText.NextPage(lang)</a>
         }
     </p>
 }
@@ -20,4 +21,6 @@
 
     /// <summary>List URL without the after cursor.</summary>
     [Parameter] public string BaseUrl { get; set; } = "";
+
+    [Parameter] public DashboardContext? Context { get; set; }
 }

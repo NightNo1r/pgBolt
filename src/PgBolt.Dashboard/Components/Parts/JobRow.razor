@@ -1,9 +1,12 @@
+@{
+    var lang = Context.Language;
+}
 <tr>
     @if (Context.CanAct)
     {
-        <td><input type="checkbox" name="ids" value="@Row.Id" aria-label="Select"></td>
+        <td><input type="checkbox" name="ids" value="@Row.Id" aria-label="@DashboardText.Select(lang)"></td>
     }
-    <td><a href="jobs/@Row.Id">@Row.Id</a>@if (State is { } state) { <text> </text><StateBadge State="state" /> }@if (Row.CancelRequested) { <span class="muted"> cancellation requested</span> }</td>
+    <td><a href="jobs/@Row.Id">@Row.Id</a>@if (State is { } state) { <text> </text><StateBadge Job="state" /> }@if (Row.CancelRequested) { <span class="muted"> @DashboardText.CancelRequested(lang)</span> }</td>
     <td>@Row.Type</td>
     <td>@Row.Queue</td>
     <td>@Row.Priority</td>
@@ -27,11 +30,18 @@
             <td>
                 @if (Row.Message is { } message)
                 {
-                    <pre>@message</pre>
+                    @if (Context.HideExceptionStackTraces)
+                    {
+                        <span class="muted">@DashboardText.Redacted(lang)</span>
+                    }
+                    else
+                    {
+                        <pre>@JobCard.FormatException(Row.Type, message, Context)</pre>
+                    }
                 }
                 else if (Row.EventKind == JobEventKind.LeaseExpired)
                 {
-                    <text>Lease expired on the final attempt</text>
+                    <text>@DashboardText.LeaseExpiredMessage(lang)</text>
                 }
             </td>
             break;

@@ -56,4 +56,25 @@ public sealed class CursorTests
     [InlineData(null)]
     [InlineData("")]
     public void Missing_cursor_is_null(string? value) => Assert.Null(Cursor.Decode(value, CursorShape.AtId));
+
+    [Theory]
+    [InlineData('a', 800)]
+    [InlineData('я', 400)]
+    public void Exact_max_text_bytes_round_trips(char ch, int count)
+    {
+        var key = new ListKey(Guid.Empty, Text: new string(ch, count));
+        var encoded = Cursor.Encode(key, CursorShape.Text);
+
+        Assert.Equal(key, Cursor.Decode(encoded, CursorShape.Text));
+    }
+
+    [Fact]
+    public void Oversized_text_cursor_is_rejected_before_decode()
+    {
+        var overLimit = Cursor.Encode(new ListKey(Guid.Empty, Text: new string('a', 801)), CursorShape.Text);
+        var huge = new string('A', 100_000);
+
+        Assert.Throws<DashboardBadRequestException>(() => Cursor.Decode(overLimit, CursorShape.Text));
+        Assert.Throws<DashboardBadRequestException>(() => Cursor.Decode(huge, CursorShape.Text));
+    }
 }

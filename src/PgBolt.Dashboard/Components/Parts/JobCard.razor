@@ -1,33 +1,36 @@
 @using System.Text.Encodings.Web
 @using System.Text.Json
+@{
+    var lang = Context.Language;
+}
 <article class="pgbolt-card">
-    <h1>@Job.Name <StateBadge State="Job.State" /></h1><JobActions Id="Job.Id.Value" State="Job.State" View="card" Context="Context" />
+    <h1>@Job.Name <StateBadge Job="Job.State" /></h1><JobActions Id="Job.Id.Value" State="Job.State" View="card" Context="Context" />
     <dl class="pgbolt-props">
         <dt>Id</dt><dd>@Job.Id</dd>
-        <dt>Queue</dt><dd>@Job.Queue</dd>
-        <dt>Priority</dt><dd>@Job.Priority</dd>
-        <dt>Attempt</dt><dd>@Job.Attempt / @Job.MaxAttempts</dd>
-        <dt>Created</dt><dd><Time Utc="Job.CreatedAt.UtcDateTime" /></dd>
-        <dt>Run at</dt><dd><Time Utc="Job.RunAt?.UtcDateTime" /></dd>
-        <dt>Started</dt><dd><Time Utc="Job.StartedAt?.UtcDateTime" /></dd>
-        <dt>Finished</dt><dd><Time Utc="Job.FinishedAt?.UtcDateTime" /></dd>
-        <dt>Server</dt><dd>@Job.ServerId</dd>
+        <dt>@DashboardText.Queue(lang)</dt><dd>@Job.Queue</dd>
+        <dt>@DashboardText.PriorityHeader(lang)</dt><dd>@Job.Priority</dd>
+        <dt>@DashboardText.AttemptHeader(lang)</dt><dd>@Job.Attempt / @Job.MaxAttempts</dd>
+        <dt>@DashboardText.CreatedHeader(lang)</dt><dd><Time Utc="Job.CreatedAt.UtcDateTime" /></dd>
+        <dt>@DashboardText.RunAtHeader(lang)</dt><dd><Time Utc="Job.RunAt?.UtcDateTime" /></dd>
+        <dt>@DashboardText.StartedHeader(lang)</dt><dd><Time Utc="Job.StartedAt?.UtcDateTime" /></dd>
+        <dt>@DashboardText.FinishedHeader(lang)</dt><dd><Time Utc="Job.FinishedAt?.UtcDateTime" /></dd>
+        <dt>@DashboardText.ServerHeader(lang)</dt><dd>@Job.ServerId</dd>
         <dt>Unique key</dt><dd>@Job.UniqueKey</dd>
         @if (Job.CancellationRequested)
         {
-            <dt>Cancellation</dt><dd>requested</dd>
+            <dt>@DashboardText.CancelLabel(lang)</dt><dd>@DashboardText.RequestedLabel(lang)</dd>
         }
         @if (Job.RecurringJobId is { } recurring)
         {
-            <dt>Schedule</dt><dd><a href="recurring/item?id=@Uri.EscapeDataString(recurring)">@recurring</a> <Time Utc="Job.ScheduledAt?.UtcDateTime" /></dd>
+            <dt>@DashboardText.ScheduleLabel(lang)</dt><dd><a href="recurring/item?id=@Uri.EscapeDataString(recurring)">@recurring</a> <Time Utc="Job.ScheduledAt?.UtcDateTime" /></dd>
         }
         @if (Job.ParentId is { } parent)
         {
-            <dt>Parent</dt><dd><a href="jobs/@parent">@parent</a></dd>
+            <dt>@DashboardText.ParentLabel(lang)</dt><dd><a href="jobs/@parent">@parent</a></dd>
         }
         else if (Job.ParentBatchId is { } parentBatch)
         {
-            <dt>Parent</dt><dd><a href="batches/@parentBatch">@parentBatch</a></dd>
+            <dt>@DashboardText.ParentLabel(lang)</dt><dd><a href="batches/@parentBatch">@parentBatch</a></dd>
         }
         @if (Job.BatchId is { } batch)
         {
@@ -35,22 +38,22 @@
         }
         @if (Job.Continuation is { } condition)
         {
-            <dt>Condition</dt><dd>@condition</dd>
+            <dt>@DashboardText.ConditionLabel(lang)</dt><dd>@condition</dd>
         }
     </dl>
-    <h2>Arguments</h2>
-    <pre>@Json(Job.Args)</pre>
-    <h2>Events</h2>
+    <h2>@DashboardText.ArgumentsHeader(lang)</h2>
+    <pre>@FormatArgs(Job.Name, Job.Args, Context)</pre>
+    <h2>@DashboardText.EventsHeader(lang)</h2>
     @if (Job.Events.Count == 0)
     {
-        <p class="muted">No events</p>
+        <p class="muted">@DashboardText.NoEvents(lang)</p>
     }
     else
     {
         <div class="pgbolt-table-wrap">
             <table>
                 <thead>
-                    <tr><th>Event</th><th>Time</th><th>Server</th><th>Attempt</th><th>Message</th><th>Exception</th></tr>
+                    <tr><th>@DashboardText.EventHeader(lang)</th><th>@DashboardText.TimeHeader(lang)</th><th>@DashboardText.ServerHeader(lang)</th><th>@DashboardText.AttemptHeader(lang)</th><th>@DashboardText.MessageHeader(lang)</th><th>@DashboardText.ExceptionHeader(lang)</th></tr>
                 </thead>
                 <tbody>
                     @foreach (var e in Job.Events)
@@ -60,27 +63,76 @@
                             <td><Time Utc="e.At.UtcDateTime" /></td>
                             <td>@e.ServerId</td>
                             <td>@e.Attempt</td>
-                            <td>@if (e.Message is { } message) { <pre>@message</pre> }</td>
-                            <td>@if (e.Exception is { } exception) { <pre>@exception</pre> }</td>
+                            <td>@if (e.Message is { } message) { @if (Context.HideExceptionStackTraces) { <span class="muted">@DashboardText.Redacted(lang)</span> } else { <pre>@FormatException(Job.Name, message, Context)</pre> } }</td>
+                            <td>@if (e.Exception is { } exception) { @if (Context.HideExceptionStackTraces) { <span class="muted">@DashboardText.Redacted(lang)</span> } else { <pre>@FormatException(Job.Name, exception, Context)</pre> } }</td>
                         </tr>
                     }
                 </tbody>
             </table>
         </div>
     }
-    <h2>Continuations</h2>
-    <ul hx-get="jobs/@Job.Id/continuations" hx-trigger="load" hx-target="this" hx-swap="innerHTML"><li class="muted">Loading…</li></ul>
-    <h2>Batch continuations</h2>
-    <ul hx-get="jobs/@Job.Id/batch-continuations" hx-trigger="load" hx-target="this" hx-swap="innerHTML"><li class="muted">Loading…</li></ul>
+    <h2>@DashboardText.ContinuationsHeader(lang)</h2>
+    <ul hx-get="jobs/@Job.Id/continuations" hx-trigger="load" hx-target="this" hx-swap="innerHTML"><li class="muted">@DashboardText.Loading(lang)</li></ul>
+    <h2>@DashboardText.BatchContinuationsHeader(lang)</h2>
+    <ul hx-get="jobs/@Job.Id/batch-continuations" hx-trigger="load" hx-target="this" hx-swap="innerHTML"><li class="muted">@DashboardText.Loading(lang)</li></ul>
 </article>
 
 @code {
-    // Без экранирования HTML-символов и кириллицы: разметку экранирует Razor.
+    // Disables HTML and non-ASCII escaping because Razor escapes the rendered text node.
     internal static readonly JsonSerializerOptions Indented = new() { WriteIndented = true, Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
     [Parameter] public JobInfo Job { get; set; } = null!;
     [Parameter] public DashboardContext Context { get; set; } = null!;
 
-    /// <summary>Renders indented arguments as text inside &lt;pre&gt;.</summary>
+    /// <summary>Formats job arguments as indented JSON for display inside &lt;pre&gt;.</summary>
     internal static string Json(JsonElement args) => JsonSerializer.Serialize(args, Indented);
+
+    /// <summary>Formats job arguments with HideJobArgs, ArgsRedactor, and DI IJobArgsRedactor policies applied fail-closed.</summary>
+    internal static string FormatArgs(string jobType, JsonElement args, DashboardContext context)
+    {
+        if (context.HideJobArgs)
+            return DashboardText.Redacted(context.Language);
+        var json = Json(args);
+        try
+        {
+            if (context.Redactors is { Count: > 0 } redactors)
+            {
+                for (var i = 0; i < redactors.Count; i++)
+                {
+                    json = redactors[i].RedactArgs(jobType, json);
+                    if (json is null)
+                        return DashboardText.Redacted(context.Language);
+                }
+            }
+            if (context.ArgsRedactor is { } redactor)
+                json = redactor(jobType, json);
+            return json ?? DashboardText.Redacted(context.Language);
+        }
+        catch
+        {
+            return DashboardText.Redacted(context.Language);
+        }
+    }
+
+    /// <summary>Formats exception messages or stack traces with DI IJobArgsRedactor policies applied fail-closed.</summary>
+    internal static string FormatException(string jobType, string text, DashboardContext context)
+    {
+        if (context.Redactors is not { Count: > 0 } redactors)
+            return text;
+        try
+        {
+            var result = text;
+            for (var i = 0; i < redactors.Count; i++)
+            {
+                result = redactors[i].RedactException(jobType, result);
+                if (result is null)
+                    return DashboardText.Redacted(context.Language);
+            }
+            return result;
+        }
+        catch
+        {
+            return DashboardText.Redacted(context.Language);
+        }
+    }
 }

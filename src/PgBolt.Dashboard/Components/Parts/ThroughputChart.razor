@@ -1,18 +1,31 @@
 @using System.Globalization
+@{
+    long totalOk = 0;
+    long totalFail = 0;
+    long totalRetried = 0;
+    long max = 0;
+    for (var i = 0; i < Points.Count; i++)
+    {
+        var p = Points[i];
+        totalOk += p.Succeeded;
+        totalFail += p.Failed;
+        totalRetried += p.Retried;
+        var sum = p.Succeeded + p.Failed;
+        if (sum > max)
+            max = sum;
+    }
+}
 <dl class="pgbolt-totals">
-    <div><dt>Succeeded</dt><dd>@Points.Sum(p => p.Succeeded)</dd></div>
-    <div><dt>Failed</dt><dd>@Points.Sum(p => p.Failed)</dd></div>
-    <div><dt>Retried</dt><dd>@Points.Sum(p => p.Retried)</dd></div>
+    <div><dt>Succeeded</dt><dd>@totalOk</dd></div>
+    <div><dt>Failed</dt><dd>@totalFail</dd></div>
+    <div><dt>Retried</dt><dd>@totalRetried</dd></div>
 </dl>
-@* Столбцы — только succeeded и failed: окно с одними retried — «нет данных». *@
-@if (Points.All(p => p.Succeeded == 0 && p.Failed == 0))
+@if (max == 0)
 {
-    <p class="muted">No data</p>
+    <p class="muted">@DashboardText.NoData(Context?.Language ?? DashboardLanguage.English)</p>
 }
 else
 {
-    // Высоты — целые: double в атрибуте зависел бы от культуры (12,5).
-    var max = Math.Max(1, Points.Max(p => p.Succeeded + p.Failed));
     <svg class="pgbolt-chart" viewBox="0 0 @(Points.Count * 10) 100" preserveAspectRatio="none" role="img">
         @for (var i = 0; i < Points.Count; i++)
         {
@@ -30,4 +43,5 @@ else
 
 @code {
     [Parameter] public IReadOnlyList<ThroughputPoint> Points { get; set; } = [];
+    [Parameter] public DashboardContext? Context { get; set; }
 }

@@ -1,19 +1,24 @@
 @using System.Globalization
 @using Microsoft.AspNetCore.WebUtilities
-<h1>Jobs</h1>
+@{
+    var name = LowerName(Kind);
+    var baseUrl = BuildBaseUrl(name);
+    var lang = Context.Language;
+}
+<h1>@DashboardText.NavJobs(lang)</h1>
 <nav class="pgbolt-tabs">
-    @foreach (var k in Enum.GetValues<JobState>())
+    @foreach (var k in AllStates)
     {
-        <a href="jobs/@k.ToString().ToLowerInvariant()" aria-current="@(k == Kind ? "page" : null)">@k</a>
+        <a href="jobs/@LowerName(k)" aria-current="@(k == Kind ? "page" : null)">@k</a>
     }
 </nav>
 @if (Kind is JobState.Failed or JobState.Cancelled)
 {
-    <p class="muted">Transitions over @(Context.EventsRetention is { } r ? r.TotalDays.ToString("0.##", CultureInfo.InvariantCulture) + " days" : "the retention period")</p>
+    <p class="muted">@DashboardText.TransitionsPrefix(lang)@(Context.EventsRetention is { } r ? r.TotalDays.ToString("0.##", CultureInfo.InvariantCulture) + DashboardText.DaysSuffix(lang) : DashboardText.FullRetention(lang))</p>
 }
 @if (Page is null)
 {
-    <p>Select a queue:</p>
+    <p>@DashboardText.ChooseQueue(lang)</p>
     <ul>
         @foreach (var q in Queues ?? [])
         {
@@ -22,28 +27,56 @@
     </ul>
     @if (Queues is not { Count: > 0 })
     {
-        <p class="muted">No queues</p>
+        <p class="muted">@DashboardText.NoQueues(lang)</p>
     }
 }
 else
 {
-    <form class="pgbolt-filter" method="get" action="jobs/@Name" hx-push-url="true">
-        <input name="queue" value="@Queue" placeholder="queue">
-        <input name="type" value="@Type" placeholder="type">
-        <button>Apply</button>
-        <a href="@BaseUrl">Refresh</a>
+    <form class="pgbolt-filter" method="get" action="jobs/@name" hx-push-url="true">
+        <input name="queue" value="@Queue" placeholder="@DashboardText.QueueLower(lang)">
+        <input name="type" value="@Type" placeholder="@DashboardText.TypeLower(lang)">
+        <input name="q" value="@Search" placeholder="@DashboardText.SearchPlaceholder(lang)">
+        <input name="from" value="@From" placeholder="@DashboardText.FromPlaceholder(lang)">
+        <input name="to" value="@To" placeholder="@DashboardText.ToPlaceholder(lang)">
+        <button>@DashboardText.Apply(lang)</button>
+        <a href="@baseUrl">@DashboardText.Refresh(lang)</a>
     </form>
     @if (Context.CanAct)
     {
-        @* Контейнер чекбоксов ids: цель и свап — у каждой кнопки свои (наследование htmx отключено), type="button" — без нативного submit. *@
         <form class="pgbolt-bulk">
             <p>
-                <button type="button" class="danger" hx-post="actions/jobs/cancel" hx-target="#bulk-result" hx-swap="innerHTML">Cancel selected</button>
-                <button type="button" hx-post="actions/jobs/trigger" hx-target="#bulk-result" hx-swap="innerHTML">Trigger selected</button>
-                <button type="button" hx-post="actions/jobs/requeue" hx-target="#bulk-result" hx-swap="innerHTML">Requeue selected</button>
+                <button type="button" class="danger" hx-post="actions/jobs/cancel" hx-target="#bulk-result" hx-swap="innerHTML" hx-confirm="@DashboardText.ConfirmBulkCancel(lang)">@DashboardText.CancelSelected(lang)</button>
+                <button type="button" hx-post="actions/jobs/trigger" hx-target="#bulk-result" hx-swap="innerHTML">@DashboardText.TriggerSelected(lang)</button>
+                <button type="button" hx-post="actions/jobs/requeue" hx-target="#bulk-result" hx-swap="innerHTML">@DashboardText.RequeueSelected(lang)</button>
             </p>
             @Table
         </form>
+        @if (Kind is JobState.Failed or JobState.Cancelled)
+        {
+            <form class="pgbolt-bulk-filter" hx-post="actions/jobs/bulk-filter" hx-target="#bulk-result" hx-swap="innerHTML" hx-confirm="@DashboardText.ConfirmFilterBulkRequeue(lang)">
+                <input type="hidden" name="action" value="requeue">
+                <input type="hidden" name="kind" value="@name">
+                <input type="hidden" name="queue" value="@Queue">
+                <input type="hidden" name="type" value="@Type">
+                <input type="hidden" name="q" value="@Search">
+                <input type="hidden" name="from" value="@From">
+                <input type="hidden" name="to" value="@To">
+                <button type="submit">@DashboardText.RequeueMatching(lang)</button>
+            </form>
+        }
+        else if (Kind is JobState.Scheduled or JobState.Enqueued or JobState.Processing or JobState.Awaiting)
+        {
+            <form class="pgbolt-bulk-filter" hx-post="actions/jobs/bulk-filter" hx-target="#bulk-result" hx-swap="innerHTML" hx-confirm="@DashboardText.ConfirmFilterBulkCancel(lang)">
+                <input type="hidden" name="action" value="cancel">
+                <input type="hidden" name="kind" value="@name">
+                <input type="hidden" name="queue" value="@Queue">
+                <input type="hidden" name="type" value="@Type">
+                <input type="hidden" name="q" value="@Search">
+                <input type="hidden" name="from" value="@From">
+                <input type="hidden" name="to" value="@To">
+                <button type="submit" class="danger">@DashboardText.CancelMatching(lang)</button>
+            </form>
+        }
         <div id="bulk-result"></div>
     }
     else
@@ -52,15 +85,20 @@ else
     }
     @if (Page.Rows.Count == 0)
     {
-        <p class="muted">No jobs</p>
+        <p class="muted">@DashboardText.NoJobs(lang)</p>
     }
-    <Pager Next="@Page.Next" ScannedTo="Page.ScannedTo" BaseUrl="@BaseUrl" />
+    <Pager Next="@Page.Next" ScannedTo="Page.ScannedTo" BaseUrl="@baseUrl" Context="Context" />
 }
 
 @code {
+    private static readonly JobState[] AllStates = Enum.GetValues<JobState>();
+
     [Parameter] public JobState Kind { get; set; }
     [Parameter] public string? Queue { get; set; }
     [Parameter] public string? Type { get; set; }
+    [Parameter] public string? Search { get; set; }
+    [Parameter] public string? From { get; set; }
+    [Parameter] public string? To { get; set; }
 
     /// <summary>Null on the Enqueued tab until the user selects a queue from <see cref="Queues"/>.</summary>
     [Parameter] public Page<JobListRow>? Page { get; set; }
@@ -75,27 +113,27 @@ else
                 <tr>
                     @if (Context.CanAct)
                     {
-                        <th><input type="checkbox" data-pgbolt-select-all aria-label="Select all"></th>
+                        <th><input type="checkbox" data-pgbolt-select-all aria-label="@DashboardText.SelectAll(Context.Language)"></th>
                     }
-                    <th>Id</th><th>Type</th><th>Queue</th><th>Priority</th><th>Attempt</th><th>Created</th>
+                    <th>Id</th><th>@DashboardText.TypeHeader(Context.Language)</th><th>@DashboardText.Queue(Context.Language)</th><th>@DashboardText.PriorityHeader(Context.Language)</th><th>@DashboardText.AttemptHeader(Context.Language)</th><th>@DashboardText.CreatedHeader(Context.Language)</th>
                     @switch (Kind)
                     {
                         case JobState.Scheduled or JobState.Enqueued:
-                            <th>Run at</th>
+                            <th>@DashboardText.RunAtHeader(Context.Language)</th>
                             break;
                         case JobState.Processing:
-                            <th>Started</th><th>Server</th>
+                            <th>@DashboardText.StartedHeader(Context.Language)</th><th>@DashboardText.ServerHeader(Context.Language)</th>
                             break;
                         case JobState.Succeeded:
-                            <th>Finished</th>
+                            <th>@DashboardText.FinishedHeader(Context.Language)</th>
                             break;
                         case JobState.Failed or JobState.Cancelled:
-                            <th>Finished</th><th>Event</th><th>Message</th>
+                            <th>@DashboardText.FinishedHeader(Context.Language)</th><th>@DashboardText.EventHeader(Context.Language)</th><th>@DashboardText.MessageHeader(Context.Language)</th>
                             break;
                     }
                     @if (Context.CanAct)
                     {
-                        <th>Actions</th>
+                        <th>@DashboardText.ActionsHeader(Context.Language)</th>
                     }
                 </tr>
             </thead>
@@ -108,8 +146,31 @@ else
         </table>
     </div>;
 
-    private string Name => Kind.ToString().ToLowerInvariant();
+    internal static string LowerName(JobState state) => state switch
+    {
+        JobState.Scheduled => "scheduled",
+        JobState.Enqueued => "enqueued",
+        JobState.Processing => "processing",
+        JobState.Awaiting => "awaiting",
+        JobState.Succeeded => "succeeded",
+        JobState.Failed => "failed",
+        JobState.Cancelled => "cancelled",
+        _ => state.ToString().ToLowerInvariant(),
+    };
 
-    /// <summary>Tab URL with filters, excluding the after cursor.</summary>
-    private string BaseUrl => QueryHelpers.AddQueryString($"jobs/{Name}", new Dictionary<string, string?> { ["queue"] = Queue, ["type"] = Type });
+    private string BuildBaseUrl(string name)
+    {
+        var url = "jobs/" + name;
+        if (Queue is not null)
+            url = QueryHelpers.AddQueryString(url, "queue", Queue);
+        if (Type is not null)
+            url = QueryHelpers.AddQueryString(url, "type", Type);
+        if (Search is not null)
+            url = QueryHelpers.AddQueryString(url, "q", Search);
+        if (From is not null)
+            url = QueryHelpers.AddQueryString(url, "from", From);
+        if (To is not null)
+            url = QueryHelpers.AddQueryString(url, "to", To);
+        return url;
+    }
 }

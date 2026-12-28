@@ -1,18 +1,19 @@
-@* Кнопки действий над задачей (§7): только при CanAct и только применимые к состоянию; ответ заменяет строку или карточку. *@
 @if (Context.CanAct)
 {
+    var lang = Context.Language;
+    var target = View == "card" ? "closest article" : "closest tr";
     <span class="pgbolt-actions">
         @if (State == JobState.Scheduled)
         {
-            <button type="button" hx-post="@Url("trigger")" hx-target="@Target" hx-swap="outerHTML">Trigger</button>
+            <button type="button" hx-post="@Url("trigger")" hx-target="@target" hx-swap="outerHTML">@DashboardText.ActionTrigger(lang)</button>
         }
         @if (State is JobState.Scheduled or JobState.Enqueued or JobState.Processing or JobState.Awaiting)
         {
-            <button type="button" class="danger" hx-post="@Url("cancel")" hx-target="@Target" hx-swap="outerHTML">Cancel</button>
+            <button type="button" class="danger" hx-post="@Url("cancel")" hx-target="@target" hx-swap="outerHTML">@DashboardText.ActionCancel(lang)</button>
         }
         @if (State is JobState.Failed or JobState.Cancelled)
         {
-            <button type="button" hx-post="@Url("requeue")" hx-target="@Target" hx-swap="outerHTML">Requeue</button>
+            <button type="button" hx-post="@Url("requeue")" hx-target="@target" hx-swap="outerHTML">@DashboardText.ActionRequeue(lang)</button>
         }
     </span>
 }
@@ -29,8 +30,6 @@
 
     [Parameter] public DashboardContext Context { get; set; } = null!;
 
-    private string Target => View == "card" ? "closest article" : "closest tr";
-
     private string Url(string action) =>
-        $"actions/jobs/{Id}/{action}?view={View}" + (View == "card" ? "" : $"&kind={Kind.ToString().ToLowerInvariant()}");
+        $"actions/jobs/{Id}/{action}?view={View}" + (View == "card" ? "" : $"&kind={Pages.JobsPage.LowerName(Kind)}");
 }

@@ -1,16 +1,18 @@
-<h1>Queues</h1>
-@if (Context.CanAct)
+@{
+    var lang = Context.Language;
+}
+<h1>@DashboardText.QueuesHeader(lang)</h1>
+@if (Context.CanManageQueues)
 {
-    @* Изменения из других процессов: этот кэш и серверы процесса — сразу, остальное — по интервалу и TTL. *@
     <p class="pgbolt-actions">
-        <button type="button" hx-post="actions/queues/cache/reset" hx-swap="none">Reset settings cache</button>
-        <span class="muted">Other pods pick up changes according to QueueSettingsRefreshInterval and their cache TTL</span>
+        <button type="button" hx-post="actions/queues/cache/reset" hx-swap="none">@DashboardText.ResetSettingsCache(lang)</button>
+        <span class="muted">@DashboardText.OtherPodsCacheNote(lang)</span>
     </p>
 }
 <div class="pgbolt-table-wrap">
     <table>
         <thead>
-            <tr><th>Queue</th><th>Scheduled</th><th>Enqueued</th><th>Processing</th><th>Awaiting</th><th>Servers</th><th>Snapshot</th><th>Limit</th><th>Weight</th>@if (Context.CanAct) { <th></th> }</tr>
+            <tr><th>@DashboardText.Queue(lang)</th><th>Scheduled</th><th>Enqueued</th><th>Processing</th><th>Awaiting</th><th>@DashboardText.ServersHeader(lang)</th><th>@DashboardText.Snapshot(lang)</th><th>@DashboardText.Limit(lang)</th><th>@DashboardText.Weight(lang)</th>@if (Context.CanManageQueues) { <th></th> }</tr>
         </thead>
         <tbody hx-get="queues/rows" hx-trigger="every @((long)Context.RefreshInterval.TotalMilliseconds)ms, pgbolt:refresh" hx-swap="innerHTML" hx-target="this" data-pgbolt-poll>
             <QueueRows Queues="Queues" Context="Context" />

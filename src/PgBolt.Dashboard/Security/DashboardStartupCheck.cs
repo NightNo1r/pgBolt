@@ -8,10 +8,8 @@ using PgBolt.Dashboard.Endpoints;
 namespace PgBolt.Dashboard.Security;
 
 /// <summary>
-/// Checks authorization at ApplicationStarted because route group conventions apply after MapPgBoltDashboard (§5.3).
-/// Scans only this group's marked endpoints and logs at most one warning per call. The group with the first endpoint
-/// in EndpointDataSource reports an unregistered host-wide ActionsPolicy, which would otherwise fail every dashboard
-/// request. Uses no static state so hosts can share a process.
+/// Group conventions apply after MapPgBoltDashboard, so authorization is checked on ApplicationStarted by scanning
+/// EndpointDataSource for endpoints belonging to this group (marker metadata). No static state is used (§5.3).
 /// </summary>
 internal static partial class DashboardStartupCheck
 {
@@ -23,12 +21,17 @@ internal static partial class DashboardStartupCheck
         var options = services.GetRequiredService<PgBoltDashboardOptions>();
         var logger = services.GetRequiredService<ILoggerFactory>().CreateLogger(typeof(DashboardStartupCheck));
         var policyProvider = services.GetService<IAuthorizationPolicyProvider>();
-        // Провайдер по умолчанию возвращает завершённые задачи; callback ApplicationStarted синхронный.
+        // Default provider returns completed tasks; the ApplicationStarted callback is synchronous.
         var endpoints = services.GetRequiredService<EndpointDataSource>().Endpoints;
-        if (options is { ReadOnly: false, ActionsPolicy: { } policy }
-            && endpoints.FirstOrDefault(e => e.Metadata.GetMetadata<DashboardEndpoint>() is not null)?.Metadata.Contains(marker) == true
-            && policyProvider?.GetPolicyAsync(policy).GetAwaiter().GetResult() is null)
-            Log.ActionsPolicyNotRegistered(logger, policy);
+        if (!options.ReadOnly
+            && endpoints.FirstOrDefault(e => e.Metadata.GetMetadata<DashboardEndpoint>() is not null)?.Metadata.Contains(marker) == true)
+        {
+            CheckPolicy(policyProvider, logger, options.ActionsPolicy);
+            if (options.QueueSettingsPolicy != options.ActionsPolicy)
+                CheckPolicy(policyProvider, logger, options.QueueSettingsPolicy);
+            if (options.EnqueuePolicy != options.ActionsPolicy && options.EnqueuePolicy != options.QueueSettingsPolicy)
+                CheckPolicy(policyProvider, logger, options.EnqueuePolicy);
+        }
         var hasFallback = policyProvider is not null && policyProvider.GetFallbackPolicyAsync().GetAwaiter().GetResult() is not null;
         var unauthorized = endpoints.Any(e => e.Metadata.Contains(marker) && !DashboardAccess.HasAuthorization(e.Metadata, hasFallback));
         if (!unauthorized)
@@ -37,6 +40,12 @@ internal static partial class DashboardStartupCheck
             Log.AnonymousRemoteAccessAllowed(logger);
         else
             Log.LocalRequestsOnly(logger);
+    }
+
+    private static void CheckPolicy(IAuthorizationPolicyProvider? policyProvider, ILogger logger, string? policy)
+    {
+        if (policy is not null && policyProvider?.GetPolicyAsync(policy).GetAwaiter().GetResult() is null)
+            Log.ActionsPolicyNotRegistered(logger, policy);
     }
 
     private static partial class Log

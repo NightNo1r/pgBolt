@@ -1,36 +1,54 @@
+@{
+    var lang = Context.Language;
+}
 <article class="pgbolt-card">
     <h1>@Recurring.Id</h1><RecurringActions Id="@Recurring.Id" Paused="Recurring.Paused" Owner="@Recurring.Owner" View="card" Context="Context" />
     <dl class="pgbolt-props">
-        <dt>Type</dt><dd>@Recurring.JobName</dd>
+        <dt>@DashboardText.TypeHeader(lang)</dt><dd>@Recurring.JobName</dd>
         <dt>Cron</dt><dd>@Recurring.Cron</dd>
-        <dt>Time zone</dt><dd>@Recurring.TimeZone</dd>
+        <dt>@DashboardText.TimeZoneHeader(lang)</dt><dd>@Recurring.TimeZone</dd>
         <dt>Misfire</dt><dd>@Recurring.Misfire</dd>
         <dt>Overlap</dt><dd>@Recurring.Overlap</dd>
-        <dt>Queue</dt><dd>@Recurring.Queue</dd>
-        <dt>Owner</dt><dd>@Recurring.Owner</dd>
-        <dt>Paused</dt><dd>@(Recurring.Paused ? "yes" : "no")</dd>
-        <dt>Next run</dt><dd><Time Utc="Recurring.NextFireAt?.UtcDateTime" /></dd>
-        <dt>Last run</dt><dd><Time Utc="Recurring.LastFireAt?.UtcDateTime" />@if (Recurring.LastJobId is { } last) { <text> </text><a href="jobs/@last">job</a> }</dd>
+        <dt>@DashboardText.Queue(lang)</dt><dd>@Recurring.Queue</dd>
+        <dt>@DashboardText.OwnerHeader(lang)</dt><dd>@Recurring.Owner</dd>
+        <dt>@DashboardText.PauseLabel(lang)</dt><dd>@(Recurring.Paused ? DashboardText.Yes(lang) : DashboardText.No(lang))</dd>
+        @if (Recurring.Paused && Recurring.PausedAt is { } pausedAt)
+        {
+            <dt>@DashboardText.PausedAtLabel(lang)</dt><dd><Time Utc="pausedAt.UtcDateTime" /></dd>
+        }
+        @if (Recurring.Paused && Recurring.PausedBy is { } pausedBy)
+        {
+            <dt>@DashboardText.PausedByLabel(lang)</dt><dd>@pausedBy</dd>
+        }
+        <dt>@DashboardText.NextRunHeader(lang)</dt><dd><Time Utc="Recurring.NextFireAt?.UtcDateTime" /></dd>
+        <dt>@DashboardText.LastRunHeader(lang)</dt><dd><Time Utc="Recurring.LastFireAt?.UtcDateTime" />@if (Recurring.LastJobId is { } last) { <text> </text><a href="jobs/@last">@DashboardText.JobLink(lang)</a> }</dd>
     </dl>
     @if (Recurring.LastError is { } error)
     {
-        <h2>Error</h2>
-        <pre>@error</pre>
+        <h2>@DashboardText.ErrorHeader(lang)</h2>
+        @if (Context.HideExceptionStackTraces)
+        {
+            <p class="muted">@DashboardText.Redacted(lang)</p>
+        }
+        else
+        {
+            <pre>@JobCard.FormatException(Recurring.JobName, error, Context)</pre>
+        }
     }
-    <h2>Arguments</h2>
-    <pre>@JobCard.Json(Recurring.Args)</pre>
-    <h2>Runs</h2>
+    <h2>@DashboardText.ArgumentsHeader(lang)</h2>
+    <pre>@JobCard.FormatArgs(Recurring.JobName, Recurring.Args, Context)</pre>
+    <h2>@DashboardText.RunsHeader(lang)</h2>
     <div class="pgbolt-table-wrap">
         <table>
             <thead>
-                <tr><th>Id</th><th>State</th><th>Queue</th><th>Created</th><th>Finished</th></tr>
+                <tr><th>Id</th><th>@DashboardText.StateHeader(lang)</th><th>@DashboardText.Queue(lang)</th><th>@DashboardText.CreatedHeader(lang)</th><th>@DashboardText.FinishedHeader(lang)</th></tr>
             </thead>
             <tbody>
                 @foreach (var r in Runs.Rows)
                 {
                     <tr>
                         <td><a href="jobs/@r.Id">@r.Id</a></td>
-                        <td><StateBadge State="r.State" /></td>
+                        <td><StateBadge Job="r.State" /></td>
                         <td>@r.Queue</td>
                         <td><Time Utc="r.CreatedAt" /></td>
                         <td><Time Utc="r.FinishedAt" /></td>
@@ -41,9 +59,9 @@
     </div>
     @if (Runs.Rows.Count == 0)
     {
-        <p class="muted">No runs</p>
+        <p class="muted">@DashboardText.NoRuns(lang)</p>
     }
-    <Pager Next="@Runs.Next" ScannedTo="Runs.ScannedTo" BaseUrl="@($"recurring/item?id={Uri.EscapeDataString(Recurring.Id)}")" />
+    <Pager Next="@Runs.Next" ScannedTo="Runs.ScannedTo" BaseUrl="@($"recurring/item?id={Uri.EscapeDataString(Recurring.Id)}")" Context="Context" />
 </article>
 
 @code {

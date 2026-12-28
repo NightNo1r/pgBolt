@@ -7,13 +7,11 @@ namespace PgBolt.Dashboard.Data;
 
 internal sealed partial class DashboardStore
 {
-    // RelatedJobRow: строка jobs и производное состояние из queue (PgBoltStore.Derive).
     private const string RelatedJobColumns = """
         j.id, j.type, j.queue, j.state, j.continuation, j.created_at, j.finished_at,
         q.job_id IS NOT NULL, coalesce(q.ready, false), q.lease_owner, q.await_condition IS NOT NULL
         """;
 
-    // Прогресс — счётчики, ограниченные снизу нулём (часть 5 §10); имена — для ссылок на колонки порции.
     private const string BatchColumns = """
         id, state, total, greatest(0, succeeded) AS succeeded, greatest(0, failed) AS failed, greatest(0, cancelled) AS cancelled,
         condition, cancel_requested, created_at, finished_at
@@ -22,31 +20,26 @@ internal sealed partial class DashboardStore
     private const string JobIdAfter = "AND j.id > @after_id";
     private const string BatchIdAfter = "AND id > @after_id";
 
-    // Продолжения-задачи (§6.2): jobs_parent; {codes} — литерал (1, 2) или (3, 4); @lower отсекает партиции.
     private const string ContinuationsTemplate = $$"""
         SELECT {{RelatedJobColumns}} FROM {schema}.jobs j LEFT JOIN {schema}.queue q ON q.job_id = j.id
         WHERE j.parent_id = @parent AND j.continuation IN {codes} AND j.id >= @lower {after}
         ORDER BY j.id LIMIT @limit
         """;
 
-    // Члены batch (§6.2, отклонение 10): jobs_batch.
     private const string BatchJobsTemplate = $$"""
         SELECT {{RelatedJobColumns}} FROM {schema}.jobs j LEFT JOIN {schema}.queue q ON q.job_id = j.id
         WHERE j.batch_id = @batch AND j.id >= @lower {after}
         ORDER BY j.id LIMIT @limit
         """;
 
-    // Batch-продолжения узла: batches_parent.
     private const string BatchContinuationsTemplate = $$"""
         SELECT {{BatchColumns}} FROM {schema}.batches WHERE parent_id = @parent {after} ORDER BY id LIMIT @limit
         """;
 
-    // Вложенные batches: batches_nested.
     private const string NestedBatchesTemplate = $$"""
         SELECT {{BatchColumns}} FROM {schema}.batches WHERE parent_batch_id = @batch {after} ORDER BY id LIMIT @limit
         """;
 
-    // Batches (§6.1): PK id DESC; с фильтром состояния — порциями (§6.3).
     private const string BatchesAfter = "WHERE id < @after_id";
 
     private const string BatchesTemplate = $$"""
@@ -61,10 +54,16 @@ internal sealed partial class DashboardStore
         SELECT k.*, k.id AS o1 FROM k WHERE k.state = @state ORDER BY k.id DESC LIMIT @need
         """;
 
-    // Recurring (форма курсора Text) и история запусков (часть 4 §9): jobs_recurring.
     private const string RecurringTemplate = """
         SELECT id, type, cron, time_zone, owner, paused, next_fire_at, last_fire_at, last_job_id, last_error
         FROM {schema}.recurring_jobs {after} ORDER BY id LIMIT @limit
+        """;
+
+    private const string RecurringSearchTemplate = """
+        SELECT id, type, cron, time_zone, owner, paused, next_fire_at, last_fire_at, last_job_id, last_error
+        FROM {schema}.recurring_jobs
+        WHERE (id ILIKE @q_like ESCAPE '\' OR type ILIKE @q_like ESCAPE '\') {after}
+        ORDER BY id LIMIT @limit
         """;
 
     private const string RecurringRunsTemplate = $$"""
@@ -93,10 +92,12 @@ internal sealed partial class DashboardStore
     private string BatchesAfterPortionSql => field ??= BatchesPortion(BatchesAfter);
     private string RecurringSql => field ??= WithAfter(RecurringTemplate, "");
     private string RecurringAfterSql => field ??= WithAfter(RecurringTemplate, "WHERE id > @after_text");
+    private string RecurringSearchSql => field ??= WithAfter(RecurringSearchTemplate, "");
+    private string RecurringSearchAfterSql => field ??= WithAfter(RecurringSearchTemplate, "AND id > @after_text");
     private string RecurringRunsSql => field ??= WithAfter(RecurringRunsTemplate, "");
     private string RecurringRunsAfterSql => field ??= WithAfter(RecurringRunsTemplate, "AND j.id < @after_id");
 
-    /// <summary>Job continuations (§6.2): codes 1 and 2 have a job parent, 3 and 4 have a batch parent. Excludes members of continuation batches (code 5).</summary>
+    /// <summary>Continuation jobs (§6.2): codes 1, 2 for job parents and 3, 4 for batch parents (excludes batch continuation members code 5).</summary>
     public Task<Page<RelatedJobRow>> ListContinuationsAsync(Guid parentId, bool batchParent, DateTimeOffset parentCreatedAt, string? after,
         CancellationToken ct) =>
         KeysetAsync(batchParent ? BatchParentContinuationsSql : JobContinuationsSql,
@@ -121,7 +122,7 @@ internal sealed partial class DashboardStore
         KeysetAsync(NestedBatchesSql, NestedBatchesAfterSql, after, CursorShape.Id, ps => P.Add(ps, "batch", batchId),
             static r => ReadBatchRow(r, 0), static r => new ListKey(r.Id), ct);
 
-    /// <summary>Batch lists (§6.1). Uses the primary key and LIMIT without filters, or a chunked scan for a state filter (§6.3).</summary>
+    /// <summary>Lists batches (§6.1): direct PK LIMIT when unfiltered, chunked scan when filtered by state (§6.3).</summary>
     public Task<Page<BatchRow>> ListBatchesAsync(BatchState? state, string? after, CancellationToken ct)
     {
         if (state is not { } filter)
@@ -131,21 +132,27 @@ internal sealed partial class DashboardStore
             ReadBatchRow, static r => new ListKey(r.Id), ct);
     }
 
-    public Task<Page<RecurringRow>> ListRecurringAsync(string? after, CancellationToken ct) =>
-        KeysetAsync(RecurringSql, RecurringAfterSql, after, CursorShape.Text, static _ => { }, static r => new RecurringRow(
-                r.GetString(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetNullable<string>(4), r.GetBoolean(5),
-                r.GetNullableValue<DateTime>(6), r.GetNullableValue<DateTime>(7), r.GetNullableValue<Guid>(8), r.GetNullable<string>(9)),
-            static r => new ListKey(Guid.Empty, Text: r.Id), ct);
+    public Task<Page<RecurringRow>> ListRecurringAsync(string? after, CancellationToken ct, string? q = null) =>
+        q is null
+            ? KeysetAsync(RecurringSql, RecurringAfterSql, after, CursorShape.Text, static _ => { }, ReadRecurringRow,
+                static r => new ListKey(Guid.Empty, Text: r.Id), ct)
+            : KeysetAsync(RecurringSearchSql, RecurringSearchAfterSql, after, CursorShape.Text,
+                ps => P.Add(ps, "q_like", "%" + EscapeLike(q) + "%"), ReadRecurringRow,
+                static r => new ListKey(Guid.Empty, Text: r.Id), ct);
 
-    /// <summary>Schedule run history ordered by descending ID, with derived run state.</summary>
+    private static RecurringRow ReadRecurringRow(NpgsqlDataReader r) => new(
+        r.GetString(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetNullable<string>(4), r.GetBoolean(5),
+        r.GetNullableValue<DateTime>(6), r.GetNullableValue<DateTime>(7), r.GetNullableValue<Guid>(8), r.GetNullable<string>(9));
+
+    /// <summary>Recurring job run history ordered by id DESC with derived state.</summary>
     public Task<Page<RelatedJobRow>> ListRecurringRunsAsync(string recurringId, string? after, CancellationToken ct) =>
         KeysetAsync(RecurringRunsSql, RecurringRunsAfterSql, after, CursorShape.Id, ps => P.Add(ps, "id", recurringId),
             ReadRelatedJobRow, static r => new ListKey(r.Id), ct);
 
-    /// <summary>Builds a UUIDv7 lower bound from the creation time minus one day to allow for client clock skew (§6.2).</summary>
+    /// <summary>UUIDv7 lower bound one day before creation to allow for client clock skew (§6.2).</summary>
     private static Guid LowerBound(DateTimeOffset createdAt) => UuidV7.LowerBound(createdAt.AddDays(-1));
 
-    /// <summary>Keyset list with up to PageSize + 1 rows after the cursor. Uses the key for the given shape, or after_text for Text.</summary>
+    /// <summary>Keyset page returning up to PageSize + 1 rows after the cursor (or after_text for Text shape).</summary>
     private async Task<Page<T>> KeysetAsync<T>(string firstSql, string afterSql, string? after, CursorShape shape,
         Action<NpgsqlParameterCollection> bind, Func<NpgsqlDataReader, T> readRow, Func<T, ListKey> keyOf, CancellationToken ct)
     {

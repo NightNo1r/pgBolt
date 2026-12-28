@@ -1,8 +1,16 @@
-<h1>Job types</h1>
+@{
+    var lang = Context.Language;
+}
+<h1>@DashboardText.NavTypes(lang)</h1>
+<form class="pgbolt-filter" method="get" action="types" hx-push-url="true">
+    <input name="q" value="@Search" placeholder="@DashboardText.FilterByNamePlaceholder(lang)">
+    <button>@DashboardText.Apply(lang)</button>
+    <a href="types">@DashboardText.Refresh(lang)</a>
+</form>
 <div class="pgbolt-table-wrap">
     <table>
         <thead>
-            <tr><th>Type</th><th>Queue</th><th>Attempts</th><th>Priority</th><th>Published by</th><th>Last seen</th>@if (Context.CanAct) { <th></th> }</tr>
+            <tr><th>@DashboardText.TypeHeader(lang)</th><th>@DashboardText.Queue(lang)</th><th>@DashboardText.AttemptsHeader(lang)</th><th>@DashboardText.PriorityHeader(lang)</th><th>@DashboardText.PublishedByHeader(lang)</th><th>@DashboardText.LastSeenHeader(lang)</th>@if (Context.CanEnqueue) { <th></th> }</tr>
         </thead>
         <tbody>
             @foreach (var t in Types)
@@ -14,9 +22,9 @@
                     <td>@t.DefaultPriority</td>
                     <td>@t.PublishedBy</td>
                     <td><Time Utc="t.LastSeenAt" /></td>
-                    @if (Context.CanAct)
+                    @if (Context.CanEnqueue)
                     {
-                        <td><a href="types/enqueue?name=@Uri.EscapeDataString(t.Name)">Enqueue</a></td>
+                        <td><a href="types/enqueue?name=@Uri.EscapeDataString(t.Name)">@DashboardText.EnqueueAction(lang)</a></td>
                     }
                 </tr>
             }
@@ -26,5 +34,6 @@
 
 @code {
     [Parameter] public IReadOnlyList<JobTypeRow> Types { get; set; } = [];
+    [Parameter] public string? Search { get; set; }
     [Parameter] public DashboardContext Context { get; set; } = null!;
 }

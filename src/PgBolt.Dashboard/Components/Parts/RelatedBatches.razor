@@ -1,15 +1,18 @@
 @using Microsoft.AspNetCore.WebUtilities
+@{
+    var lang = Context?.Language ?? DashboardLanguage.English;
+}
 @foreach (var b in Page.Rows)
 {
-    <li><a href="batches/@b.Id">@b.Id</a> <StateBadge State="b.State" /> @b.Succeeded / @b.Total <Time Utc="b.CreatedAt" /></li>
+    <li><a href="batches/@b.Id">@b.Id</a> <StateBadge Batch="b.State" /> @b.Succeeded / @b.Total <Time Utc="b.CreatedAt" /></li>
 }
 @if (Page.Rows.Count == 0)
 {
-    <li class="muted">None</li>
+    <li class="muted">@DashboardText.None(lang)</li>
 }
 @if (Page.Next is { } next)
 {
-    <li hx-get="@QueryHelpers.AddQueryString(BaseUrl, "after", next)" hx-target="this" hx-swap="outerHTML"><button type="button">More</button></li>
+    <li hx-get="@QueryHelpers.AddQueryString(BaseUrl, "after", next)" hx-target="this" hx-swap="outerHTML"><button type="button">@DashboardText.More(lang)</button></li>
 }
 
 @code {
@@ -17,4 +20,6 @@
 
     /// <summary>Fragment URL without the after cursor.</summary>
     [Parameter] public string BaseUrl { get; set; } = "";
+
+    [Parameter] public DashboardContext? Context { get; set; }
 }

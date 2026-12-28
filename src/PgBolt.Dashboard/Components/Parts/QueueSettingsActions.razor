@@ -1,32 +1,25 @@
-@* Действия над лимитом и весом очереди. Форма отправляет op=set: «Задать» — её submit-кнопка, Enter в поле браузер
-   превращает в нажатие первой submit-кнопки, htmx добавляет name/value нажатой кнопки к полям формы. Остальные кнопки —
-   type="button" со своими hx-post и op. Цель и свап — на каждом элементе с запросом: наследование отключено. Ни hx-vals,
-   ни скрытого op на форме: htmx применяет их поверх значения нажатой кнопки или отправляет вместе с ним. *@
 @using PgBolt.Postgres.Client
-<form class="pgbolt-actions" @attributes='Post("limit")'>
-    <input type="number" name="value" min="1" placeholder="limit" aria-label="limit">
-    <button type="submit" name="op" value="set">Set limit</button>
-    @Button("limit", "unlimited", "Unlimited")
-    @Button("limit", "pause", "Pause")
-    @Button("limit", "reset", "Restore configured default")
+@{
+    var escaped = Uri.EscapeDataString(Queue);
+    var limitUrl = $"actions/queues/limit?queue={escaped}";
+    var weightUrl = $"actions/queues/weight?queue={escaped}";
+    var lang = Context?.Language ?? DashboardLanguage.English;
+}
+<form class="pgbolt-actions" hx-post="@limitUrl" hx-target="closest tr" hx-swap="outerHTML">
+    <input type="number" name="value" min="1" placeholder="@DashboardText.LimitLower(lang)" aria-label="@DashboardText.LimitLower(lang)">
+    <button type="submit" name="op" value="set">@DashboardText.SetLimit(lang)</button>
+    <button type="button" hx-post="@limitUrl" hx-target="closest tr" hx-swap="outerHTML" name="op" value="unlimited" hx-confirm="@DashboardText.ConfirmQueueUnlimited(lang, Queue)">@DashboardText.Unlimited(lang)</button>
+    <button type="button" hx-post="@limitUrl" hx-target="closest tr" hx-swap="outerHTML" name="op" value="pause" hx-confirm="@DashboardText.ConfirmQueuePause(lang, Queue)">@DashboardText.PauseButton(lang)</button>
+    <button type="button" hx-post="@limitUrl" hx-target="closest tr" hx-swap="outerHTML" name="op" value="reset">@DashboardText.ResetToCode(lang)</button>
 </form>
-<form class="pgbolt-actions" @attributes='Post("weight")'>
-    <input type="number" name="value" min="1" max="@QueueSettingsManager.MaxWeight" placeholder="weight" aria-label="weight">
-    <button type="submit" name="op" value="set">Set weight</button>
-    @Button("weight", "none", "Unweighted")
-    @Button("weight", "reset", "Restore configured default")
+<form class="pgbolt-actions" hx-post="@weightUrl" hx-target="closest tr" hx-swap="outerHTML">
+    <input type="number" name="value" min="1" max="@QueueSettingsManager.MaxWeight" placeholder="@DashboardText.WeightLower(lang)" aria-label="@DashboardText.WeightLower(lang)">
+    <button type="submit" name="op" value="set">@DashboardText.SetWeight(lang)</button>
+    <button type="button" hx-post="@weightUrl" hx-target="closest tr" hx-swap="outerHTML" name="op" value="none">@DashboardText.NoWeight(lang)</button>
+    <button type="button" hx-post="@weightUrl" hx-target="closest tr" hx-swap="outerHTML" name="op" value="reset">@DashboardText.ResetToCode(lang)</button>
 </form>
 
 @code {
     [Parameter] public string Queue { get; set; } = "";
-
-    private Dictionary<string, object> Post(string setting) => new()
-    {
-        ["hx-post"] = $"actions/queues/{setting}?queue={Uri.EscapeDataString(Queue)}",
-        ["hx-target"] = "closest tr",
-        ["hx-swap"] = "outerHTML",
-    };
-
-    private RenderFragment Button(string setting, string op, string text) =>
-        @<button type="button" @attributes="Post(setting)" name="op" value="@op">@text</button>;
+    [Parameter] public DashboardContext? Context { get; set; }
 }

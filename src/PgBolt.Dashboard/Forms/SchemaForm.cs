@@ -1,83 +1,198 @@
+using System.Collections.Concurrent;
+using System.Collections.Frozen;
 using System.Text.Json;
-using System.Text.Json.Nodes;
 
 namespace PgBolt.Dashboard.Forms;
 
 /// <summary>
-/// Builds enqueue form fields from the JsonSchemaExporter argument schema (§8 and deviation 11). Returns null for an
-/// unsupported schema, leaving JSON input available.
+/// Builds enqueue form fields from a job's args JSON schema (JsonSchemaExporter output, §8).
+/// Returns null when the schema uses features outside the supported subset (falling back to JSON mode).
 /// </summary>
 internal static class SchemaForm
 {
-    private static readonly HashSet<string> Keywords =
-        ["type", "properties", "required", "enum", "format", "pattern", "title", "description", "default", "$comment"];
+    private const int MaxCacheEntries = 512;
+
+    private static readonly FrozenSet<string> Keywords = FrozenSet.ToFrozenSet(
+        ["type", "properties", "required", "enum", "format", "pattern", "title", "description", "default", "$comment"],
+        StringComparer.Ordinal);
+
+    private static readonly ConcurrentDictionary<string, IReadOnlyList<FormField>?> Cache = new(StringComparer.Ordinal);
+
+    [Flags]
+    private enum JsonTypeMask : byte
+    {
+        None = 0,
+        Null = 1 << 0,
+        String = 1 << 1,
+        Integer = 1 << 2,
+        Number = 1 << 3,
+        Boolean = 1 << 4,
+        Object = 1 << 5,
+        Other = 1 << 6,
+    }
 
     public static IReadOnlyList<FormField>? TryBuild(string argsSchemaJson)
     {
-        JsonNode? root;
+        if (Cache.TryGetValue(argsSchemaJson, out var cached))
+            return cached;
+
+        IReadOnlyList<FormField>? built;
         try
         {
-            root = JsonNode.Parse(argsSchemaJson);
+            using var doc = JsonDocument.Parse(argsSchemaJson);
+            built = doc.RootElement.ValueKind == JsonValueKind.Object
+                && Parse(doc.RootElement, "", "", required: true) is { Kind: FieldKind.Object } field
+                ? field.Children
+                : null;
         }
         catch (JsonException)
         {
-            return null;
+            built = null;
         }
-        return root is JsonObject obj && Parse(obj, "", "", required: true) is { Kind: FieldKind.Object } field ? field.Children : null;
+
+        if (Cache.Count < MaxCacheEntries)
+            Cache.TryAdd(argsSchemaJson, built);
+        return built;
     }
 
-    private static FormField? Parse(JsonNode? node, string path, string name, bool required)
+    private static FormField? Parse(JsonElement schema, string path, string name, bool required)
     {
-        if (node is not JsonObject schema || schema.Any(p => !Keywords.Contains(p.Key)))
+        if (schema.ValueKind != JsonValueKind.Object)
             return null;
-        if (!TryTypes(schema["type"], out var types))
-            return null;
-        var nullable = types.Remove("null");
 
-        if (schema["enum"] is { } enumNode)
+        JsonElement typeEl = default;
+        JsonElement enumEl = default;
+        JsonElement formatEl = default;
+        JsonElement propertiesEl = default;
+        JsonElement requiredEl = default;
+        var hasType = false;
+        var hasEnum = false;
+        var hasFormat = false;
+        var hasPattern = false;
+        var hasProperties = false;
+        var hasRequired = false;
+
+        foreach (var prop in schema.EnumerateObject())
         {
-            if (enumNode is not JsonArray values || values.Any(v => v is not null && v.GetValueKind() != JsonValueKind.String)
-                || types.Any(t => t != "string") || schema.ContainsKey("properties"))
+            if (!Keywords.Contains(prop.Name))
                 return null;
-            var options = values.Select(v => (string?)v).ToList();
-            return new(path, name, FieldKind.Enum, required, nullable || options.Contains(null), options, []);
+            switch (prop.Name)
+            {
+                case "type":
+                    typeEl = prop.Value;
+                    hasType = true;
+                    break;
+                case "enum":
+                    enumEl = prop.Value;
+                    hasEnum = true;
+                    break;
+                case "format":
+                    formatEl = prop.Value;
+                    hasFormat = true;
+                    break;
+                case "pattern":
+                    hasPattern = true;
+                    break;
+                case "properties":
+                    propertiesEl = prop.Value;
+                    hasProperties = true;
+                    break;
+                case "required":
+                    requiredEl = prop.Value;
+                    hasRequired = true;
+                    break;
+            }
         }
 
-        // pattern — только у integer / number, разрешённых из строки (JsonNumberHandling.AllowReadingFromString).
-        var fromString = types.Count == 2 && types.Contains("string") && (types.Contains("integer") || types.Contains("number"));
-        if (fromString)
-            types.Remove("string");
-        else if (schema.ContainsKey("pattern"))
+        if (!TryTypes(hasType, typeEl, out var types))
             return null;
-        if (types.Count != 1)
-            return null;
+        var nullable = (types & JsonTypeMask.Null) != 0;
+        types &= ~JsonTypeMask.Null;
 
-        FieldKind? kind = types.Single() switch
+        if (hasEnum)
         {
-            "string" => (string?)schema["format"] switch
+            if (enumEl.ValueKind != JsonValueKind.Array || (types & ~JsonTypeMask.String) != 0 || hasProperties)
+                return null;
+            var options = new List<string?>();
+            var enumHasNull = false;
+            foreach (var v in enumEl.EnumerateArray())
             {
-                "date-time" => FieldKind.DateTime,
-                "uuid" => FieldKind.Uuid,
-                _ => FieldKind.String,
-            },
-            "integer" => FieldKind.Integer,
-            "number" => FieldKind.Number,
-            "boolean" => FieldKind.Boolean,
-            "object" => FieldKind.Object,
-            _ => null,
-        };
-        if (kind is null)
-            return null;
-        if (kind != FieldKind.Object)
-            return schema.ContainsKey("properties") ? null : new(path, name, kind.Value, required, nullable, [], []);
+                if (v.ValueKind == JsonValueKind.Null)
+                {
+                    options.Add(null);
+                    enumHasNull = true;
+                }
+                else if (v.ValueKind == JsonValueKind.String)
+                {
+                    options.Add(v.GetString());
+                }
+                else
+                {
+                    return null;
+                }
+            }
+            return new(path, name, FieldKind.Enum, required, nullable || enumHasNull, options, []);
+        }
 
-        if (schema["properties"] is not JsonObject properties || schema["required"] is not (null or JsonArray))
+        // pattern is allowed only for integer/number types that permit reading from string (JsonNumberHandling.AllowReadingFromString).
+        var fromString = types is (JsonTypeMask.String | JsonTypeMask.Integer) or (JsonTypeMask.String | JsonTypeMask.Number);
+        if (fromString)
+            types &= ~JsonTypeMask.String;
+        else if (hasPattern)
             return null;
-        var requiredNames = (schema["required"] as JsonArray)?.Select(v => (string?)v).ToHashSet() ?? [];
-        var children = new List<FormField>();
-        foreach (var (childName, childSchema) in properties)
+
+        FieldKind kind;
+        switch (types)
         {
-            var child = Parse(childSchema, path.Length == 0 ? childName : $"{path}.{childName}", childName, requiredNames.Contains(childName));
+            case JsonTypeMask.String:
+                kind = hasFormat && formatEl.ValueKind == JsonValueKind.String
+                    ? formatEl.ValueEquals("date-time") ? FieldKind.DateTime
+                    : formatEl.ValueEquals("uuid") ? FieldKind.Uuid
+                    : FieldKind.String
+                    : FieldKind.String;
+                break;
+            case JsonTypeMask.Integer:
+                kind = FieldKind.Integer;
+                break;
+            case JsonTypeMask.Number:
+                kind = FieldKind.Number;
+                break;
+            case JsonTypeMask.Boolean:
+                kind = FieldKind.Boolean;
+                break;
+            case JsonTypeMask.Object:
+                kind = FieldKind.Object;
+                break;
+            default:
+                return null;
+        }
+
+        if (kind != FieldKind.Object)
+            return hasProperties ? null : new(path, name, kind, required, nullable, [], []);
+
+        if (!hasProperties || propertiesEl.ValueKind != JsonValueKind.Object)
+            return null;
+        if (hasRequired && requiredEl.ValueKind is not (JsonValueKind.Array or JsonValueKind.Null))
+            return null;
+
+        HashSet<string>? requiredNames = null;
+        if (hasRequired && requiredEl.ValueKind == JsonValueKind.Array)
+        {
+            requiredNames = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var item in requiredEl.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.String && item.GetString() is { } reqName)
+                    requiredNames.Add(reqName);
+            }
+        }
+
+        var children = new List<FormField>();
+        foreach (var childProp in propertiesEl.EnumerateObject())
+        {
+            var childName = childProp.Name;
+            var childPath = path.Length == 0 ? childName : $"{path}.{childName}";
+            var childRequired = requiredNames is not null && requiredNames.Contains(childName);
+            var child = Parse(childProp.Value, childPath, childName, childRequired);
             if (child is null)
                 return null;
             children.Add(child);
@@ -85,22 +200,36 @@ internal static class SchemaForm
         return new(path, name, FieldKind.Object, required, nullable, [], children);
     }
 
-    /// <summary>Reads type as a string or string array. A missing type yields an empty set, valid only for enums.</summary>
-    private static bool TryTypes(JsonNode? node, out HashSet<string> types)
+    /// <summary>Parses schema type as a string or array of strings; absent type returns empty mask (allowed only for enum).</summary>
+    private static bool TryTypes(bool hasType, JsonElement node, out JsonTypeMask types)
     {
-        types = [];
-        switch (node)
+        types = JsonTypeMask.None;
+        if (!hasType || node.ValueKind == JsonValueKind.Null)
+            return true;
+        if (node.ValueKind == JsonValueKind.String)
         {
-            case null:
-                return true;
-            case JsonValue value when value.GetValueKind() == JsonValueKind.String:
-                types.Add((string)value!);
-                return true;
-            case JsonArray array when array.All(t => t?.GetValueKind() == JsonValueKind.String):
-                types.UnionWith(array.Select(t => (string)t!));
-                return true;
-            default:
-                return false;
+            types = ParseType(node);
+            return true;
         }
+        if (node.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in node.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.String)
+                    return false;
+                types |= ParseType(item);
+            }
+            return true;
+        }
+        return false;
     }
+
+    private static JsonTypeMask ParseType(JsonElement element) =>
+        element.ValueEquals("null") ? JsonTypeMask.Null
+        : element.ValueEquals("string") ? JsonTypeMask.String
+        : element.ValueEquals("integer") ? JsonTypeMask.Integer
+        : element.ValueEquals("number") ? JsonTypeMask.Number
+        : element.ValueEquals("boolean") ? JsonTypeMask.Boolean
+        : element.ValueEquals("object") ? JsonTypeMask.Object
+        : JsonTypeMask.Other;
 }

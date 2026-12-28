@@ -82,4 +82,17 @@ public sealed class SchemaFormTests
         Assert.NotNull(fields);
         Assert.Equal(FieldKind.String, Assert.Single(fields).Kind);
     }
+
+    [Fact]
+    public void Same_schema_returns_cached_fields_with_form_keys()
+    {
+        var first = SchemaForm.TryBuild(TestSchemas.OrderJson);
+        var second = SchemaForm.TryBuild(TestSchemas.OrderJson);
+
+        Assert.NotNull(first);
+        Assert.Same(first, second);
+        var ship = Field(first, "Ship");
+        Assert.Equal("args.Ship.City", Field(ship.Children, "City").FormKey);
+        Assert.Equal("args.Name", Field(first, "Name").FormKey);
+    }
 }

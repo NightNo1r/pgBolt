@@ -1,6 +1,37 @@
-<span class="pgbolt-state @State.ToString().ToLowerInvariant()">@State</span>
+@{
+    var (css, label) = Job is { } j ? Describe(j)
+        : Batch is { } b ? Describe(b)
+        : State is JobState js ? Describe(js)
+        : State is BatchState bs ? Describe(bs)
+        : (State?.ToString().ToLowerInvariant() ?? "", State?.ToString() ?? "");
+}
+<span class="pgbolt-state @css">@label</span>
 
 @code {
-    /// <summary>JobState or BatchState.</summary>
-    [Parameter] public Enum State { get; set; } = null!;
+    /// <summary>JobState or BatchState fallback parameter.</summary>
+    [Parameter] public Enum? State { get; set; }
+    [Parameter] public JobState? Job { get; set; }
+    [Parameter] public BatchState? Batch { get; set; }
+
+    private static (string Css, string Label) Describe(JobState state) => state switch
+    {
+        JobState.Scheduled => ("scheduled", "Scheduled"),
+        JobState.Enqueued => ("enqueued", "Enqueued"),
+        JobState.Processing => ("processing", "Processing"),
+        JobState.Awaiting => ("awaiting", "Awaiting"),
+        JobState.Succeeded => ("succeeded", "Succeeded"),
+        JobState.Failed => ("failed", "Failed"),
+        JobState.Cancelled => ("cancelled", "Cancelled"),
+        _ => ("", state.ToString()),
+    };
+
+    private static (string Css, string Label) Describe(BatchState state) => state switch
+    {
+        BatchState.Active => ("active", "Active"),
+        BatchState.Awaiting => ("awaiting", "Awaiting"),
+        BatchState.Succeeded => ("succeeded", "Succeeded"),
+        BatchState.Failed => ("failed", "Failed"),
+        BatchState.Cancelled => ("cancelled", "Cancelled"),
+        _ => ("", state.ToString()),
+    };
 }
