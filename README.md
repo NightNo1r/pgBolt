@@ -245,7 +245,7 @@ app.MapPgBoltDashboard().RequireAuthorization("PgBoltReaders");
 
 The dashboard displays queues, jobs, batches and schedules, with localization (i18n) and role-based access control (RBAC) support. Implement `IJobArgsRedactor` to redact sensitive arguments and exception text before displaying or exporting them. To allow operator actions, enable writes and set a separate `ActionsPolicy`. When `ReadOnly` is off and `ActionsPolicy` is empty, anyone who can view the dashboard can perform actions. For remote access, apply a viewing policy to the route group. [Dashboard options](src/PgBolt.Dashboard/PgBoltDashboardOptions.cs)
 
-Register health checks with `AddHealthChecks().AddPgBoltPostgres()` and `.AddPgBoltServer()` for Kubernetes readiness probes. PgBolt correlates enqueue and execution in a single trace. When using OpenTelemetry, add `AddPgBoltInstrumentation()` to the tracing and metrics builders (optionally setting `CardinalityLimit`). The [observability guide](docs/observability.md), [production guide](docs/production-guide.md), and [security policy](SECURITY.md) cover exporters, PromQL queries, operational defaults and hardening.
+Register health checks with `AddHealthChecks().AddPgBoltDatabaseHealthCheck()` (client-only) or `.AddPgBoltHealthChecks()` (server and database) for Kubernetes readiness probes. PgBolt correlates enqueue and execution in a single trace. When using OpenTelemetry, add `AddPgBoltInstrumentation()` to the tracing and metrics builders (optionally setting `CardinalityLimit`). The [observability guide](docs/observability.md), [production guide](docs/production-guide.md), and [security policy](SECURITY.md) cover exporters, PromQL queries, operational defaults and hardening.
 
 <a id="operations"></a>
 

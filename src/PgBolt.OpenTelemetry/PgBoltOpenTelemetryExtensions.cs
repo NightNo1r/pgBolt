@@ -46,15 +46,17 @@ public static class PgBoltOpenTelemetryExtensions
             .AddMeter(PgBoltDiagnostics.MeterName)
             .AddView(PgBoltDiagnostics.Instruments.JobDuration, Buckets(PgBoltDiagnostics.HistogramBuckets.Job, limit))
             .AddView(PgBoltDiagnostics.Instruments.JobWaitTime, Buckets(PgBoltDiagnostics.HistogramBuckets.Job, limit))
+            .AddView(PgBoltDiagnostics.Instruments.ClientEnqueueDuration, Buckets(PgBoltDiagnostics.HistogramBuckets.Job, limit))
             .AddView(PgBoltDiagnostics.Instruments.MaintenanceDuration, Buckets(PgBoltDiagnostics.HistogramBuckets.Maintenance, limit));
 
         if (limit is { } cardinalityLimit)
         {
-            // Exclude the three histogram instruments so OpenTelemetry does not emit duplicate streams for them.
+            // Exclude the four histogram instruments so OpenTelemetry does not emit duplicate streams for them.
             builder.AddView(instrument =>
                 instrument.Meter.Name == PgBoltDiagnostics.MeterName
                 && instrument.Name is not PgBoltDiagnostics.Instruments.JobDuration
                 && instrument.Name is not PgBoltDiagnostics.Instruments.JobWaitTime
+                && instrument.Name is not PgBoltDiagnostics.Instruments.ClientEnqueueDuration
                 && instrument.Name is not PgBoltDiagnostics.Instruments.MaintenanceDuration
                     ? new MetricStreamConfiguration { CardinalityLimit = cardinalityLimit }
                     : null);

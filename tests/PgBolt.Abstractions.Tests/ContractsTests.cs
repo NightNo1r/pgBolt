@@ -97,6 +97,25 @@ public sealed class ContractsTests
         Assert.Equal(scheduledAt, new JobContext(id, "n", 1, 3, null, null, NullLogger.Instance, scheduledAt: scheduledAt).ScheduledAt);
         Assert.Equal("r", new JobContext(id, "n", 1, 3, null, null, NullLogger.Instance, recurringJobId: "r").RecurringJobId);
         Assert.Equal(parentBatch, new JobContext(id, "n", 1, 3, null, null, NullLogger.Instance, parentBatchId: parentBatch).ParentBatchId);
+        Assert.Equal("emails", new JobContext(id, "n", 1, 3, null, null, NullLogger.Instance, queue: "emails").Queue);
+    }
+
+    [Fact]
+    public void JobContext_with_only_queue_does_not_allocate_optional_metadata()
+    {
+        var ctx = new JobContext(JobId.New(), "n", 1, 3, null, null, NullLogger.Instance, queue: "emails");
+        var optionalField = typeof(JobContext).GetField("_optional",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+
+        Assert.Equal("emails", ctx.Queue);
+        Assert.Null(ctx.ParentId);
+        Assert.Null(ctx.BatchId);
+        Assert.Null(ctx.ParentBatchId);
+        Assert.Null(ctx.ScheduledAt);
+        Assert.Null(ctx.RecurringJobId);
+        Assert.Null(ctx.Headers);
+        Assert.NotNull(optionalField);
+        Assert.Null(optionalField.GetValue(ctx));
     }
 
     [Fact]
@@ -214,5 +233,24 @@ public sealed class ContractsTests
         Assert.Same(inner, e.InnerException);
         Assert.Null(new JobArgumentsException("m").InnerException);
         Assert.True(typeof(JobArgumentsException).IsSealed);
+    }
+
+    [Fact]
+    public void JobInfo_defaults_and_preserves_headers_and_cancel_reason()
+    {
+        var id = JobId.New();
+        var now = DateTimeOffset.UtcNow;
+        using var doc = System.Text.Json.JsonDocument.Parse("{}");
+        var withoutMetadata = new JobInfo(
+            id, "n", "default", 0, JobState.Enqueued, 0, 3, now, now, null, null, null, null, false, doc.RootElement, []);
+
+        Assert.Null(withoutMetadata.Headers);
+        Assert.Null(withoutMetadata.CancelReason);
+
+        var headers = new Dictionary<string, string> { ["trace"] = "abc" };
+        var withMetadata = withoutMetadata with { Headers = headers, CancelReason = "operator" };
+
+        Assert.Same(headers, withMetadata.Headers);
+        Assert.Equal("operator", withMetadata.CancelReason);
     }
 }

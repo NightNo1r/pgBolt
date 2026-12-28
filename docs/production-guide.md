@@ -46,7 +46,7 @@ terminationGracePeriodSeconds > ShutdownTimeout + drain buffer (e.g., 10–15s)
 
 ## Reverse Proxy & `X-Forwarded-Prefix`
 
-- When mounting `PgBolt.Dashboard` behind a path-rewriting ingress/reverse proxy, enable `ForwardedHeadersMiddleware` with explicit `KnownProxies` / `KnownIPNetworks`.
+- When mounting `PgBolt.Dashboard` behind a path-rewriting ingress/reverse proxy, enable `ForwardedHeadersMiddleware` with explicit `KnownProxies` / `KnownIPNetworks` and set `options.TrustForwardedPrefix = true` in `AddPgBoltDashboard`.
 - Forward `X-Forwarded-Proto`, `X-Forwarded-Host`, and `X-Forwarded-Prefix` so htmx requests, redirects, and embedded asset links resolve under the external base path.
 
 ## PII Redaction & Payload Retention

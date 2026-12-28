@@ -36,6 +36,7 @@ public class InstrumentationTests
         {
             [PgBoltDiagnostics.Instruments.JobDuration] = PgBoltDiagnostics.HistogramBuckets.Job,
             [PgBoltDiagnostics.Instruments.JobWaitTime] = PgBoltDiagnostics.HistogramBuckets.Job,
+            [PgBoltDiagnostics.Instruments.ClientEnqueueDuration] = PgBoltDiagnostics.HistogramBuckets.Job,
             [PgBoltDiagnostics.Instruments.MaintenanceDuration] = PgBoltDiagnostics.HistogramBuckets.Maintenance,
         };
         foreach (var name in expected.Keys)
@@ -86,12 +87,14 @@ public class InstrumentationTests
         using var meter = new Meter(PgBoltDiagnostics.MeterName);
         var counter = meter.CreateCounter<long>(PgBoltDiagnostics.Instruments.JobEnqueued);
         var histogram = meter.CreateHistogram<double>(PgBoltDiagnostics.Instruments.JobDuration);
+        var enqueueHistogram = meter.CreateHistogram<double>(PgBoltDiagnostics.Instruments.ClientEnqueueDuration);
 
         for (var i = 0; i < 5; i++)
         {
             var tag = new KeyValuePair<string, object?>("queue", $"q{i}");
             counter.Add(1, tag);
             histogram.Record(0.5, tag);
+            enqueueHistogram.Record(0.5, tag);
         }
 
         provider.ForceFlush();
@@ -101,19 +104,26 @@ public class InstrumentationTests
         Assert.Equal(2, counterPoints.Count(p => !IsOverflow(p)));
         Assert.Contains(counterPoints, IsOverflow);
 
-        var histogramMetric = Assert.Single(exported, m => m.Name == PgBoltDiagnostics.Instruments.JobDuration);
-        var histogramPoints = ToList(histogramMetric);
-        Assert.Equal(2, histogramPoints.Count(p => !IsOverflow(p)));
-        Assert.Contains(histogramPoints, IsOverflow);
-        var actualBounds = new List<double>();
-        foreach (var bucket in histogramPoints[0].GetHistogramBuckets())
+        foreach (var histogramName in new[]
         {
-            if (!double.IsPositiveInfinity(bucket.ExplicitBound))
+            PgBoltDiagnostics.Instruments.JobDuration,
+            PgBoltDiagnostics.Instruments.ClientEnqueueDuration,
+        })
+        {
+            var histogramMetric = Assert.Single(exported, m => m.Name == histogramName);
+            var histogramPoints = ToList(histogramMetric);
+            Assert.Equal(2, histogramPoints.Count(p => !IsOverflow(p)));
+            Assert.Contains(histogramPoints, IsOverflow);
+            var actualBounds = new List<double>();
+            foreach (var bucket in histogramPoints[0].GetHistogramBuckets())
             {
-                actualBounds.Add(bucket.ExplicitBound);
+                if (!double.IsPositiveInfinity(bucket.ExplicitBound))
+                {
+                    actualBounds.Add(bucket.ExplicitBound);
+                }
             }
+            Assert.Equal(PgBoltDiagnostics.HistogramBuckets.Job, actualBounds);
         }
-        Assert.Equal(PgBoltDiagnostics.HistogramBuckets.Job, actualBounds);
     }
 
     private static bool IsOverflow(MetricPoint point)

@@ -9,6 +9,9 @@ on:
   pull_request:
     branches: [ "main" ]
 
+permissions:
+  contents: read
+
 jobs:
   build:
 
@@ -26,3 +29,11 @@ jobs:
       run: dotnet build --no-restore
     - name: Test
       run: dotnet test --no-build --verbosity normal
+    - name: Build Release
+      run: dotnet build PgBolt.slnx -c Release --no-restore
+    - name: Pack libraries
+      shell: bash
+      run: |
+        for name in Abstractions Postgres Server Dashboard OpenTelemetry Testing.Fakes; do
+          dotnet pack "src/PgBolt.$name/PgBolt.$name.csproj" -c Release --no-build -o artifacts/packages
+        done

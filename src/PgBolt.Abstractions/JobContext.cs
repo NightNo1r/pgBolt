@@ -8,9 +8,8 @@ public sealed class JobContext(JobId jobId, string jobName, int attempt, int max
 {
     private readonly OptionalMetadata? _optional =
         parentId is not null || batchId is not null || parentBatchId is not null
-        || scheduledAt is not null || recurringJobId is not null
-        || queue is not null || headers is not null
-            ? new OptionalMetadata(parentId, batchId, parentBatchId, scheduledAt, recurringJobId, queue, headers)
+        || scheduledAt is not null || recurringJobId is not null || headers is not null
+            ? new OptionalMetadata(parentId, batchId, parentBatchId, scheduledAt, recurringJobId, headers)
             : null;
 
     public JobId JobId { get; } = jobId;
@@ -37,7 +36,7 @@ public sealed class JobContext(JobId jobId, string jobName, int attempt, int max
     public BatchId? ParentBatchId => _optional?.ParentBatchId;
 
     /// <summary>Queue from which the job was claimed. Null when not provided by the caller.</summary>
-    public string? Queue => _optional?.Queue;
+    public string? Queue { get; } = queue;
 
     /// <summary>Custom metadata headers attached when the job was enqueued. Null when none were provided.</summary>
     public IReadOnlyDictionary<string, string>? Headers => _optional?.Headers;
@@ -48,7 +47,6 @@ public sealed class JobContext(JobId jobId, string jobName, int attempt, int max
         BatchId? parentBatchId,
         DateTimeOffset? scheduledAt,
         string? recurringJobId,
-        string? queue,
         IReadOnlyDictionary<string, string>? headers)
     {
         public JobId? ParentId { get; } = parentId;
@@ -56,7 +54,6 @@ public sealed class JobContext(JobId jobId, string jobName, int attempt, int max
         public BatchId? ParentBatchId { get; } = parentBatchId;
         public DateTimeOffset? ScheduledAt { get; } = scheduledAt;
         public string? RecurringJobId { get; } = recurringJobId;
-        public string? Queue { get; } = queue;
         public IReadOnlyDictionary<string, string>? Headers { get; } = headers;
     }
 }

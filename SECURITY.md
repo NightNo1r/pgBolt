@@ -4,7 +4,7 @@
 
 Do not open public issues for suspected security vulnerabilities.
 
-Report vulnerabilities privately using GitHub Security Advisories for `NightNo1r/PgBolt` (`https://github.com/NightNo1r/PgBolt/security/advisories/new`). Include:
+Report vulnerabilities privately using GitHub Security Advisories for `NightNo1r/pgBolt` (`https://github.com/NightNo1r/pgBolt/security/advisories/new`). Include:
 
 - Affected package(s) and version(s)
 - Reproduction steps or proof of concept
