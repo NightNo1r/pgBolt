@@ -270,7 +270,7 @@ internal sealed class FakeWorkflow : IWorkflow
             parentJobId,
             parentBatchId,
             continuation,
-            _options?.Timeout);
+            outerBatchId is null ? _options?.Timeout : null);
         _batches.Add(placeholder);
 
         var builder = new BatchBuilder(this, batchId, isAwaiting);

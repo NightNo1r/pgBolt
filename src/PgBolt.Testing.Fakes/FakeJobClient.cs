@@ -311,7 +311,15 @@ public sealed class FakeJobClient : IJobClient
         }
     }
 
-    public IWorkflow Workflow(WorkflowOptions? options = null) => new FakeWorkflow(this, options);
+    public IWorkflow Workflow(WorkflowOptions? options = null)
+    {
+        if (options?.Timeout is { } timeout && timeout <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), "WorkflowOptions.Timeout must be positive.");
+        }
+
+        return new FakeWorkflow(this, options);
+    }
 
     public ValueTask<BatchCancelResult> CancelBatchAsync(BatchId id, CancellationToken ct = default) =>
         CancelBatchAsync(id, reason: null, ct);

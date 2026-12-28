@@ -187,20 +187,35 @@ public sealed class MigrationRunner(NpgsqlDataSource dataSource, string schema, 
     {
         var rendered = PgBoltMigrations.Render(m.Sql, _schema);
         var statements = SplitStatements(rendered);
+        var lockTimeoutSql = _lockTimeout is { } timeout
+            ? $"SET lock_timeout = '{Math.Max(1, (int)Math.Ceiling(timeout.TotalMilliseconds))}ms'"
+            : null;
+        var lockTimeoutActive = false;
+
         try
         {
-            if (_lockTimeout is { } timeout)
-            {
-                var ms = Math.Max(1, (int)Math.Ceiling(timeout.TotalMilliseconds));
-                await ExecAsync(conn, null, $"SET lock_timeout = '{ms}ms'", ct);
-            }
-
             foreach (var stmt in statements)
             {
+                // CREATE/DROP INDEX CONCURRENTLY only takes SHARE UPDATE EXCLUSIVE and waits on unrelated
+                // database-wide snapshots; a short lock_timeout would abort it with 55P03 and leave INVALID indexes.
+                if (IsConcurrentIndexStatement(stmt))
+                {
+                    if (lockTimeoutActive)
+                    {
+                        await ExecAsync(conn, null, "RESET lock_timeout", ct);
+                        lockTimeoutActive = false;
+                    }
+                }
+                else if (lockTimeoutSql is not null && !lockTimeoutActive)
+                {
+                    await ExecAsync(conn, null, lockTimeoutSql, ct);
+                    lockTimeoutActive = true;
+                }
+
                 await ExecAsync(conn, null, stmt, ct);
                 if (IsJobsParentOnlyCreate(stmt))
                 {
-                    await AttachJobsParentPartitionsAsync(conn, ct);
+                    lockTimeoutActive = await AttachJobsParentPartitionsAsync(conn, lockTimeoutSql, lockTimeoutActive, ct);
                 }
             }
         }
@@ -210,7 +225,7 @@ public sealed class MigrationRunner(NpgsqlDataSource dataSource, string schema, 
         }
         finally
         {
-            if (_lockTimeout is not null)
+            if (lockTimeoutActive)
             {
                 try
                 {
@@ -226,10 +241,15 @@ public sealed class MigrationRunner(NpgsqlDataSource dataSource, string schema, 
         await ExecAsync(conn, null, PgBoltMigrations.Render("INSERT INTO {schema}.schema_version (version, applied_at) VALUES (@v, now())", _schema), ct, ("v", m.Version));
     }
 
+    private static bool IsConcurrentIndexStatement(string stmt) =>
+        stmt.Contains("CREATE INDEX CONCURRENTLY", StringComparison.OrdinalIgnoreCase)
+        || stmt.Contains("DROP INDEX CONCURRENTLY", StringComparison.OrdinalIgnoreCase);
+
     private static bool IsJobsParentOnlyCreate(string stmt) =>
         stmt.Contains("jobs_parent_v2 ON ONLY", StringComparison.OrdinalIgnoreCase);
 
-    private async Task AttachJobsParentPartitionsAsync(NpgsqlConnection conn, CancellationToken ct)
+    private async Task<bool> AttachJobsParentPartitionsAsync(
+        NpgsqlConnection conn, string? lockTimeoutSql, bool lockTimeoutActive, CancellationToken ct)
     {
         var partitions = new List<(string Schema, string Name)>();
         await using (var cmd = new NpgsqlCommand(
@@ -269,6 +289,13 @@ public sealed class MigrationRunner(NpgsqlDataSource dataSource, string schema, 
                 JOIN pg_namespace n ON n.oid = c.relnamespace
                 WHERE n.nspname = @schema AND c.relname = @idx
                 """, ct, ("schema", partSchema), ("idx", idxName));
+
+            if (lockTimeoutActive)
+            {
+                await ExecAsync(conn, null, "RESET lock_timeout", ct);
+                lockTimeoutActive = false;
+            }
+
             if (isValid == false)
             {
                 await ExecAsync(conn, null, $"DROP INDEX CONCURRENTLY IF EXISTS {qSchema}.{qIdx}", ct);
@@ -276,9 +303,18 @@ public sealed class MigrationRunner(NpgsqlDataSource dataSource, string schema, 
 
             await ExecAsync(conn, null,
                 $"CREATE INDEX CONCURRENTLY IF NOT EXISTS {qIdx} ON {qSchema}.{qTable} (parent_id, id) WHERE continuation IN (1, 2, 3, 4, 6, 7, 8, 9)", ct);
+
+            if (lockTimeoutSql is not null)
+            {
+                await ExecAsync(conn, null, lockTimeoutSql, ct);
+                lockTimeoutActive = true;
+            }
+
             await ExecAsync(conn, null,
                 $"ALTER INDEX {_schema}.jobs_parent_v2 ATTACH PARTITION {qSchema}.{qIdx}", ct);
         }
+
+        return lockTimeoutActive;
     }
 
     private static string QuoteIdent(string ident) => $"\"{ident.Replace("\"", "\"\"", StringComparison.Ordinal)}\"";

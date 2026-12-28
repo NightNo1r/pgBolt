@@ -1332,6 +1332,37 @@ public sealed class WaveF2ATests(PostgresFixture pg) : IAsyncLifetime
     }
 
     [Fact]
+    public async Task NonTx_concurrent_index_does_not_abort_on_short_lock_timeout_with_unrelated_open_tx()
+    {
+        await using var db = await TestDb.CreateAsync(pg, ConnectionMode.Direct, migrate: true);
+        var runner = new MigrationRunner(db.DataSource, db.Schema, TimeSpan.FromMilliseconds(100));
+
+        // Hold an unrelated transaction open longer than lockTimeout (100ms) while CONCURRENTLY runs.
+        await using var blockerConn = await db.Admin.OpenConnectionAsync(Ct);
+        await using var blockerTx = await blockerConn.BeginTransactionAsync(Ct);
+        await using (var probe = new NpgsqlCommand("SELECT 1", blockerConn, blockerTx))
+        {
+            await probe.ExecuteScalarAsync(Ct);
+        }
+
+        var releaseTask = Task.Run(async () =>
+        {
+            await Task.Delay(300, Ct);
+            await blockerTx.CommitAsync(Ct);
+        }, Ct);
+
+        var migrations = new List<Migration>(PgBoltMigrations.All)
+        {
+            new(PgBoltMigrations.LatestVersion + 1, "concurrent_probe",
+                "-- pgbolt: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx_servers_started ON {schema}.servers (started_at);"),
+        };
+
+        Assert.Equal(1, await runner.MigrateCoreAsync(migrations, Ct));
+        await releaseTask;
+        Assert.True(await db.ScalarAsync<bool>("SELECT to_regclass('{schema}.idx_servers_started') IS NOT NULL"));
+    }
+
+    [Fact]
     public async Task EnqueueMany_short_circuit_filter_returns_filter_result_and_skips_db()
     {
         var sentinelAll = new EnqueueResult(new JobId(Guid.CreateVersion7()), Created: false);
