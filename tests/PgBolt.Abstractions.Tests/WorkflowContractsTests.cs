@@ -15,10 +15,10 @@ public sealed class WorkflowContractsTests
     }
 
     [Fact]
-    public void Enums_follow_stored_codes()   // §2.4: batches.state 0–4
+    public void Enums_follow_stored_codes()   // §2.4: batches.state 0–5
     {
-        Assert.Equal([0, 1, 2, 3, 4], Enum.GetValues<BatchState>().Select(s => (int)s));
-        Assert.Equal([BatchState.Active, BatchState.Awaiting, BatchState.Succeeded, BatchState.Failed, BatchState.Cancelled],
+        Assert.Equal([0, 1, 2, 3, 4, 5], Enum.GetValues<BatchState>().Select(s => (int)s));
+        Assert.Equal([BatchState.Active, BatchState.Awaiting, BatchState.Succeeded, BatchState.Failed, BatchState.Cancelled, BatchState.Building],
             Enum.GetValues<BatchState>());
         Assert.Equal([ContinuationCondition.OnSuccess, ContinuationCondition.OnAnyFinished, ContinuationCondition.OnFailed, ContinuationCondition.OnCancelled],
             Enum.GetValues<ContinuationCondition>());

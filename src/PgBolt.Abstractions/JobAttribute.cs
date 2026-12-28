@@ -1,12 +1,23 @@
 namespace PgBolt;
 
+/// <summary>Declares a type as a PgBolt job argument contract and configures its default execution metadata.</summary>
+/// <param name="name">Unique registered job type name (lowercase ASCII letters, digits, dots, underscores, hyphens; length 1–128).</param>
 [AttributeUsage(AttributeTargets.Class | AttributeTargets.Struct, Inherited = false)]
 public sealed class JobAttribute(string name) : Attribute
 {
+    /// <summary>Unique registered job type name.</summary>
     public string Name { get; } = name;
+
+    /// <summary>Default queue name for jobs of this type.</summary>
     public string Queue { get; init; } = "default";
+
+    /// <summary>Default maximum number of execution attempts.</summary>
     public int MaxAttempts { get; init; } = 10;
+
+    /// <summary>Default scheduling priority.</summary>
     public short Priority { get; init; }
+
+    /// <summary>Optional default retry backoff delays in seconds.</summary>
     public int[]? RetryDelaysSeconds { get; init; }
 
     /// <summary>
@@ -18,8 +29,10 @@ public sealed class JobAttribute(string name) : Attribute
 }
 
 /// <summary>Historical job name alias for safe renaming during rolling deployments.</summary>
+/// <param name="name">Previous registered job name accepted during migration.</param>
 [AttributeUsage(AttributeTargets.Class | AttributeTargets.Struct, AllowMultiple = true, Inherited = false)]
 public sealed class JobAliasAttribute(string name) : Attribute
 {
+    /// <summary>Previous registered job name alias.</summary>
     public string Name { get; } = name;
 }

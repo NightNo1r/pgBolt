@@ -21,6 +21,7 @@ public enum ContinuationCondition
     OnCancelled = 3,
 }
 
+/// <summary>Options for creating a workflow graph or batch.</summary>
 public sealed record WorkflowOptions
 {
     /// <summary>
@@ -36,10 +37,18 @@ public sealed record WorkflowOptions
     public TimeSpan? Timeout { get; init; }
 }
 
+/// <summary>Options for creating an open batch via <see cref="IJobClient.CreateOpenBatchAsync"/>.</summary>
+/// <param name="Timeout">Optional execution timeout for the batch.</param>
+/// <param name="ParentBatchId">Optional enclosing batch identifier for nested open batches.</param>
+public sealed record BatchOptions(TimeSpan? Timeout = null, BatchId? ParentBatchId = null);
+
 /// <summary>EnqueueOptions for a workflow step, without Transaction (Part 5 §5.1). Defaults come from [Job] or job_types.</summary>
 public sealed record StepOptions
 {
+    /// <summary>Target queue name, or null to use the job descriptor default.</summary>
     public string? Queue { get; init; }
+
+    /// <summary>Priority override, or null to use the job descriptor default.</summary>
     public short? Priority { get; init; }
 
     /// <summary>Run time for root jobs and members of parentless batches. Mutually exclusive with Delay.</summary>
@@ -51,11 +60,20 @@ public sealed record StepOptions
     /// <summary>Unique within the graph. Batch members cannot specify a key. The pgbolt: prefix is reserved.</summary>
     public string? UniqueKey { get; init; }
 
+    /// <summary>Maximum attempt count override, or null to use the job descriptor default.</summary>
     public int? MaxAttempts { get; init; }
+
+    /// <summary>Custom retry backoff delays overriding the job descriptor default.</summary>
     public IReadOnlyList<TimeSpan>? RetryDelays { get; init; }
 
     /// <summary>Custom metadata headers attached to the step.</summary>
     public IReadOnlyDictionary<string, string>? Headers { get; init; }
+
+    /// <summary>Behavior when <see cref="UniqueKey"/> matches an active job.</summary>
+    public UniqueConflictPolicy UniqueConflict { get; init; } = UniqueConflictPolicy.Skip;
+
+    /// <summary>Window that suppresses re-enqueueing the same <see cref="UniqueKey"/> after completion.</summary>
+    public TimeSpan? UniqueCooldown { get; init; }
 }
 
 /// <summary>
@@ -64,9 +82,19 @@ public sealed record StepOptions
 /// </summary>
 public interface IWorkflowScope
 {
+    /// <summary>Adds a typed job step to this scope.</summary>
+    /// <typeparam name="TArgs">Job argument type decorated with <see cref="JobAttribute"/>.</typeparam>
+    /// <param name="args">Job arguments payload.</param>
+    /// <param name="options">Optional step configuration.</param>
+    /// <returns>The created job step.</returns>
     /// <remarks>The generator registers TArgs metadata at the call site, as it does for EnqueueAsync.</remarks>
     IJobStep Enqueue<TArgs>(TArgs args, StepOptions? options = null);
 
+    /// <summary>Adds a dynamic job step to this scope using a registered job name and raw JSON arguments.</summary>
+    /// <param name="jobName">Registered job type name.</param>
+    /// <param name="args">Serialized JSON arguments element.</param>
+    /// <param name="options">Optional step configuration.</param>
+    /// <returns>The created job step.</returns>
     IJobStep Enqueue(string jobName, JsonElement args, StepOptions? options = null);
 
     /// <summary>
@@ -119,21 +147,38 @@ public interface IWorkflow : IWorkflowScope
     ValueTask<WorkflowResult> SubmitAsync(CancellationToken ct = default);
 }
 
+/// <summary>Scope passed to batch-building callbacks for adding member jobs and nested batches.</summary>
 public interface IBatchBuilder : IWorkflowScope
 {
     /// <summary>
     /// Adds one batch member per item, in list order. If any item fails serialization or <paramref name="options"/> fails validation, no members are
     /// added.
     /// </summary>
+    /// <typeparam name="TArgs">Job argument type decorated with <see cref="JobAttribute"/>.</typeparam>
+    /// <param name="args">Member argument payloads to add to the batch.</param>
+    /// <param name="options">Optional shared step configuration.</param>
+    /// <returns>Steps created for each input item, in order.</returns>
     IReadOnlyList<IJobStep> EnqueueMany<TArgs>(IReadOnlyList<TArgs> args, StepOptions? options = null);
 }
 
 /// <summary>A job, a batch, or an existing node selected by After. Its continuations belong to the same scope.</summary>
 public interface INodeStep
 {
+    /// <summary>Adds a typed continuation job conditioned on this node's outcome.</summary>
+    /// <typeparam name="TArgs">Job argument type decorated with <see cref="JobAttribute"/>.</typeparam>
+    /// <param name="args">Job arguments payload.</param>
+    /// <param name="condition">Parent outcome required to trigger this continuation.</param>
+    /// <param name="options">Optional step configuration.</param>
+    /// <returns>The created continuation step.</returns>
     IJobStep ContinueWith<TArgs>(TArgs args, ContinuationCondition condition = ContinuationCondition.OnSuccess,
         StepOptions? options = null);
 
+    /// <summary>Adds a dynamic continuation job conditioned on this node's outcome.</summary>
+    /// <param name="jobName">Registered job type name.</param>
+    /// <param name="args">Serialized JSON arguments element.</param>
+    /// <param name="condition">Parent outcome required to trigger this continuation.</param>
+    /// <param name="options">Optional step configuration.</param>
+    /// <returns>The created continuation step.</returns>
     IJobStep ContinueWith(string jobName, JsonElement args,
         ContinuationCondition condition = ContinuationCondition.OnSuccess, StepOptions? options = null);
 
@@ -156,15 +201,21 @@ public interface INodeStep
     ValueTask<WorkflowResult> SubmitAsync(CancellationToken ct = default);
 }
 
+/// <summary>Workflow node representing a single job step.</summary>
 public interface IJobStep : INodeStep
 {
+    /// <summary>Client-generated identifier of the job step.</summary>
     JobId Id { get; }
 }
 
+/// <summary>Workflow node representing a batch of member jobs or nested batches.</summary>
 public interface IBatchStep : INodeStep
 {
+    /// <summary>Client-generated identifier of the batch step.</summary>
     BatchId Id { get; }
 }
 
 /// <summary>IDs of all jobs and batches in the graph, in step creation order.</summary>
+/// <param name="Jobs">Identifiers of all jobs created by the workflow.</param>
+/// <param name="Batches">Identifiers of all batches created by the workflow.</param>
 public sealed record WorkflowResult(IReadOnlyList<JobId> Jobs, IReadOnlyList<BatchId> Batches);

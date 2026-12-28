@@ -8,9 +8,11 @@ using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 namespace PgBolt.Generators
 {
+    /// <summary>Incremental source generator emitting PgBolt job metadata and executor registrations without reflection.</summary>
     [Generator(LanguageNames.CSharp)]
     public sealed class JobGenerator : IIncrementalGenerator
     {
+        /// <inheritdoc />
         public void Initialize(IncrementalGeneratorInitializationContext context)
         {
             var declared = context.SyntaxProvider.ForAttributeWithMetadataName(KnownNames.JobAttribute,
@@ -45,8 +47,8 @@ namespace PgBolt.Generators
             var calls = context.SyntaxProvider.CreateSyntaxProvider(
                     static (node, _) => node is InvocationExpressionSyntax
                     {
-                        Expression: MemberAccessExpressionSyntax { Name.Identifier.ValueText: "EnqueueAsync" or "EnqueueManyAsync" or "AddToBatchAsync" or "AddOrUpdateAsync" or "AddRecurring" or "Enqueue" or "ContinueWith" or "EnqueueMany" }
-                            or MemberBindingExpressionSyntax { Name.Identifier.ValueText: "EnqueueAsync" or "EnqueueManyAsync" or "AddToBatchAsync" or "AddOrUpdateAsync" or "AddRecurring" or "Enqueue" or "ContinueWith" or "EnqueueMany" },
+                        Expression: MemberAccessExpressionSyntax { Name.Identifier.ValueText: "EnqueueAsync" or "EnqueueManyAsync" or "AddToBatchAsync" or "AddManyToBatchAsync" or "AddOrUpdateAsync" or "AddRecurring" or "Enqueue" or "ContinueWith" or "EnqueueMany" }
+                            or MemberBindingExpressionSyntax { Name.Identifier.ValueText: "EnqueueAsync" or "EnqueueManyAsync" or "AddToBatchAsync" or "AddManyToBatchAsync" or "AddOrUpdateAsync" or "AddRecurring" or "Enqueue" or "ContinueWith" or "EnqueueMany" },
                     },
                     static (ctx, ct) => EnqueueCallModel.From(ctx, ct))
                 .Where(static m => m is not null)

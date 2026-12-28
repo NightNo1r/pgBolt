@@ -1,9 +1,39 @@
 namespace PgBolt;
 
-public enum BatchCancelResult { NotFound, AlreadyFinished, CancellationRequested }
+/// <summary>Outcome of requesting cancellation for a batch.</summary>
+public enum BatchCancelResult
+{
+    /// <summary>No batch with the requested identifier exists.</summary>
+    NotFound,
+
+    /// <summary>The batch had already reached a terminal state.</summary>
+    AlreadyFinished,
+
+    /// <summary>Cancellation was requested for the batch and its members.</summary>
+    CancellationRequested,
+}
 
 /// <summary>Batch state (Part 5 §2.4). Values match batches.state.</summary>
-public enum BatchState { Active, Awaiting, Succeeded, Failed, Cancelled }
+public enum BatchState
+{
+    /// <summary>The batch is open for execution and has unfinished members.</summary>
+    Active = 0,
+
+    /// <summary>The batch is waiting for its parent job or batch to complete.</summary>
+    Awaiting = 1,
+
+    /// <summary>All members completed successfully.</summary>
+    Succeeded = 2,
+
+    /// <summary>At least one member failed and the batch is not cancelled.</summary>
+    Failed = 3,
+
+    /// <summary>The batch was cancelled.</summary>
+    Cancelled = 4,
+
+    /// <summary>The open batch is accepting members and has not yet been sealed.</summary>
+    Building = 5,
+}
 
 /// <param name="Id">Batch identifier.</param>
 /// <param name="State">Current batch state.</param>

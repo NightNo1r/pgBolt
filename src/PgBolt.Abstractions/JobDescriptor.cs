@@ -14,6 +14,7 @@ public sealed record JobDescriptor(string Name, string Queue, int MaxAttempts, s
     /// <summary>Compares descriptors by value, including TimeoutSeconds, Aliases, and the contents of RetryDelaysSeconds.</summary>
     public bool SameAs(JobDescriptor other) => Equals(other);
 
+    /// <inheritdoc />
     public bool Equals(JobDescriptor? other)
     {
         if (ReferenceEquals(this, other))
@@ -35,6 +36,7 @@ public sealed record JobDescriptor(string Name, string Queue, int MaxAttempts, s
             && AliasesEqual(Aliases, other.Aliases);
     }
 
+    /// <inheritdoc />
     public override int GetHashCode()
     {
         var hash = new HashCode();

@@ -111,6 +111,49 @@ public sealed class ProductionDiagnosticsTests
         Diagnostic(Diagnostics.CallArgsNotJob).WithLocation(0).WithArguments("NotAJob", "AddToBatchAsync"));
 
     [Fact]
+    public Task AddManyToBatch_non_job_BOLT012() => VerifyAsync(Usings + """
+        [assembly: PgBoltJsonContext(typeof(AppJson))]
+        [Job("a.job")] public sealed record A(int X);
+        public sealed record NotAJob(int X);
+
+        public static class S
+        {
+            public static async Task Bad(IJobClient c, BatchId batchId) =>
+                await {|#0:c.AddManyToBatchAsync(batchId, new[] { new NotAJob(1) })|};
+
+            public static async Task Ok(IJobClient c, BatchId batchId) =>
+                await c.AddManyToBatchAsync(batchId, new[] { new A(1) });
+        }
+        """ + Context,
+        Diagnostic(Diagnostics.CallArgsNotJob).WithLocation(0).WithArguments("NotAJob", "AddManyToBatchAsync"));
+
+    [Fact]
+    public Task AddManyToBatch_missing_json_type_BOLT001() => VerifyAsync(Usings + """
+        [assembly: PgBoltJsonContext(typeof(AppJson))]
+        [Job("a.job")] public sealed record A(int X);
+        [Job("b.job")] public sealed record B(int X);
+
+        public static class S
+        {
+            public static async Task Bad(IJobClient c, BatchId batchId) =>
+                await {|#0:c.AddManyToBatchAsync(batchId, new[] { new B(1) })|};
+        }
+        """ + Context,
+        Diagnostic(Diagnostics.MissingJsonType).WithLocation(0).WithArguments("B", "AppJson"));
+
+    [Fact]
+    public Task AddManyToBatch_missing_json_context_BOLT006() => VerifyAsync(Usings + """
+        [Job("a.job")] public sealed record A(int X);
+
+        public static class S
+        {
+            public static async Task Bad(IJobClient c, BatchId batchId) =>
+                await c.AddManyToBatchAsync(batchId, new[] { new A(1) });
+        }
+        """,
+        Diagnostic(Diagnostics.MissingJsonContext));
+
+    [Fact]
     public Task Multiple_json_contexts_BOLT013() => VerifyAsync(Usings + """
         [assembly: {|#0:PgBoltJsonContext(typeof(AppJson))|}]
         [assembly: {|#1:PgBoltJsonContext(typeof(OtherJson))|}]

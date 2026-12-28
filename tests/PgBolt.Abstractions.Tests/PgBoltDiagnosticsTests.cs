@@ -34,6 +34,7 @@ public sealed class PgBoltDiagnosticsTests
         Assert.Equal("pgbolt.partitions.horizon_days", PgBoltDiagnostics.Instruments.PartitionsHorizonDays);
         Assert.Equal("pgbolt.partitions.today_missing", PgBoltDiagnostics.Instruments.PartitionsTodayMissing);
         Assert.Equal("pgbolt.retention.attached_partitions", PgBoltDiagnostics.Instruments.RetentionAttachedPartitions);
+        Assert.Equal("pgbolt.retention.attached_event_partitions", PgBoltDiagnostics.Instruments.RetentionAttachedEventPartitions);
         Assert.Equal("pgbolt.retention.pinned_partitions", PgBoltDiagnostics.Instruments.RetentionPinnedPartitions);
         Assert.Equal("pgbolt.completion_sink.pending", PgBoltDiagnostics.Instruments.CompletionSinkPending);
 

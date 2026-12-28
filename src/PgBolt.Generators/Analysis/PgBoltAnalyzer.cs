@@ -4,11 +4,14 @@ using Microsoft.CodeAnalysis.Diagnostics;
 
 namespace PgBolt.Generators.Analysis
 {
+    /// <summary>Roslyn analyzer validating PgBolt job attributes, executors, JSON context coverage, and workflow usage.</summary>
     [DiagnosticAnalyzer(LanguageNames.CSharp)]
     public sealed class PgBoltAnalyzer : DiagnosticAnalyzer
     {
+        /// <inheritdoc />
         public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics => Diagnostics.All;
 
+        /// <inheritdoc />
         public override void Initialize(AnalysisContext context)
         {
             context.ConfigureGeneratedCodeAnalysis(GeneratedCodeAnalysisFlags.None);

@@ -15,16 +15,20 @@ using Microsoft.CodeAnalysis.Simplification;
 
 namespace PgBolt.Generators.CodeFixes
 {
+    /// <summary>Code fix provider that adds missing <c>[JsonSerializable]</c> attributes for BOLT001 diagnostics.</summary>
     [ExportCodeFixProvider(LanguageNames.CSharp, Name = nameof(AddJsonSerializableCodeFix)), Shared]
     public sealed class AddJsonSerializableCodeFix : CodeFixProvider
     {
         private const string DiagnosticId = "BOLT001";
         private static readonly ImmutableArray<string> FixableIds = ImmutableArray.Create(DiagnosticId);
 
+        /// <inheritdoc />
         public override ImmutableArray<string> FixableDiagnosticIds => FixableIds;
 
+        /// <inheritdoc />
         public override FixAllProvider GetFixAllProvider() => DeduplicatingFixAllProvider.Instance;
 
+        /// <inheritdoc />
         public override Task RegisterCodeFixesAsync(CodeFixContext context)
         {
             var diagnostic = context.Diagnostics[0];
