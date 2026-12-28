@@ -532,6 +532,264 @@ public sealed class FakeJobClientTests
         Assert.Empty(page3);
     }
 
+    [Fact]
+    public async Task DeleteAsync_DeletesOnlyTerminalJobs()
+    {
+        var client = new FakeJobClient(new FakeTimeProvider(BaseTime));
+        var ct = TestContext.Current.CancellationToken;
+
+        Assert.False(await client.DeleteAsync(JobId.New(), ct));
+
+        var scheduled = await client.EnqueueAsync(new PlainArgs("s"), new EnqueueOptions { Delay = TimeSpan.FromMinutes(1) }, ct);
+        Assert.False(await client.DeleteAsync(scheduled.Id!.Value, ct));
+
+        var enqueued = await client.EnqueueAsync(new PlainArgs("e"), ct: ct);
+        Assert.False(await client.DeleteAsync(enqueued.Id!.Value, ct));
+
+        Assert.True(client.MarkProcessing(enqueued.Id!.Value));
+        Assert.False(await client.DeleteAsync(enqueued.Id!.Value, ct));
+
+        Assert.True(client.MarkSucceeded(enqueued.Id!.Value));
+        Assert.True(await client.DeleteAsync(enqueued.Id!.Value, ct));
+        Assert.Null(await client.GetAsync(enqueued.Id!.Value, ct));
+        Assert.False(await client.DeleteAsync(enqueued.Id!.Value, ct));
+
+        var failed = await client.EnqueueAsync(new PlainArgs("f"), ct: ct);
+        Assert.True(client.MarkFailed(failed.Id!.Value, "err"));
+        Assert.True(await client.DeleteAsync(failed.Id!.Value, ct));
+
+        var cancelled = await client.EnqueueAsync(new PlainArgs("c"), ct: ct);
+        Assert.Equal(CancelResult.Cancelled, await client.CancelAsync(cancelled.Id!.Value, ct: ct));
+        Assert.True(await client.DeleteAsync(cancelled.Id!.Value, ct));
+        Assert.Single(client.Jobs);
+    }
+
+    [Fact]
+    public async Task PurgeFailedAsync_HonorsFiltersBatchIdAndLimit()
+    {
+        var time = new FakeTimeProvider(BaseTime);
+        var client = new FakeJobClient(time);
+        var ct = TestContext.Current.CancellationToken;
+
+        var batchId = await client.CreateOpenBatchAsync(ct: ct);
+        var bIds = await client.AddManyToBatchAsync(
+            batchId,
+            [new SendEmailArgs("b1@x", "1"), new SendEmailArgs("b2@x", "2")],
+            new EnqueueOptions { Queue = "q1" },
+            ct);
+        await client.SealBatchAsync(batchId, ct);
+
+        var other1 = await client.EnqueueAsync(new SendEmailArgs("o1@x", "1"), new EnqueueOptions { Queue = "q1" }, ct);
+        var other2 = await client.EnqueueAsync(new ProcessItemArgs(1, "p"), new EnqueueOptions { Queue = "q2" }, ct);
+        var nonFailed = await client.EnqueueAsync(new SendEmailArgs("ok@x", "1"), new EnqueueOptions { Queue = "q1" }, ct);
+
+        Assert.True(client.MarkFailed(bIds[0], "e1"));
+        time.Advance(TimeSpan.FromSeconds(5));
+        Assert.True(client.MarkFailed(bIds[1], "e2"));
+        time.Advance(TimeSpan.FromSeconds(5));
+        Assert.True(client.MarkFailed(other1.Id!.Value, "e3"));
+        time.Advance(TimeSpan.FromSeconds(5));
+        Assert.True(client.MarkFailed(other2.Id!.Value, "e4"));
+        Assert.True(client.MarkSucceeded(nonFailed.Id!.Value));
+
+        // FailedJobFilter.BatchId works in ListFailedAsync, PurgeFailedAsync, and RequeueManyAsync.
+        var batchFailed = await client.ListFailedAsync(new FailedJobFilter(BatchId: batchId), ct);
+        Assert.Equal(2, batchFailed.Count);
+
+        var purgedFromBatch = await client.PurgeFailedAsync(new FailedJobFilter(BatchId: batchId), limit: 1, ct);
+        Assert.Equal(1, purgedFromBatch);
+        Assert.Single(await client.ListFailedAsync(new FailedJobFilter(BatchId: batchId), ct));
+
+        var requeuedFromBatch = await client.RequeueManyAsync(new FailedJobFilter(BatchId: batchId), ct);
+        Assert.Equal(new BulkRequeueResult(Requeued: 1, Skipped: 0), requeuedFromBatch);
+
+        var purgedByWindow = await client.PurgeFailedAsync(
+            new FailedJobFilter(Queue: "q1", Type: "send-email", FromUtc: BaseTime.AddSeconds(10), ToUtc: BaseTime.AddSeconds(10)),
+            limit: 10,
+            ct);
+        Assert.Equal(1, purgedByWindow);
+
+        var purgedAll = await client.PurgeFailedAsync(filter: null, limit: 10, ct);
+        Assert.Equal(1, purgedAll);
+        Assert.Empty(await client.ListFailedAsync(ct: ct));
+        Assert.NotNull(await client.GetAsync(nonFailed.Id!.Value, ct));
+    }
+
+    [Fact]
+    public async Task RescheduleAsync_UpdatesScheduledAndPromotesWhenDue()
+    {
+        var time = new FakeTimeProvider(BaseTime);
+        var client = new FakeJobClient(time);
+        var ct = TestContext.Current.CancellationToken;
+
+        Assert.False(await client.RescheduleAsync(JobId.New(), BaseTime.AddMinutes(5), ct));
+        Assert.False(await client.RescheduleAsync(JobId.New(), TimeSpan.FromMinutes(5), ct));
+
+        var enqueued = await client.EnqueueAsync(new PlainArgs("now"), ct: ct);
+        Assert.False(await client.RescheduleAsync(enqueued.Id!.Value, BaseTime.AddMinutes(5), ct));
+
+        var scheduled = await client.EnqueueAsync(new PlainArgs("later"), new EnqueueOptions { Delay = TimeSpan.FromMinutes(10) }, ct);
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () =>
+            await client.RescheduleAsync(scheduled.Id!.Value, TimeSpan.FromSeconds(-1), ct));
+
+        var target = BaseTime.AddHours(2);
+        Assert.True(await client.RescheduleAsync(scheduled.Id!.Value, target, ct));
+        var moved = await client.GetAsync(scheduled.Id!.Value, ct);
+        Assert.Equal(JobState.Scheduled, moved!.State);
+        Assert.Equal(target, moved.RunAt);
+
+        Assert.True(await client.RescheduleAsync(scheduled.Id!.Value, TimeSpan.FromMinutes(30), ct));
+        var delayed = await client.GetAsync(scheduled.Id!.Value, ct);
+        Assert.Equal(JobState.Scheduled, delayed!.State);
+        Assert.Equal(BaseTime.AddMinutes(30), delayed.RunAt);
+
+        Assert.True(await client.RescheduleAsync(scheduled.Id!.Value, TimeSpan.Zero, ct));
+        var promoted = await client.GetAsync(scheduled.Id!.Value, ct);
+        Assert.Equal(JobState.Enqueued, promoted!.State);
+        Assert.Equal(BaseTime, promoted.RunAt);
+    }
+
+    [Fact]
+    public async Task EnqueueResult_Replaced_IsTrueOnlyWhenExistingJobUpdated()
+    {
+        var client = new FakeJobClient(new FakeTimeProvider(BaseTime));
+        var ct = TestContext.Current.CancellationToken;
+
+        var first = await client.EnqueueAsync(
+            new SendEmailArgs("a@x", "1"),
+            new EnqueueOptions { UniqueKey = "rep-key" },
+            ct);
+        Assert.True(first.Created);
+        Assert.False(first.Replaced);
+
+        var skipped = await client.EnqueueAsync(
+            new SendEmailArgs("b@x", "2"),
+            new EnqueueOptions { UniqueKey = "rep-key", UniqueConflict = UniqueConflictPolicy.Skip },
+            ct);
+        Assert.False(skipped.Created);
+        Assert.False(skipped.Replaced);
+
+        var replaced = await client.EnqueueAsync(
+            new SendEmailArgs("c@x", "3"),
+            new EnqueueOptions { UniqueKey = "rep-key", UniqueConflict = UniqueConflictPolicy.Replace },
+            ct);
+        Assert.False(replaced.Created);
+        Assert.True(replaced.Replaced);
+        Assert.Equal(first.Id, replaced.Id);
+
+        var mismatched = await client.EnqueueAsync(
+            new ProcessItemArgs(1, "other"),
+            new EnqueueOptions { UniqueKey = "rep-key", UniqueConflict = UniqueConflictPolicy.Replace },
+            ct);
+        Assert.False(mismatched.Created);
+        Assert.False(mismatched.Replaced);
+
+        Assert.True(client.MarkProcessing(first.Id!.Value));
+        var processing = await client.EnqueueAsync(
+            new SendEmailArgs("d@x", "4"),
+            new EnqueueOptions { UniqueKey = "rep-key", UniqueConflict = UniqueConflictPolicy.Replace },
+            ct);
+        Assert.False(processing.Created);
+        Assert.False(processing.Replaced);
+    }
+
+    [Fact]
+    public async Task UniqueKeyScope_ScopesByGlobalQueueAndJobType()
+    {
+        var client = new FakeJobClient(new FakeTimeProvider(BaseTime));
+        var ct = TestContext.Current.CancellationToken;
+
+        // Queue scope allows same key on different queues, deduplicates on same queue.
+        var q1 = await client.EnqueueAsync(new PlainArgs("1"), new EnqueueOptions { Queue = "q1", UniqueKey = "k", UniqueScope = UniqueKeyScope.Queue }, ct);
+        var q2 = await client.EnqueueAsync(new PlainArgs("2"), new EnqueueOptions { Queue = "q2", UniqueKey = "k", UniqueScope = UniqueKeyScope.Queue }, ct);
+        var q1Dup = await client.EnqueueAsync(new PlainArgs("3"), new EnqueueOptions { Queue = "q1", UniqueKey = "k", UniqueScope = UniqueKeyScope.Queue }, ct);
+        Assert.True(q1.Created);
+        Assert.True(q2.Created);
+        Assert.False(q1Dup.Created);
+        Assert.Equal(q1.Id, q1Dup.Id);
+        Assert.Equal("k", (await client.GetAsync(q1.Id!.Value, ct))!.UniqueKey);
+
+        // JobType scope allows same key on different job types, deduplicates on same job type.
+        var t1 = await client.EnqueueAsync(new SendEmailArgs("a@x", "1"), new EnqueueOptions { UniqueKey = "k", UniqueScope = UniqueKeyScope.JobType }, ct);
+        var t2 = await client.EnqueueAsync(new ProcessItemArgs(1, "x"), new EnqueueOptions { UniqueKey = "k", UniqueScope = UniqueKeyScope.JobType }, ct);
+        var t1Dup = await client.EnqueueAsync(new SendEmailArgs("b@x", "2"), new EnqueueOptions { UniqueKey = "k", UniqueScope = UniqueKeyScope.JobType }, ct);
+        Assert.True(t1.Created);
+        Assert.True(t2.Created);
+        Assert.False(t1Dup.Created);
+        Assert.Equal(t1.Id, t1Dup.Id);
+    }
+
+    [Fact]
+    public async Task UniqueCooldownTrigger_OnSucceededVsOnTerminal()
+    {
+        var time = new FakeTimeProvider(BaseTime);
+        var client = new FakeJobClient(time);
+        var ct = TestContext.Current.CancellationToken;
+
+        // Default OnSucceeded does NOT start cooldown on failure or cancellation.
+        var failDefault = await client.EnqueueAsync(
+            new PlainArgs("f1"),
+            new EnqueueOptions { UniqueKey = "cd-def", UniqueCooldown = TimeSpan.FromMinutes(5), UniqueCooldownTrigger = UniqueCooldownTrigger.OnSucceeded },
+            ct);
+        Assert.True(client.MarkFailed(failDefault.Id!.Value, "err"));
+        var afterFailDefault = await client.EnqueueAsync(new PlainArgs("f2"), new EnqueueOptions { UniqueKey = "cd-def" }, ct);
+        Assert.True(afterFailDefault.Created);
+
+        // OnTerminal starts cooldown on failure and cancellation.
+        var failTerminal = await client.EnqueueAsync(
+            new PlainArgs("ft1"),
+            new EnqueueOptions { UniqueKey = "cd-term-f", UniqueCooldown = TimeSpan.FromMinutes(5), UniqueCooldownTrigger = UniqueCooldownTrigger.OnTerminal },
+            ct);
+        Assert.True(client.MarkFailed(failTerminal.Id!.Value, "err"));
+        var blockedAfterFail = await client.EnqueueAsync(new PlainArgs("ft2"), new EnqueueOptions { UniqueKey = "cd-term-f" }, ct);
+        Assert.False(blockedAfterFail.Created);
+        Assert.Null(blockedAfterFail.Id);
+
+        time.Advance(TimeSpan.FromMinutes(5));
+        var allowedAfterFail = await client.EnqueueAsync(new PlainArgs("ft3"), new EnqueueOptions { UniqueKey = "cd-term-f" }, ct);
+        Assert.True(allowedAfterFail.Created);
+
+        var cancelTerminal = await client.EnqueueAsync(
+            new PlainArgs("ct1"),
+            new EnqueueOptions { UniqueKey = "cd-term-c", UniqueCooldown = TimeSpan.FromMinutes(5), UniqueCooldownTrigger = UniqueCooldownTrigger.OnTerminal },
+            ct);
+        Assert.Equal(CancelResult.Cancelled, await client.CancelAsync(cancelTerminal.Id!.Value, "stop", ct));
+        var blockedAfterCancel = await client.EnqueueAsync(new PlainArgs("ct2"), new EnqueueOptions { UniqueKey = "cd-term-c" }, ct);
+        Assert.False(blockedAfterCancel.Created);
+        Assert.Null(blockedAfterCancel.Id);
+    }
+
+    [Fact]
+    public void FakeJobRecord_ToJobInfo_ForwardsProgressFields()
+    {
+        var record = new FakeJobRecord(
+            JobId.New(),
+            "job",
+            "default",
+            Priority: 0,
+            JobState.Processing,
+            Attempt: 1,
+            MaxAttempts: 3,
+            RetryDelays: null,
+            BaseTime,
+            RunAt: BaseTime,
+            StartedAt: BaseTime,
+            FinishedAt: null,
+            UniqueKey: null,
+            UniqueCooldown: null,
+            CancellationRequested: false,
+            JsonSerializer.SerializeToElement(new PlainArgs("x"), TestJsonContext.Default.PlainArgs),
+            TypedArgs: null,
+            Headers: null,
+            Events: [],
+            Progress: 42,
+            ProgressMessage: "halfway");
+
+        var info = record.ToJobInfo();
+        Assert.Equal(42, info.Progress);
+        Assert.Equal("halfway", info.ProgressMessage);
+    }
+
     private sealed class HeaderFilter(string key, string value, List<string> log) : IEnqueueFilter
     {
         public async ValueTask<EnqueueResult> InvokeAsync(JobEnqueuingContext context, JobEnqueueDelegate next)

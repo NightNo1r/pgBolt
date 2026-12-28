@@ -61,6 +61,15 @@ public sealed class InMemoryJobHarnessAndDiTests
         }
     }
 
+    private sealed class KeyedHeaderFilter(string tag) : IEnqueueFilter
+    {
+        public ValueTask<EnqueueResult> InvokeAsync(JobEnqueuingContext context, JobEnqueueDelegate next)
+        {
+            context.Headers[$"filter-{tag}"] = "yes";
+            return next();
+        }
+    }
+
     [Fact]
     public async Task ExecuteAsync_PopulatesJobContextAndDefaultsLogger()
     {
@@ -240,5 +249,238 @@ public sealed class InMemoryJobHarnessAndDiTests
             TestContext.Current.CancellationToken);
 
         Assert.Equal("snake-upcast@example.com", job.ReceivedArgs!.To);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_HooksAndInitialCheckpoint_RecordsProgressCheckpointAndHeartbeats()
+    {
+        var recorder = new JobExecutionRecorder();
+        var initial = Encoding.UTF8.GetBytes("cursor:10");
+        var job = new HookUsingJob();
+
+        await InMemoryJobHarness.ExecuteAsync(
+            job,
+            new PlainArgs("work"),
+            new JobHarnessOptions
+            {
+                InitialCheckpointUtf8 = initial,
+                Recorder = recorder,
+            },
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal("cursor:10", job.ObservedInitialCheckpoint);
+        Assert.Equal([(25, "quarter"), (100, "done")], recorder.ProgressHistory);
+        Assert.Equal("cursor:99", Encoding.UTF8.GetString(recorder.LatestCheckpointUtf8.Span));
+        Assert.Equal(2, recorder.HeartbeatCount);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_PayloadProtector_RoundTripsBeforeExecution()
+    {
+        var protector = new XorProtector();
+        var job = new CapturingEmailJob();
+
+        await InMemoryJobHarness.ExecuteAsync(
+            job,
+            new SendEmailArgs("secret@example.com", "TopSecret"),
+            new JobHarnessOptions { PayloadProtector = protector },
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal(1, protector.ProtectCount);
+        Assert.Equal(1, protector.UnprotectCount);
+        Assert.Equal("secret@example.com", job.ReceivedArgs!.To);
+        Assert.Equal("TopSecret", job.ReceivedArgs.Subject);
+
+        var services = new ServiceCollection();
+        services.AddSingleton<CapturingEmailJob>();
+        services.AddSingleton<IJobPayloadProtector>(protector);
+        using var provider = services.BuildServiceProvider();
+
+        await InMemoryJobHarness.ExecuteAsync<CapturingEmailJob, SendEmailArgs>(
+            provider,
+            new SendEmailArgs("di-secret@example.com", "S"),
+            ct: TestContext.Current.CancellationToken);
+
+        Assert.Equal(2, protector.ProtectCount);
+        Assert.Equal(2, protector.UnprotectCount);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_FailureHandler_InvokedOnlyOnFinalAttempt()
+    {
+        var handler = new RecordingFailureHandler();
+        var failing = new FailingJob(new InvalidOperationException("boom"));
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            InMemoryJobHarness.ExecuteAsync(
+                failing,
+                new PlainArgs("retry"),
+                new JobHarnessOptions { Attempt = 1, MaxAttempts = 3, FailureHandler = handler },
+                TestContext.Current.CancellationToken));
+        Assert.Empty(handler.Failures);
+
+        var jobId = JobId.New();
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            InMemoryJobHarness.ExecuteAsync(
+                failing,
+                new PlainArgs("final"),
+                new JobHarnessOptions { JobId = jobId, Attempt = 3, MaxAttempts = 3, FailureHandler = handler },
+                TestContext.Current.CancellationToken));
+
+        var failure = Assert.Single(handler.Failures);
+        Assert.Equal(jobId, failure.JobId);
+        Assert.Equal("boom", failure.ErrorMessage);
+        Assert.Equal("exhausted", failure.FailureKind);
+
+        var aborted = new FailingJob(new JobAbortedException("bad-input"));
+        await Assert.ThrowsAsync<JobAbortedException>(() =>
+            InMemoryJobHarness.ExecuteAsync(
+                aborted,
+                new PlainArgs("abort"),
+                new JobHarnessOptions { Attempt = 3, MaxAttempts = 3, FailureHandler = handler },
+                TestContext.Current.CancellationToken));
+        Assert.Equal("aborted", handler.Failures[^1].FailureKind);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_Aborted_InvokesFailure()
+    {
+        var handler = new RecordingFailureHandler();
+        var aborted = new FailingJob(new JobAbortedException("invalid-payload"));
+
+        await Assert.ThrowsAsync<JobAbortedException>(() =>
+            InMemoryJobHarness.ExecuteAsync(
+                aborted,
+                new PlainArgs("abort-early"),
+                new JobHarnessOptions { Attempt = 1, MaxAttempts = 3, FailureHandler = handler },
+                TestContext.Current.CancellationToken));
+
+        var failure = Assert.Single(handler.Failures);
+        Assert.Equal("aborted", failure.FailureKind);
+        Assert.Equal(1, failure.Attempt);
+        Assert.Equal(3, failure.MaxAttempts);
+    }
+
+    [Fact]
+    public async Task AddKeyedPgBoltFakes_UsesKeyedFilters()
+    {
+        var services = new ServiceCollection();
+        services.AddSingleton<IEnqueueFilter>(new KeyedHeaderFilter("unkeyed"));
+        services.AddKeyedSingleton<IEnqueueFilter>("a", new KeyedHeaderFilter("a"));
+        services.AddKeyedSingleton<IEnqueueFilter>("b", new KeyedHeaderFilter("b"));
+        services.AddKeyedPgBoltFakes("a");
+        services.AddKeyedPgBoltFakes("b");
+
+        using var provider = services.BuildServiceProvider();
+        var ct = TestContext.Current.CancellationToken;
+
+        var clientA = provider.GetRequiredKeyedService<IJobClient>("a");
+        var clientB = provider.GetRequiredKeyedService<IJobClient>("b");
+
+        var resA = await clientA.EnqueueAsync(new PlainArgs("a"), ct: ct);
+        var resB = await clientB.EnqueueAsync(new PlainArgs("b"), ct: ct);
+
+        var headersA = (await clientA.GetAsync(resA.Id!.Value, ct))!.Headers!;
+        var headersB = (await clientB.GetAsync(resB.Id!.Value, ct))!.Headers!;
+
+        Assert.Equal("yes", headersA["filter-a"]);
+        Assert.False(headersA.ContainsKey("filter-b"));
+        Assert.False(headersA.ContainsKey("filter-unkeyed"));
+
+        Assert.Equal("yes", headersB["filter-b"]);
+        Assert.False(headersB.ContainsKey("filter-a"));
+        Assert.False(headersB.ContainsKey("filter-unkeyed"));
+    }
+
+    [Fact]
+    public async Task AddKeyedPgBoltFakes_RegistersIsolatedKeyedSingletons()
+    {
+        var start = new DateTimeOffset(2026, 8, 1, 0, 0, 0, TimeSpan.Zero);
+        var time = new FakeTimeProvider(start);
+        var services = new ServiceCollection();
+        services.AddSingleton<TimeProvider>(time);
+        services.AddKeyedPgBoltFakes("tenant-a");
+        services.AddKeyedPgBoltFakes("tenant-b");
+
+        using var provider = services.BuildServiceProvider();
+
+        var clientA = provider.GetRequiredKeyedService<IJobClient>("tenant-a");
+        var fakeClientA = provider.GetRequiredKeyedService<FakeJobClient>("tenant-a");
+        var clientB = provider.GetRequiredKeyedService<IJobClient>("tenant-b");
+        Assert.Same(fakeClientA, clientA);
+        Assert.NotSame(clientA, clientB);
+
+        Assert.Same(
+            provider.GetRequiredKeyedService<FakeRecurringJobManager>("tenant-a"),
+            provider.GetRequiredKeyedService<IRecurringJobManager>("tenant-a"));
+        Assert.Same(
+            provider.GetRequiredKeyedService<FakeQueueSettingsManager>("tenant-a"),
+            provider.GetRequiredKeyedService<IQueueSettingsManager>("tenant-a"));
+
+        await clientA.EnqueueAsync(new PlainArgs("only-a"), ct: TestContext.Current.CancellationToken);
+        Assert.Single(fakeClientA.Jobs);
+        Assert.Equal(start, fakeClientA.Jobs[0].CreatedAt);
+        Assert.Empty(provider.GetRequiredKeyedService<FakeJobClient>("tenant-b").Jobs);
+    }
+
+    private sealed class HookUsingJob : IJob<PlainArgs>
+    {
+        public string? ObservedInitialCheckpoint { get; private set; }
+
+        public async Task ExecuteAsync(PlainArgs args, JobContext context, CancellationToken cancellationToken)
+        {
+            ObservedInitialCheckpoint = Encoding.UTF8.GetString(context.CheckpointUtf8.Span);
+            await context.ReportProgressAsync(25, "quarter", cancellationToken);
+            context.Heartbeat();
+            await context.SaveCheckpointAsync(Encoding.UTF8.GetBytes("cursor:99"), cancellationToken);
+            context.Heartbeat();
+            await context.ReportProgressAsync(100, "done", cancellationToken);
+        }
+    }
+
+    private sealed class XorProtector : IJobPayloadProtector
+    {
+        public int ProtectCount { get; private set; }
+        public int UnprotectCount { get; private set; }
+
+        public ReadOnlyMemory<byte> Protect(string jobType, ReadOnlyMemory<byte> plainUtf8)
+        {
+            ProtectCount++;
+            return Xor(plainUtf8.Span);
+        }
+
+        public ReadOnlyMemory<byte> Unprotect(string jobType, ReadOnlyMemory<byte> storedUtf8)
+        {
+            UnprotectCount++;
+            return Xor(storedUtf8.Span);
+        }
+
+        private static byte[] Xor(ReadOnlySpan<byte> input)
+        {
+            var output = new byte[input.Length];
+            for (var i = 0; i < input.Length; i++)
+            {
+                output[i] = (byte)(input[i] ^ 0x5A);
+            }
+
+            return output;
+        }
+    }
+
+    private sealed class FailingJob(Exception exception) : IJob<PlainArgs>
+    {
+        public Task ExecuteAsync(PlainArgs args, JobContext context, CancellationToken cancellationToken) =>
+            Task.FromException(exception);
+    }
+
+    private sealed class RecordingFailureHandler : IJobFailureHandler
+    {
+        public List<JobFailureContext> Failures { get; } = [];
+
+        public ValueTask OnJobFailedAsync(JobFailureContext context, CancellationToken ct)
+        {
+            Failures.Add(context);
+            return ValueTask.CompletedTask;
+        }
     }
 }

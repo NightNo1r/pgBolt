@@ -13,6 +13,8 @@ internal sealed record PlannedJobSpec(
     DateTimeOffset? RunAt,
     TimeSpan? Delay,
     string? UniqueKey,
+    UniqueConflictPolicy UniqueConflict,
+    TimeSpan? UniqueCooldown,
     JsonElement Args,
     object? TypedArgs,
     IReadOnlyDictionary<string, string>? Headers,
@@ -143,7 +145,86 @@ internal sealed class FakeWorkflow : IWorkflow
         }
 
         var plan = new FakeWorkflowPlan(_jobs, _batches, _externalJobParents, _externalBatchParents);
-        return ValueTask.FromResult(_client.CommitWorkflow(plan));
+        if (_client.EnqueueFilters.Count == 0)
+        {
+            return ValueTask.FromResult(_client.CommitWorkflow(plan));
+        }
+
+        return SubmitFilteredAsync(plan, ct);
+    }
+
+    private async ValueTask<WorkflowResult> SubmitFilteredAsync(FakeWorkflowPlan plan, CancellationToken ct)
+    {
+        var updatedJobs = new PlannedJobSpec[plan.Jobs.Count];
+        for (var i = 0; i < plan.Jobs.Count; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var spec = plan.Jobs[i];
+            var context = new JobEnqueuingContext(
+                spec.Name,
+                spec.Queue,
+                spec.Priority,
+                spec.RunAt,
+                spec.Delay,
+                spec.UniqueKey,
+                spec.MaxAttempts,
+                spec.RetryDelays,
+                spec.Headers,
+                ct);
+
+            var proceeded = false;
+            var updatedSpec = spec;
+            await _client.RunFilterChainAsync(0, context, () =>
+            {
+                proceeded = true;
+                var isAwaiting = spec.InitialState == JobState.Awaiting;
+                var isBatchMember = spec.BatchId is not null;
+
+                FakeJobClient.ValidateScheduleAndBounds(
+                    nameof(StepOptions),
+                    context.RunAt,
+                    context.Delay,
+                    context.MaxAttempts,
+                    context.Queue,
+                    context.RetryDelays,
+                    "options");
+
+                if (isBatchMember && context.UniqueKey is not null)
+                {
+                    throw new ArgumentException("StepOptions.UniqueKey is not supported on batch members.", "options");
+                }
+
+                if (isAwaiting && (context.RunAt is not null || context.Delay is not null))
+                {
+                    throw new ArgumentException("StepOptions.RunAt and Delay are only supported on root steps.", "options");
+                }
+
+                FakeJobClient.ValidateUniqueKey(context.UniqueKey, "options");
+
+                updatedSpec = spec with
+                {
+                    Queue = context.Queue,
+                    Priority = context.Priority,
+                    MaxAttempts = context.MaxAttempts,
+                    RetryDelays = FakeJobClient.CopyDelays(context.RetryDelays),
+                    RunAt = context.RunAt,
+                    Delay = context.Delay,
+                    UniqueKey = context.UniqueKey,
+                    Headers = context.HasHeaders ? FakeJobClient.CopyHeaders((IReadOnlyDictionary<string, string>)context.Headers) : null,
+                };
+                return ValueTask.FromResult(new EnqueueResult(spec.Id, Created: true));
+            }).ConfigureAwait(false);
+
+            if (!proceeded)
+            {
+                throw new InvalidOperationException(
+                    $"IEnqueueFilter skipped workflow step '{spec.Name}'; workflow steps cannot be suppressed by a filter.");
+            }
+
+            updatedJobs[i] = updatedSpec;
+        }
+
+        return _client.CommitWorkflow(plan with { Jobs = updatedJobs });
     }
 
     private JobStep AddJob<TArgs>(
@@ -238,6 +319,8 @@ internal sealed class FakeWorkflow : IWorkflow
             options?.RunAt,
             options?.Delay,
             options?.UniqueKey,
+            options?.UniqueConflict ?? UniqueConflictPolicy.Skip,
+            options?.UniqueCooldown,
             jsonArgs,
             typedArgs,
             FakeJobClient.CopyHeaders(options?.Headers),
@@ -344,6 +427,16 @@ internal sealed class FakeWorkflow : IWorkflow
         if (isAwaiting && (options.RunAt is not null || options.Delay is not null))
         {
             throw new ArgumentException("StepOptions.RunAt and Delay are only supported on root steps.", nameof(options));
+        }
+
+        if (!Enum.IsDefined(options.UniqueConflict))
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), options.UniqueConflict, "Unknown UniqueConflictPolicy value.");
+        }
+
+        if (options.UniqueCooldown < TimeSpan.Zero)
+        {
+            throw new ArgumentException("StepOptions.UniqueCooldown must be non-negative.", nameof(options));
         }
 
         FakeJobClient.ValidateUniqueKey(options.UniqueKey, nameof(options));

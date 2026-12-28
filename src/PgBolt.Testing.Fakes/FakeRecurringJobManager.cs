@@ -4,6 +4,13 @@ using System.Text.Json.Serialization.Metadata;
 namespace PgBolt.Testing.Fakes;
 
 /// <summary>Record of a manual trigger executed through <see cref="FakeRecurringJobManager"/>.</summary>
+/// <param name="Id">Recurring schedule identifier.</param>
+/// <param name="JobName">Registered job type name.</param>
+/// <param name="JobId">Generated job identifier for the triggered occurrence.</param>
+/// <param name="Args">Effective JSON arguments payload used for the trigger.</param>
+/// <param name="Queue">Effective queue name, or null when using the job default.</param>
+/// <param name="Priority">Effective priority override, or null when using the job default.</param>
+/// <param name="TriggeredAt">UTC timestamp when the manual trigger was executed.</param>
 public sealed record TriggeredRecurringJob(
     string Id,
     string JobName,
@@ -24,6 +31,9 @@ public sealed class FakeRecurringJobManager : IRecurringJobManager
     private readonly Dictionary<string, RecurringEntry> _jobs = new(StringComparer.Ordinal);
     private readonly List<TriggeredRecurringJob> _triggered = [];
 
+    /// <summary>Initializes a new <see cref="FakeRecurringJobManager"/> instance.</summary>
+    /// <param name="time">Optional clock source; defaults to <see cref="TimeProvider.System"/>.</param>
+    /// <param name="jsonOptions">Optional JSON serializer options overriding static job metadata.</param>
     public FakeRecurringJobManager(TimeProvider? time = null, JsonSerializerOptions? jsonOptions = null)
     {
         _time = time ?? TimeProvider.System;
@@ -42,6 +52,7 @@ public sealed class FakeRecurringJobManager : IRecurringJobManager
         }
     }
 
+    /// <inheritdoc />
     public ValueTask AddOrUpdateAsync<TArgs>(
         string id,
         string cron,
@@ -55,6 +66,7 @@ public sealed class FakeRecurringJobManager : IRecurringJobManager
         return ValueTask.CompletedTask;
     }
 
+    /// <inheritdoc />
     public ValueTask AddOrUpdateAsync(
         string id,
         string jobName,
@@ -70,6 +82,7 @@ public sealed class FakeRecurringJobManager : IRecurringJobManager
         return ValueTask.CompletedTask;
     }
 
+    /// <inheritdoc />
     public ValueTask<bool> RemoveAsync(string id, CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(id);
@@ -91,9 +104,11 @@ public sealed class FakeRecurringJobManager : IRecurringJobManager
         }
     }
 
+    /// <inheritdoc />
     public ValueTask<bool> PauseAsync(string id, CancellationToken ct = default) =>
         PauseAsync(id, actor: null, ct);
 
+    /// <inheritdoc />
     public ValueTask<bool> PauseAsync(string id, string? actor, CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(id);
@@ -114,9 +129,11 @@ public sealed class FakeRecurringJobManager : IRecurringJobManager
         }
     }
 
+    /// <inheritdoc />
     public ValueTask<bool> ResumeAsync(string id, CancellationToken ct = default) =>
         ResumeAsync(id, actor: null, ct);
 
+    /// <inheritdoc />
     public ValueTask<bool> ResumeAsync(string id, string? actor, CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(id);
@@ -136,9 +153,11 @@ public sealed class FakeRecurringJobManager : IRecurringJobManager
         }
     }
 
+    /// <inheritdoc />
     public ValueTask<EnqueueResult?> TriggerAsync(string id, CancellationToken ct = default) =>
         TriggerAsync(id, argsOverride: null, queueOverride: null, priorityOverride: null, ct);
 
+    /// <inheritdoc />
     public ValueTask<EnqueueResult?> TriggerAsync(
         string id,
         JsonElement? argsOverride,
@@ -172,6 +191,7 @@ public sealed class FakeRecurringJobManager : IRecurringJobManager
         }
     }
 
+    /// <inheritdoc />
     public ValueTask<RecurringJobInfo?> GetAsync(string id, CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(id);
@@ -182,6 +202,7 @@ public sealed class FakeRecurringJobManager : IRecurringJobManager
         }
     }
 
+    /// <inheritdoc />
     public ValueTask<IReadOnlyList<RecurringJobInfo>> ListAsync(CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();

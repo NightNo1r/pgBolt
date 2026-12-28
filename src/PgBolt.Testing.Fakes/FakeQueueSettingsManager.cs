@@ -10,11 +10,14 @@ public sealed class FakeQueueSettingsManager : IQueueSettingsManager
     private readonly TimeProvider _time;
     private readonly Dictionary<string, QueueSettings> _queues = new(StringComparer.Ordinal);
 
+    /// <summary>Initializes a new <see cref="FakeQueueSettingsManager"/> instance.</summary>
+    /// <param name="time">Optional clock source; defaults to <see cref="TimeProvider.System"/>.</param>
     public FakeQueueSettingsManager(TimeProvider? time = null)
     {
         _time = time ?? TimeProvider.System;
     }
 
+    /// <inheritdoc />
     public ValueTask<IReadOnlyList<QueueSettings>> ListAsync(CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
@@ -32,6 +35,7 @@ public sealed class FakeQueueSettingsManager : IQueueSettingsManager
         }
     }
 
+    /// <inheritdoc />
     public ValueTask<QueueSettings?> GetAsync(string queue, CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(queue);
@@ -42,6 +46,7 @@ public sealed class FakeQueueSettingsManager : IQueueSettingsManager
         }
     }
 
+    /// <inheritdoc />
     public ValueTask SetConcurrencyOverrideAsync(
         string queue,
         int? maxConcurrency,
@@ -71,6 +76,7 @@ public sealed class FakeQueueSettingsManager : IQueueSettingsManager
         return ValueTask.CompletedTask;
     }
 
+    /// <inheritdoc />
     public ValueTask ResetConcurrencyOverrideAsync(string queue, CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(queue);
@@ -94,6 +100,7 @@ public sealed class FakeQueueSettingsManager : IQueueSettingsManager
         return ValueTask.CompletedTask;
     }
 
+    /// <inheritdoc />
     public ValueTask SetWeightOverrideAsync(
         string queue,
         int? weight,
@@ -123,6 +130,7 @@ public sealed class FakeQueueSettingsManager : IQueueSettingsManager
         return ValueTask.CompletedTask;
     }
 
+    /// <inheritdoc />
     public ValueTask ResetWeightOverrideAsync(string queue, CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(queue);
@@ -146,11 +154,70 @@ public sealed class FakeQueueSettingsManager : IQueueSettingsManager
         return ValueTask.CompletedTask;
     }
 
+    /// <inheritdoc />
+    public ValueTask PauseQueueAsync(string queue, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(queue);
+        ct.ThrowIfCancellationRequested();
+
+        lock (_gate)
+        {
+            var current = GetOrCreateUnlocked(queue);
+            _queues[queue] = current with { ExplicitlyPaused = true };
+        }
+
+        return ValueTask.CompletedTask;
+    }
+
+    /// <inheritdoc />
+    public ValueTask ResumeQueueAsync(string queue, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(queue);
+        ct.ThrowIfCancellationRequested();
+
+        lock (_gate)
+        {
+            if (!_queues.TryGetValue(queue, out var current))
+            {
+                return ValueTask.CompletedTask;
+            }
+
+            _queues[queue] = current with { ExplicitlyPaused = false };
+        }
+
+        return ValueTask.CompletedTask;
+    }
+
+    /// <inheritdoc />
+    public ValueTask SetClusterRateLimitAsync(string queue, double? maxJobsPerSecond, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(queue);
+        ct.ThrowIfCancellationRequested();
+
+        if (maxJobsPerSecond is { } rate && (double.IsNaN(rate) || double.IsInfinity(rate) || rate <= 0))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(maxJobsPerSecond),
+                maxJobsPerSecond,
+                "maxJobsPerSecond must be null or a finite positive value.");
+        }
+
+        lock (_gate)
+        {
+            var current = GetOrCreateUnlocked(queue);
+            _queues[queue] = current with { ClusterMaxJobsPerSecond = maxJobsPerSecond };
+        }
+
+        return ValueTask.CompletedTask;
+    }
+
+    /// <inheritdoc />
     public void InvalidateCache()
     {
     }
 
     /// <summary>Seeds or replaces queue settings (for example, code-first defaults).</summary>
+    /// <param name="settings">Queue settings record to store.</param>
     public void Seed(QueueSettings settings)
     {
         ArgumentNullException.ThrowIfNull(settings);

@@ -435,4 +435,214 @@ public sealed class FakeWorkflowTests
         await Assert.ThrowsAsync<InvalidOperationException>(async () =>
             await client.AddToBatchAsync(innerBatch.Id, new PlainArgs("m3-late"), ct: ct));
     }
+
+    [Fact]
+    public async Task OpenBatch_CreateAddManySealAndCancel_BehavesAsSpecified()
+    {
+        var client = new FakeJobClient(new FakeTimeProvider(BaseTime));
+        var ct = TestContext.Current.CancellationToken;
+
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () =>
+            await client.CreateOpenBatchAsync(new BatchOptions(Timeout: TimeSpan.Zero), ct));
+
+        // Empty open batch transitions Building -> Succeeded immediately on SealBatchAsync and triggers continuations.
+        var emptyBatch = await client.CreateOpenBatchAsync(new BatchOptions(Timeout: TimeSpan.FromMinutes(10)), ct);
+        Assert.Equal(BatchState.Building, (await client.GetBatchAsync(emptyBatch, ct))!.State);
+        var wfEmpty = client.Workflow();
+        var afterEmpty = wfEmpty.After(emptyBatch).ContinueWith(new PlainArgs("after-empty"));
+        await wfEmpty.SubmitAsync(ct);
+        Assert.Equal(JobState.Awaiting, (await client.GetAsync(afterEmpty.Id, ct))!.State);
+
+        Assert.True(await client.SealBatchAsync(emptyBatch, ct));
+        Assert.False(await client.SealBatchAsync(emptyBatch, ct));
+        Assert.False(await client.SealBatchAsync(BatchId.New(), ct));
+        Assert.Equal(BatchState.Succeeded, (await client.GetBatchAsync(emptyBatch, ct))!.State);
+        Assert.Equal(JobState.Enqueued, (await client.GetAsync(afterEmpty.Id, ct))!.State);
+
+        // Open batch with members does not auto-finish while Building; SealBatchAsync finishes it when all are terminal.
+        var batchId = await client.CreateOpenBatchAsync(ct: ct);
+        await Assert.ThrowsAsync<ArgumentException>(async () =>
+            await client.AddManyToBatchAsync(batchId, [new ProcessItemArgs(1, "a")], new EnqueueOptions { UniqueKey = "bad" }, ct));
+
+        var ids = await client.AddManyToBatchAsync(batchId, [new ProcessItemArgs(1, "a"), new ProcessItemArgs(2, "b")], ct: ct);
+        Assert.Equal(2, ids.Count);
+        Assert.Empty(await client.AddManyToBatchAsync<ProcessItemArgs>(batchId, [], ct: ct));
+
+        Assert.True(client.MarkSucceeded(ids[0]));
+        Assert.True(client.MarkSucceeded(ids[1]));
+        Assert.Equal(BatchState.Building, (await client.GetBatchAsync(batchId, ct))!.State);
+
+        var wfCont = client.Workflow();
+        var cont = wfCont.After(batchId).ContinueWith(new PlainArgs("sealed"));
+        await wfCont.SubmitAsync(ct);
+
+        Assert.True(await client.SealBatchAsync(batchId, ct));
+        Assert.Equal(BatchState.Succeeded, (await client.GetBatchAsync(batchId, ct))!.State);
+        Assert.Equal(JobState.Enqueued, (await client.GetAsync(cont.Id, ct))!.State);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            await client.AddManyToBatchAsync(batchId, [new ProcessItemArgs(3, "late")], ct: ct));
+
+        // Cancelling an empty Building batch leaves it Building until SealBatchAsync transitions it to Cancelled.
+        var cancelledOpen = await client.CreateOpenBatchAsync(ct: ct);
+        Assert.Equal(BatchCancelResult.CancellationRequested, await client.CancelBatchAsync(cancelledOpen, "abort", ct));
+        Assert.Equal(BatchState.Building, (await client.GetBatchAsync(cancelledOpen, ct))!.State);
+        Assert.True(await client.SealBatchAsync(cancelledOpen, ct));
+        Assert.Equal(BatchState.Cancelled, (await client.GetBatchAsync(cancelledOpen, ct))!.State);
+    }
+
+    [Fact]
+    public async Task ListBatchJobsAsync_FiltersByJobState()
+    {
+        var client = new FakeJobClient();
+        var ct = TestContext.Current.CancellationToken;
+
+        var batchId = await client.CreateOpenBatchAsync(ct: ct);
+        var ids = await client.AddManyToBatchAsync(
+            batchId,
+            [new ProcessItemArgs(1, "ok"), new ProcessItemArgs(2, "fail"), new ProcessItemArgs(3, "pending")],
+            ct: ct);
+        await client.SealBatchAsync(batchId, ct);
+
+        Assert.True(client.MarkSucceeded(ids[0]));
+        Assert.True(client.MarkFailed(ids[1], "boom"));
+
+        var succeeded = await client.ListBatchJobsAsync(batchId, JobState.Succeeded, ct: ct);
+        Assert.Equal([ids[0]], succeeded.Select(x => x.Id).ToArray());
+
+        var failed = await client.ListBatchJobsAsync(batchId, JobState.Failed, ct: ct);
+        Assert.Equal([ids[1]], failed.Select(x => x.Id).ToArray());
+
+        var enqueued = await client.ListBatchJobsAsync(batchId, JobState.Enqueued, ct: ct);
+        Assert.Equal([ids[2]], enqueued.Select(x => x.Id).ToArray());
+
+        var all = await client.ListBatchJobsAsync(batchId, state: null, ct: ct);
+        Assert.Equal(3, all.Count);
+    }
+
+    [Fact]
+    public async Task Workflow_RunsEnqueueFiltersOnEveryStep()
+    {
+        var client = new FakeJobClient(enqueueFilters: [new WorkflowHeaderFilter("wf-f", "yes")]);
+        var ct = TestContext.Current.CancellationToken;
+
+        IJobStep member = null!;
+        var wf = client.Workflow();
+        var root = wf.Enqueue(new PlainArgs("root"));
+        var cont = root.ContinueWith(new PlainArgs("cont"));
+        wf.StartBatch(b => member = b.Enqueue(new PlainArgs("member")));
+        await wf.SubmitAsync(ct);
+
+        Assert.Equal("yes", (await client.GetAsync(root.Id, ct))!.Headers!["wf-f"]);
+        Assert.Equal("yes", (await client.GetAsync(cont.Id, ct))!.Headers!["wf-f"]);
+        Assert.Equal("yes", (await client.GetAsync(member.Id, ct))!.Headers!["wf-f"]);
+    }
+
+    [Fact]
+    public async Task Workflow_StepOptions_UniqueConflictReplaceAndCooldown()
+    {
+        var time = new FakeTimeProvider(BaseTime);
+        var client = new FakeJobClient(time);
+        var ct = TestContext.Current.CancellationToken;
+
+        var existing = await client.EnqueueAsync(
+            new SendEmailArgs("old@x", "1"),
+            new EnqueueOptions { UniqueKey = "wf-k", Priority = 1 },
+            ct);
+
+        var wfReplace = client.Workflow();
+        wfReplace.Enqueue(
+            new SendEmailArgs("new@x", "2"),
+            new StepOptions { UniqueKey = "wf-k", UniqueConflict = UniqueConflictPolicy.Replace, UniqueCooldown = TimeSpan.FromMinutes(10), Priority = 8 });
+        var result = await wfReplace.SubmitAsync(ct);
+
+        Assert.Equal([existing.Id!.Value], result.Jobs);
+        var updated = await client.GetAsync(existing.Id!.Value, ct);
+        Assert.Equal((short)8, updated!.Priority);
+        Assert.Equal("new@x", updated.Args.GetProperty("To").GetString());
+
+        Assert.True(client.MarkSucceeded(existing.Id!.Value));
+        var wfDuringCooldown = client.Workflow();
+        wfDuringCooldown.Enqueue(new SendEmailArgs("cool@x", "3"), new StepOptions { UniqueKey = "wf-k" });
+        await Assert.ThrowsAsync<UniqueKeyConflictException>(async () => await wfDuringCooldown.SubmitAsync(ct));
+
+        time.Advance(TimeSpan.FromMinutes(10));
+        var wfAfterCooldown = client.Workflow();
+        var fresh = wfAfterCooldown.Enqueue(new SendEmailArgs("fresh@x", "4"), new StepOptions { UniqueKey = "wf-k" });
+        await wfAfterCooldown.SubmitAsync(ct);
+        Assert.NotEqual(existing.Id, fresh.Id);
+    }
+
+    [Fact]
+    public async Task Workflow_FilterSkipsStep_Throws()
+    {
+        var client = new FakeJobClient(enqueueFilters: [new SuppressingFilter()]);
+        var ct = TestContext.Current.CancellationToken;
+
+        var wf = client.Workflow();
+        wf.Enqueue(new PlainArgs("suppressed"));
+
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await wf.SubmitAsync(ct));
+        Assert.Empty(client.Jobs);
+    }
+
+    [Fact]
+    public async Task AddManyToBatch_FilterSkips_Throws()
+    {
+        var client = new FakeJobClient(enqueueFilters: [new SuppressingFilter()]);
+        var ct = TestContext.Current.CancellationToken;
+
+        var batchId = await client.CreateOpenBatchAsync(ct: ct);
+        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            await client.AddManyToBatchAsync(batchId, [new ProcessItemArgs(1, "a")], ct: ct));
+
+        Assert.Empty(client.Jobs);
+        Assert.Equal(0, (await client.GetBatchAsync(batchId, ct))!.Total);
+    }
+
+    [Fact]
+    public async Task CancelBuildingBatch_WaitsForSeal()
+    {
+        var client = new FakeJobClient();
+        var ct = TestContext.Current.CancellationToken;
+
+        // Empty Building batch stays Building after CancelBatchAsync until SealBatchAsync transitions it to Cancelled.
+        var emptyBatch = await client.CreateOpenBatchAsync(ct: ct);
+        var wfEmpty = client.Workflow();
+        var afterEmpty = wfEmpty.After(emptyBatch).ContinueWith(new PlainArgs("after"), ContinuationCondition.OnCancelled);
+        await wfEmpty.SubmitAsync(ct);
+
+        Assert.Equal(BatchCancelResult.CancellationRequested, await client.CancelBatchAsync(emptyBatch, "stop", ct));
+        Assert.Equal(BatchState.Building, (await client.GetBatchAsync(emptyBatch, ct))!.State);
+        Assert.Equal(JobState.Awaiting, (await client.GetAsync(afterEmpty.Id, ct))!.State);
+
+        Assert.True(await client.SealBatchAsync(emptyBatch, ct));
+        Assert.Equal(BatchState.Cancelled, (await client.GetBatchAsync(emptyBatch, ct))!.State);
+        Assert.Equal(JobState.Enqueued, (await client.GetAsync(afterEmpty.Id, ct))!.State);
+
+        // Non-empty Building batch also stays Building until SealBatchAsync.
+        var nonEmpty = await client.CreateOpenBatchAsync(ct: ct);
+        await client.AddManyToBatchAsync(nonEmpty, [new ProcessItemArgs(1, "x")], ct: ct);
+
+        Assert.Equal(BatchCancelResult.CancellationRequested, await client.CancelBatchAsync(nonEmpty, "stop", ct));
+        Assert.Equal(BatchState.Building, (await client.GetBatchAsync(nonEmpty, ct))!.State);
+
+        Assert.True(await client.SealBatchAsync(nonEmpty, ct));
+        Assert.Equal(BatchState.Cancelled, (await client.GetBatchAsync(nonEmpty, ct))!.State);
+    }
+
+    private sealed class WorkflowHeaderFilter(string key, string value) : IEnqueueFilter
+    {
+        public ValueTask<EnqueueResult> InvokeAsync(JobEnqueuingContext context, JobEnqueueDelegate next)
+        {
+            context.Headers[key] = value;
+            return next();
+        }
+    }
+
+    private sealed class SuppressingFilter : IEnqueueFilter
+    {
+        public ValueTask<EnqueueResult> InvokeAsync(JobEnqueuingContext context, JobEnqueueDelegate next) =>
+            ValueTask.FromResult(new EnqueueResult(Id: null, Created: false));
+    }
 }

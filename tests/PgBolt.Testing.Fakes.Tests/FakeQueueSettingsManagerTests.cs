@@ -76,4 +76,48 @@ public sealed class FakeQueueSettingsManagerTests
         await Assert.ThrowsAsync<ArgumentException>(async () => await manager.SetWeightOverrideAsync("  ", 1, ct: ct));
         await Assert.ThrowsAsync<ArgumentException>(async () => await manager.ResetWeightOverrideAsync("  ", ct));
     }
+
+    [Fact]
+    public async Task PauseResumeAndClusterRateLimit_PreserveConcurrencyOverride()
+    {
+        var manager = new FakeQueueSettingsManager(new FakeTimeProvider(BaseTime));
+        var ct = TestContext.Current.CancellationToken;
+
+        // Resume on missing queue is a no-op.
+        await manager.ResumeQueueAsync("missing", ct);
+        Assert.Null(await manager.GetAsync("missing", ct));
+
+        await manager.SetConcurrencyOverrideAsync("work", 6, "ops", ct);
+        await manager.PauseQueueAsync("work", ct);
+        var paused = await manager.GetAsync("work", ct);
+        Assert.True(paused!.ExplicitlyPaused);
+        Assert.True(paused.Paused);
+        Assert.Equal(6, paused.OverrideMaxConcurrency);
+        Assert.Equal(6, paused.EffectiveMaxConcurrency);
+
+        await manager.SetClusterRateLimitAsync("work", 12.5, ct);
+        var limited = await manager.GetAsync("work", ct);
+        Assert.Equal(12.5, limited!.ClusterMaxJobsPerSecond);
+        Assert.True(limited.ExplicitlyPaused);
+        Assert.Equal(6, limited.OverrideMaxConcurrency);
+
+        await manager.ResumeQueueAsync("work", ct);
+        var resumed = await manager.GetAsync("work", ct);
+        Assert.False(resumed!.ExplicitlyPaused);
+        Assert.False(resumed.Paused);
+        Assert.Equal(6, resumed.OverrideMaxConcurrency);
+        Assert.Equal(12.5, resumed.ClusterMaxJobsPerSecond);
+
+        await manager.SetClusterRateLimitAsync("work", null, ct);
+        Assert.Null((await manager.GetAsync("work", ct))!.ClusterMaxJobsPerSecond);
+
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () =>
+            await manager.SetClusterRateLimitAsync("work", 0, ct));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () =>
+            await manager.SetClusterRateLimitAsync("work", -1, ct));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () =>
+            await manager.SetClusterRateLimitAsync("work", double.NaN, ct));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () =>
+            await manager.SetClusterRateLimitAsync("work", double.PositiveInfinity, ct));
+    }
 }
