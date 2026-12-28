@@ -28,6 +28,8 @@ internal sealed partial class CompletionSink
     private readonly PgBoltMetrics _metrics;
     private readonly Action<string>? _onLeaseFreed;
     private readonly Func<string, bool>? _waitingForLease;
+    private readonly IReadOnlyList<IJobFailureHandler> _failureHandlers;
+    private readonly IJobArgsRedactor? _redactor;
     private readonly LogThrottle _retryLogs;
     private readonly Lock _lock = new();
     private readonly CancellationTokenSource _abort = new();
@@ -47,7 +49,8 @@ internal sealed partial class CompletionSink
 
     public CompletionSink(Guid serverId, IServerStore store, ExecutionTable table, PgBoltServerOptions options,
         MonoClock clock, ILogger logger, OutcomeStats stats, PgBoltMetrics metrics, Action<string>? onLeaseFreed = null,
-        Func<string, bool>? waitingForLease = null)
+        Func<string, bool>? waitingForLease = null, IReadOnlyList<IJobFailureHandler>? failureHandlers = null,
+        IJobArgsRedactor? redactor = null)
     {
         _serverId = serverId;
         _store = store;
@@ -59,6 +62,8 @@ internal sealed partial class CompletionSink
         _metrics = metrics;
         _onLeaseFreed = onLeaseFreed;
         _waitingForLease = waitingForLease;
+        _failureHandlers = failureHandlers ?? [];
+        _redactor = redactor;
         _maxConcurrentAckSends = Math.Clamp(options.MaxConcurrentOutcomeSends / 2, 1, 4);
         _retryLogs = new LogThrottle(clock, RetryLogPeriod);
     }
@@ -473,12 +478,13 @@ internal sealed partial class CompletionSink
                     return;
                 }
                 bool applied;
+                JobOutcome.Fail? terminalFailure = null;
                 try
                 {
                     // LIFO: registration is disposed before CancellationTokenSource.
                     using var attempt = new CancellationTokenSource(RemainingSingleBudget(execution), _clock.Time);
                     using var abortLink = _abort.Token.UnsafeRegister(static s => ((CancellationTokenSource)s!).Cancel(), attempt);
-                    applied = await SendOutcomeAsync(execution, attempt.Token);
+                    (applied, terminalFailure) = await SendOutcomeAsync(execution, attempt.Token);
                 }
                 catch (Exception error)
                 {
@@ -501,6 +507,10 @@ internal sealed partial class CompletionSink
                     _metrics.OutcomeDropped(execution.Queue, DropReasons.LeaseLost);
                 }
                 Finish(execution);
+                if (terminalFailure is { } fail)
+                {
+                    await HandleTerminalFailureAsync(execution, fail);
+                }
                 // Log last: entry is already removed and logger failures must not escape the send task.
                 try
                 {
@@ -526,25 +536,96 @@ internal sealed partial class CompletionSink
         }
     }
 
-    /// <returns>True if the outcome was applied, or false for LeaseLost.</returns>
+    /// <returns>True if the outcome was applied, or false for LeaseLost, plus the failure when terminally failed.</returns>
     /// <remarks>ct is the attempt token. WaitAsync also ends the wait when the store call ignores cancellation.</remarks>
-    private async Task<bool> SendOutcomeAsync(Execution execution, CancellationToken ct)
+    private async Task<(bool Applied, JobOutcome.Fail? TerminalFailure)> SendOutcomeAsync(Execution execution, CancellationToken ct)
     {
         var job = execution.Job;
         switch (execution.Outcome)
         {
             case JobOutcome.Retry r:
                 var retried = await _store.RetryAsync(job.Id, job.LeaseId, _serverId, r.Delay, r.Kind, r.Message, r.Exception, ct).WaitAsync(ct);
-                return RecordOutcome(execution, retried) != FailOutcome.LeaseLost;
+                return (RecordOutcome(execution, retried) != FailOutcome.LeaseLost, null);
             case JobOutcome.Fail f:
                 var failed = await _store.FailAsync(job.Id, job.LeaseId, _serverId, f.Kind, f.Message, f.Exception, ct).WaitAsync(ct);
-                return RecordOutcome(execution, failed) != FailOutcome.LeaseLost;
+                var recorded = RecordOutcome(execution, failed);
+                return (recorded != FailOutcome.LeaseLost, recorded == FailOutcome.Failed ? f : null);
             case JobOutcome.ConfirmCancel c:
-                return await _store.ConfirmCancelAsync(job.Id, job.LeaseId, _serverId, c.Message, ct).WaitAsync(ct) != FailOutcome.LeaseLost;
+                return (await _store.ConfirmCancelAsync(job.Id, job.LeaseId, _serverId, c.Message, ct).WaitAsync(ct) != FailOutcome.LeaseLost, null);
             case JobOutcome.Release r:
-                return await _store.ReleaseAsync(job.Id, job.LeaseId, _serverId, r.Ran, message: null, ct).WaitAsync(ct) != ReleaseOutcome.LeaseLost;
+                return (await _store.ReleaseAsync(job.Id, job.LeaseId, _serverId, r.Ran, message: null, ct).WaitAsync(ct) != ReleaseOutcome.LeaseLost, null);
             default:
                 throw new InvalidOperationException($"Outcome {execution.Outcome?.GetType().Name ?? "null"} cannot be sent individually.");
+        }
+    }
+
+    private async Task HandleTerminalFailureAsync(Execution execution, JobOutcome.Fail fail)
+    {
+        var job = execution.Job;
+        if (_failureHandlers.Count > 0)
+        {
+            var context = new JobFailureContext(
+                new JobId(job.Id),
+                job.Type,
+                execution.Queue,
+                job.Attempt,
+                job.MaxAttempts,
+                fail.Message,
+                fail.Exception,
+                fail.Kind.ToString(),
+                job.BatchId is { } batchId ? new BatchId(batchId) : null,
+                job.Headers,
+                _clock.Time.GetUtcNow());
+
+            for (var i = 0; i < _failureHandlers.Count; i++)
+            {
+                try
+                {
+                    await _failureHandlers[i].OnJobFailedAsync(context, _abort.Token);
+                }
+                catch (Exception e)
+                {
+                    try
+                    {
+                        Log.FailureHandlerFailed(_logger, e, job.Id, job.Type);
+                    }
+                    catch
+                    {
+                        // Logger failure must not disrupt terminal failure handling.
+                    }
+                }
+            }
+        }
+
+        if (_options.DeadLetterQueue is { } dlq && !string.Equals(execution.Queue, dlq, StringComparison.Ordinal))
+        {
+            try
+            {
+                var headers = job.Headers is not null
+                    ? new Dictionary<string, string>(job.Headers, StringComparer.Ordinal)
+                    : new Dictionary<string, string>(StringComparer.Ordinal);
+                headers["x-pgbolt-dlq-source-queue"] = execution.Queue;
+                headers["x-pgbolt-dlq-original-job-id"] = job.Id.ToString();
+                headers["x-pgbolt-dlq-failure-kind"] = fail.Kind.ToString();
+                if (fail.Message is { } message)
+                {
+                    headers["x-pgbolt-dlq-error"] = _redactor is not null
+                        ? OutcomeClassifier.RedactSafe(_redactor, job.Type, message)
+                        : message;
+                }
+                await _store.EnqueueDeadLetterAsync(job, dlq, headers, fail.Kind, fail.Message, _abort.Token);
+            }
+            catch (Exception e)
+            {
+                try
+                {
+                    Log.DeadLetterEnqueueFailed(_logger, e, job.Id, job.Type, dlq);
+                }
+                catch
+                {
+                    // Logger failure must not disrupt sink completion.
+                }
+            }
         }
     }
 
@@ -890,5 +971,13 @@ internal sealed partial class CompletionSink
         [LoggerMessage(EventId = 4012, EventName = nameof(OutcomeSendBudgetExceeded), Level = LogLevel.Error,
             Message = "PgBolt: outcome of job {JobId} was not sent within {Budget}; the execution is dropped, its lease will expire.")]
         internal static partial void OutcomeSendBudgetExceeded(ILogger logger, Exception error, Guid jobId, TimeSpan budget);
+
+        [LoggerMessage(EventId = 4013, EventName = nameof(FailureHandlerFailed), Level = LogLevel.Warning,
+            Message = "PgBolt: failure handler threw while handling terminally failed job {JobId} ({JobType}).")]
+        internal static partial void FailureHandlerFailed(ILogger logger, Exception error, Guid jobId, string jobType);
+
+        [LoggerMessage(EventId = 4014, EventName = nameof(DeadLetterEnqueueFailed), Level = LogLevel.Error,
+            Message = "PgBolt: failed to enqueue dead-letter copy of job {JobId} ({JobType}) onto queue {DeadLetterQueue}.")]
+        internal static partial void DeadLetterEnqueueFailed(ILogger logger, Exception error, Guid jobId, string jobType, string deadLetterQueue);
     }
 }

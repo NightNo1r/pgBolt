@@ -14,6 +14,7 @@ public sealed class JobExecutingContext
         JobDescriptor = jobDescriptor;
     }
 
+    /// <summary>Execution metadata for the job attempt.</summary>
     public JobContext Job { get; }
 
     /// <summary>Queue from which the job was dequeued.</summary>

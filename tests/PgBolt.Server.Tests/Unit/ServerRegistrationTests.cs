@@ -51,6 +51,16 @@ public sealed class ServerRegistrationTests
     }
 
     [Fact]
+    public void Unkeyed_server_with_only_keyed_core_throws()
+    {
+        var services = new ServiceCollection();
+        services.AddKeyedPgBolt("alpha", o => o.ConnectionString = "Host=unused");
+
+        var e = Assert.Throws<InvalidOperationException>(() => services.AddPgBoltServer("a", s => s.Queue("q")));
+        Assert.Contains("AddPgBolt", e.Message);
+    }
+
+    [Fact]
     public void Duplicate_server_name_throws()
     {
         var services = WithCore();

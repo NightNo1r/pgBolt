@@ -36,10 +36,12 @@ internal sealed partial class PgBoltServer
     private long _stopStartedAt;
     private readonly Action<Execution, Exception> _onCancelCallbackFailed;
     private IDisposable? _metricsRegistration;
+    private IDisposable? _settingsSubscription;
 
     public PgBoltServer(ServerDefinition definition, IServerStore store, JobRegistry registry, IServiceScopeFactory scopes,
         IReadOnlyList<Type> globalFilters, IWakeupSignal wakeup, MonoClock clock, ILoggerFactory loggers, OutcomeStats stats, QueueSettingsCache settings,
-        PgBoltMetrics metrics, ICancelSignal? cancelSignal = null, IJobArgsRedactor? redactor = null)
+        PgBoltMetrics metrics, ICancelSignal? cancelSignal = null, IJobArgsRedactor? redactor = null,
+        IReadOnlyList<IJobFailureHandler>? failureHandlers = null)
     {
         Id = Guid.CreateVersion7();
         Name = definition.Name;
@@ -56,7 +58,7 @@ internal sealed partial class PgBoltServer
         Dispatcher? dispatcher = null; // onRecovered and onLeaseFreed wake dispatcher; keeper and sink start after creation
         _keeper = new LeaseKeeper(_registration, store, _table, Options, clock, _logger, () => dispatcher?.Wake(), metrics, cancelSignal);
         _sink = new CompletionSink(Id, store, _table, Options, clock, _logger, stats, metrics,
-            q => dispatcher?.OnLeaseFreed(q), q => dispatcher?.WaitingForLease(q) == true);
+            q => dispatcher?.OnLeaseFreed(q), q => dispatcher?.WaitingForLease(q) == true, failureHandlers, redactor);
         var filters = new FilterPipeline([.. globalFilters, .. Options.FilterTypes]);
         _runner = new JobRunner(registry, scopes, filters, new RetryDecider(Options.RetryPolicy, _logger), Options, clock, loggers,
             metrics, Name, redactor);
@@ -133,6 +135,7 @@ internal sealed partial class PgBoltServer
             heartbeatLost: () => _keeper.HeartbeatLost,
             ignoredCancellations: () => IgnoredCancellationsCount,
             completionSinkPending: () => _sink.PendingCount);
+        _settingsSubscription = _settings.OnChanged(() => _dispatcher.OnQueueSettingsChanged());
         _keeper.Start();
         _sink.Start();
         _dispatcher.Start();
@@ -272,6 +275,7 @@ internal sealed partial class PgBoltServer
         }
         finally
         {
+            _settingsSubscription?.Dispose();
             _metricsRegistration?.Dispose();
         }
     }

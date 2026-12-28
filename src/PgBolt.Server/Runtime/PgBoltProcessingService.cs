@@ -27,6 +27,7 @@ internal sealed partial class PgBoltProcessingService : IHostedService
     private static readonly TimeSpan ShutdownReserve = TimeSpan.FromSeconds(2);
 
     private readonly IServiceProvider _services;
+    private readonly string? _serviceKey;
     private readonly Func<CancellationToken, Task> _waitReady;
     private readonly ILoggerFactory _loggers;
     private readonly ILogger _logger;
@@ -39,8 +40,8 @@ internal sealed partial class PgBoltProcessingService : IHostedService
     private int _hasStartedAt;
     private readonly OutcomeStats _stats; // shared process-wide outcome counters
 
-    public PgBoltProcessingService(IServiceProvider services)
-        : this(services, ct => services.GetRequiredService<PgBoltInitializer>().Ready.WaitAsync(ct))
+    public PgBoltProcessingService(IServiceProvider services, string? serviceKey = null)
+        : this(services, ct => GetRequired<PgBoltInitializer>(services, serviceKey).Ready.WaitAsync(ct), serviceKey)
     {
     }
 
@@ -48,14 +49,24 @@ internal sealed partial class PgBoltProcessingService : IHostedService
     /// For tests, replaces the wait for PgBoltInitializer.Ready, whose TaskCompletionSource cannot be completed
     /// externally.
     /// </summary>
-    internal PgBoltProcessingService(IServiceProvider services, Func<CancellationToken, Task> waitReady)
+    internal PgBoltProcessingService(IServiceProvider services, Func<CancellationToken, Task> waitReady, string? serviceKey = null)
     {
         _services = services;
+        _serviceKey = serviceKey;
         _waitReady = waitReady;
         _loggers = services.GetService<ILoggerFactory>() ?? NullLoggerFactory.Instance;
-        _logger = _loggers.CreateLogger("PgBolt.Processing");
+        _logger = _loggers.CreateLogger(serviceKey is null ? "PgBolt.Processing" : $"PgBolt.Processing.{serviceKey}");
         _stats = new OutcomeStats(services.GetRequiredService<TimeProvider>());
     }
+
+    private static T GetRequired<T>(IServiceProvider sp, string? key) where T : notnull =>
+        key is null ? sp.GetRequiredService<T>() : sp.GetRequiredKeyedService<T>(key);
+
+    private static T? GetOptional<T>(IServiceProvider sp, string? key) where T : class =>
+        key is null ? sp.GetService<T>() : sp.GetKeyedService<T>(key);
+
+    private static IEnumerable<T> GetAll<T>(IServiceProvider sp, string? key) =>
+        key is null ? sp.GetServices<T>() : sp.GetKeyedServices<T>(key);
 
     internal IReadOnlyList<PgBoltServer> Servers => _serversSnapshot;
 
@@ -87,21 +98,29 @@ internal sealed partial class PgBoltProcessingService : IHostedService
         {
             await _waitReady(cancellationToken);
 
-            var store = _services.GetRequiredService<IServerStore>();
-            var registry = _services.GetRequiredService<JobRegistry>();
-            var wakeup = _services.GetRequiredService<IWakeupSignal>();
-            var clock = _services.GetRequiredService<MonoClock>();
+            var store = GetRequired<IServerStore>(_services, _serviceKey);
+            var registry = GetRequired<JobRegistry>(_services, _serviceKey);
+            var wakeup = GetRequired<IWakeupSignal>(_services, _serviceKey);
+            var clock = GetRequired<MonoClock>(_services, _serviceKey);
             _clock = clock;
             var scopes = _services.GetRequiredService<IServiceScopeFactory>();
 
-            var core = _services.GetRequiredService<PgBoltOptions>();
+            var core = GetRequired<PgBoltOptions>(_services, _serviceKey);
             var publishedBy = $"{Environment.MachineName}/{Environment.ProcessId}";
             var mismatches = await RetryStartupAsync(core, clock,
                 ct => store.PublishJobTypesAsync(registry.ToJobTypeRecords(), publishedBy, ct), cancellationToken);
             if (mismatches.Count > 0)
                 Log.JobTypeSchemaMismatch(_logger, string.Join(", ", mismatches));
 
-            var definitions = _services.GetServices<ServerDefinition>().ToList();
+            var definitions = GetAll<ServerDefinition>(_services, _serviceKey).ToList();
+            var redactors = GetAll<IJobArgsRedactor>(_services, _serviceKey).ToArray();
+            IJobArgsRedactor? redactor = redactors.Length switch
+            {
+                0 => null,
+                1 => redactors[0],
+                _ => new CompositeJobArgsRedactor(redactors),
+            };
+            var failureHandlers = GetAll<IJobFailureHandler>(_services, _serviceKey).ToArray();
             PgBoltMetrics? metrics = null;
             if (definitions.Count > 0)
             {
@@ -110,7 +129,7 @@ internal sealed partial class PgBoltProcessingService : IHostedService
                 var conflicts = await RetryStartupAsync(core, clock,
                     ct => store.SyncQueueDefaultsAsync(defaults, publishedBy, ct), cancellationToken);
                 WarnAboutOverwrittenDefaults(defaults, conflicts);
-                var settings = _services.GetRequiredService<QueueSettingsCache>();
+                var settings = GetRequired<QueueSettingsCache>(_services, _serviceKey);
                 await RetryStartupAsync(core, clock, async ct =>
                 {
                     await settings.LoadAsync(ct);
@@ -119,18 +138,11 @@ internal sealed partial class PgBoltProcessingService : IHostedService
                 QueueSettings = settings;
 
                 var globalFilters = _services.GetServices<GlobalJobFilter>().Select(f => f.FilterType).ToArray();
-                metrics = _services.GetRequiredService<PgBoltMetrics>();
-                var cancelSignal = _services.GetService<ICancelSignal>();
-                var redactors = _services.GetServices<IJobArgsRedactor>().ToArray();
-                IJobArgsRedactor? redactor = redactors.Length switch
-                {
-                    0 => null,
-                    1 => redactors[0],
-                    _ => new CompositeJobArgsRedactor(redactors),
-                };
+                metrics = GetRequired<PgBoltMetrics>(_services, _serviceKey);
+                var cancelSignal = GetOptional<ICancelSignal>(_services, _serviceKey);
                 foreach (var definition in definitions)
                     _servers.Add(new PgBoltServer(definition, store, registry, scopes, globalFilters, wakeup, clock, _loggers, _stats, settings,
-                        metrics, cancelSignal, redactor));
+                        metrics, cancelSignal, redactor, failureHandlers));
                 _serversSnapshot = [.. _servers];
             }
 
@@ -142,7 +154,7 @@ internal sealed partial class PgBoltProcessingService : IHostedService
                     return 0;
                 }, cancellationToken);
 
-            var processing = _services.GetRequiredService<PgBoltProcessingOptions>();
+            var processing = GetRequired<PgBoltProcessingOptions>(_services, _serviceKey);
             WarnIfHostShutdownTooShort();
             WarnIfMaintenanceMisconfigured(processing, core);
 
@@ -152,10 +164,14 @@ internal sealed partial class PgBoltProcessingService : IHostedService
                 if (metrics is not null)
                 {
                     // The stats loop publishes cluster snapshots on every pod with servers, even without maintenance/scheduler.
-                    Maintenance = new ProcessingMaintenance(store, wakeup, processing, _services.GetRequiredService<IPgBoltMaintenance>(),
-                        core, clock, _logger, metrics, _services.GetRequiredService<ClusterQueueStats>(),
-                        _services.GetRequiredService<ClusterTableStats>(),
-                        _services.GetService<RecurringDeclarations>(), _services.GetService<ICompletionSignal>());
+                    Maintenance = new ProcessingMaintenance(store, wakeup, processing,
+                        GetRequired<IPgBoltMaintenance>(_services, _serviceKey),
+                        core, clock, _logger, metrics,
+                        GetRequired<ClusterQueueStats>(_services, _serviceKey),
+                        GetRequired<ClusterTableStats>(_services, _serviceKey),
+                        GetOptional<RecurringDeclarations>(_services, _serviceKey),
+                        GetOptional<ICompletionSignal>(_services, _serviceKey),
+                        redactor);
                     Maintenance.Start();
                     Flusher = new OutcomeStatsFlusher(store, _stats, processing.StatsFlushInterval, clock, _logger, metrics);
                     Flusher.Start();

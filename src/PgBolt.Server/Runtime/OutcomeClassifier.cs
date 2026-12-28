@@ -28,6 +28,7 @@ internal static class OutcomeClassifier
 
         var message = reason switch
         {
+            CancelReason.Timeout when execution.CancelReasonMessage is { } msg => msg,
             CancelReason.Timeout when timeout is { } t =>
                 string.Create(CultureInfo.InvariantCulture, $"timeout after {t.TotalSeconds:0.###} s"),
             CancelReason.HeartbeatLost => "cancelled: lease renewal not confirmed",

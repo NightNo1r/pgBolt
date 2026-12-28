@@ -129,7 +129,7 @@ internal static partial class RetentionReport
             Log.RetentionBatchesDeleted(logger, result.DeletedBatches);
 
         var pinned = result.Pinned.Count + summary.TooManyCount + summary.ReplicatedCount;
-        metrics.SetRetentionPartitions(result.AttachedJobsPartitions, pinned);
+        metrics.SetRetentionPartitions(result.AttachedJobsPartitions, pinned, result.AttachedEventPartitions);
         if (pinned > 0)
         {
             var compacted = 0;
@@ -166,7 +166,10 @@ internal static partial class RetentionReport
 
         if (core.JobsRetention is { } retention)
         {
-            var normal = core.PartitionDaysAhead + PartitionCatalog.RetentionDays(retention) + 1;
+            var effectiveRetention = core.FailedJobsRetention is { } failed && failed > retention
+                ? failed
+                : retention;
+            var normal = core.PartitionDaysAhead + PartitionCatalog.RetentionDays(effectiveRetention) + 1;
             if (result.AttachedJobsPartitions > normal + PartitionCountSlack)
                 Log.RetentionTooManyAttachedPartitions(logger, result.AttachedJobsPartitions, normal);
         }

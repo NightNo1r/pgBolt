@@ -27,6 +27,7 @@ internal sealed partial class LeaseKeeper
     private readonly long _leaseTicks;
     private readonly long _intervalTicks;
     private readonly long _lostAfterTicks;
+    private readonly long _maxHandlerIdleTicks;
     private readonly CancellationTokenSource _stop = new();
     private readonly Lock _timerLock = new();
     private IDisposable? _broadcastCancelSub;
@@ -57,6 +58,7 @@ internal sealed partial class LeaseKeeper
         _leaseTicks = clock.Ticks(_lease);
         _intervalTicks = clock.Ticks(_interval);
         _lostAfterTicks = clock.Ticks(_lease - _interval);
+        _maxHandlerIdleTicks = options.MaxHeartbeatIdleDuration is { } idle ? clock.Ticks(idle) : 0;
         _lastSuccess = clock.Now;
     }
 
@@ -80,7 +82,8 @@ internal sealed partial class LeaseKeeper
     /// <param name="validUntil">fetchStartedAt + LeaseDuration.</param>
     public Execution Register(LeasedJob job, string queue, long validUntil)
     {
-        var execution = new Execution(job, queue, validUntil, ExecutionState.Running);
+        var execution = new Execution(job, queue, validUntil, ExecutionState.Running, _clock);
+        execution.AttachStore(_store);
         execution.AttachKeeper(this);
         if (_cancelSignal is InProcessCancelSignal)
         {
@@ -224,6 +227,11 @@ internal sealed partial class LeaseKeeper
                 execution.Cancel(CancelReason.Timeout);
                 continue;
             }
+            if (IsHandlerIdleExpired(execution, now))
+            {
+                execution.Cancel(CancelReason.Timeout, "handler heartbeat idle timeout");
+                continue;
+            }
             if (now >= execution.ValidUntil - _intervalTicks)
             {
                 if (execution.Cancel(CancelReason.HeartbeatLost))
@@ -263,10 +271,48 @@ internal sealed partial class LeaseKeeper
     {
         var snapshot = _table.Snapshot(_lastSnapshotCount);
         _lastSnapshotCount = snapshot.Count;
-        var leases = new LeaseRef[snapshot.Count];
-        for (var i = 0; i < leases.Length; i++)
+        List<Execution>? active = null;
+        HashSet<Guid>? idleExpired = null;
+        if (_maxHandlerIdleTicks > 0)
         {
-            leases[i] = snapshot[i].Lease;
+            for (var i = 0; i < snapshot.Count; i++)
+            {
+                var execution = snapshot[i];
+                if (IsHandlerIdleExpired(execution, sentAt))
+                {
+                    execution.Cancel(CancelReason.Timeout, "handler heartbeat idle timeout");
+                    idleExpired ??= [];
+                    idleExpired.Add(execution.Lease.LeaseId);
+                    if (active is null)
+                    {
+                        active = new List<Execution>(snapshot.Count - 1);
+                        for (var j = 0; j < i; j++)
+                        {
+                            active.Add(snapshot[j]);
+                        }
+                    }
+                }
+                else
+                {
+                    active?.Add(execution);
+                }
+            }
+        }
+        var sentCount = active?.Count ?? snapshot.Count;
+        var leases = new LeaseRef[sentCount];
+        if (active is not null)
+        {
+            for (var i = 0; i < active.Count; i++)
+            {
+                leases[i] = active[i].Lease;
+            }
+        }
+        else
+        {
+            for (var i = 0; i < snapshot.Count; i++)
+            {
+                leases[i] = snapshot[i].Lease;
+            }
         }
 
         HeartbeatResult result;
@@ -302,7 +348,7 @@ internal sealed partial class LeaseKeeper
 
         // Database now() is no earlier than sentAt, so lease_until >= sentAt + LeaseDuration.
         var renewedUntil = sentAt + _leaseTicks;
-        if (alive.Count == snapshot.Count)
+        if (alive.Count == sentCount && idleExpired is null)
         {
             // Fast path: every sent lease was renewed, so no HashSet or lost-lease scan is needed.
             foreach (var row in alive)
@@ -320,7 +366,8 @@ internal sealed partial class LeaseKeeper
             }
 
             // A lease from the snapshot missing from the response is confirmed lost; newer entries are untouched.
-            foreach (var execution in snapshot)
+            var checkedEntries = active ?? snapshot;
+            foreach (var execution in checkedEntries)
             {
                 if (returned.Contains(execution.Lease.LeaseId))
                 {
@@ -425,11 +472,29 @@ internal sealed partial class LeaseKeeper
         }
     }
 
+    private bool IsHandlerIdleExpired(Execution execution, long now)
+    {
+        if (_maxHandlerIdleTicks <= 0 || execution.State != ExecutionState.Running || !execution.HasHandlerPulse)
+        {
+            return false;
+        }
+        return now >= execution.LastHandlerPulseAt + _maxHandlerIdleTicks;
+    }
+
     private long DeadlineOf(Execution execution)
     {
         var lease = execution.ValidUntil - _intervalTicks;
         var timeout = execution.TimeoutDeadline;
-        return timeout < lease ? timeout : lease;
+        var earliest = timeout < lease ? timeout : lease;
+        if (_maxHandlerIdleTicks > 0 && execution.HasHandlerPulse)
+        {
+            var idleDeadline = execution.LastHandlerPulseAt + _maxHandlerIdleTicks;
+            if (idleDeadline < earliest)
+            {
+                earliest = idleDeadline;
+            }
+        }
+        return earliest;
     }
 
     /// <summary>

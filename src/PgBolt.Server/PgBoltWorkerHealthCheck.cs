@@ -4,7 +4,12 @@ using PgBolt.Server.Runtime;
 
 namespace PgBolt.Server;
 
-/// <summary>Health check for PgBolt workers suitable for Kubernetes liveness and readiness probes.</summary>
+/// <summary>
+/// Readiness health check for PgBolt workers suitable for Kubernetes readiness probes. Do not use this check as a
+/// liveness probe because transient PostgreSQL outages, heartbeat loss, or partition warnings report
+/// <see cref="HealthStatus.Unhealthy"/> or <see cref="HealthStatus.Degraded"/>; use <see cref="PgBoltLivenessHealthCheck"/>
+/// for liveness instead.
+/// </summary>
 public sealed class PgBoltWorkerHealthCheck : IHealthCheck
 {
     private const int MinHealthyHorizonDays = 2;
@@ -31,6 +36,10 @@ public sealed class PgBoltWorkerHealthCheck : IHealthCheck
             : Math.Min(MinHealthyHorizonDays, coreOptions.PartitionDaysAhead);
     }
 
+    /// <summary>Evaluates worker readiness across running servers, heartbeat state, partitions, and stats freshness.</summary>
+    /// <param name="context">Health check context supplied by the host.</param>
+    /// <param name="cancellationToken">Token for cancelling the check.</param>
+    /// <returns>A health check result suitable for readiness probes.</returns>
     public Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default)
     {
         var servers = _service.Servers;

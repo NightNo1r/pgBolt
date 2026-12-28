@@ -14,6 +14,9 @@ internal interface IServerStore
 {
     Task<IReadOnlyList<LeasedJob>> DequeueAsync(string queue, int max, Guid serverId, TimeSpan lease, CancellationToken ct);
     Task<LimitedDequeueResult> DequeueLimitedAsync(string queue, int max, Guid serverId, TimeSpan lease, CancellationToken ct);
+    Task<LimitedDequeueResult> DequeueLimitedAsync(string queue, int max, Guid serverId, TimeSpan lease, CancellationToken ct,
+        double? clusterMaxJobsPerSecond) =>
+        DequeueLimitedAsync(queue, max, serverId, lease, ct);
     Task<IReadOnlyList<Guid>> AckAsync(Guid serverId, IReadOnlyList<LeaseRef> leases, CancellationToken ct);
     Task<FailOutcome> RetryAsync(Guid jobId, Guid leaseId, Guid serverId, TimeSpan delay, JobEventKind kind, string? message, string? exception, CancellationToken ct);
     Task<FailOutcome> FailAsync(Guid jobId, Guid leaseId, Guid serverId, JobEventKind kind, string? message, string? exception, CancellationToken ct);
@@ -27,6 +30,11 @@ internal interface IServerStore
     Task<int> SweepExpiredLeasesAsync(int batchSize, TimeSpan retryDelay, CancellationToken ct) =>
         SweepExpiredLeasesAsync(batchSize, ct);
     Task<int> CancelExpiredBatchesAsync(int limit, CancellationToken ct) => Task.FromResult(0);
+    Task<int> CancelExpiredJobsAsync(int limit, CancellationToken ct) => Task.FromResult(0);
+    Task<bool> UpdateProgressAsync(Guid jobId, int percent, string? message, CancellationToken ct) => Task.FromResult(true);
+    Task<bool> SaveCheckpointAsync(Guid jobId, ReadOnlyMemory<byte> checkpointUtf8, CancellationToken ct) => Task.FromResult(true);
+    Task EnqueueDeadLetterAsync(LeasedJob job, string deadLetterQueue, IReadOnlyDictionary<string, string> headers,
+        JobEventKind failureKind, string? errorMessage, CancellationToken ct) => Task.CompletedTask;
     Task<IReadOnlyList<string>> PublishJobTypesAsync(IReadOnlyList<JobTypeRecord> types, string publishedBy, CancellationToken ct);
     Task<IReadOnlyList<string>> GetJobTypeNamesByQueuesAsync(IReadOnlyList<string> queues, CancellationToken ct);
     Task<IReadOnlyList<QueueDefaultConflict>> SyncQueueDefaultsAsync(IReadOnlyList<QueueDefault> defaults, string publishedBy, CancellationToken ct);

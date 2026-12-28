@@ -225,4 +225,21 @@ public sealed class ExecutionTests
         after.AttachClock(clock);
         Assert.Equal(earlier, after.CancelledAt);
     }
+
+    [Fact]
+    public void Attach_clock_initializes_handler_pulse_once()
+    {
+        var time = new FakeTimeProvider();
+        var clock = new MonoClock(time);
+        var execution = Create();
+        Assert.False(execution.HasHandlerPulse);
+
+        execution.AttachClock(clock);
+        Assert.True(execution.HasHandlerPulse);
+        var firstPulse = execution.LastHandlerPulseAt;
+
+        time.Advance(TimeSpan.FromSeconds(5));
+        execution.AttachClock(clock);
+        Assert.Equal(firstPulse, execution.LastHandlerPulseAt);
+    }
 }

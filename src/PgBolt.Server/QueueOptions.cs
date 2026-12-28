@@ -7,6 +7,7 @@ public sealed class QueueOptions
 {
     internal QueueOptions(string name) => Name = name;
 
+    /// <summary>Name of the queue.</summary>
     public string Name { get; }
 
     /// <summary>Number of slots reserved exclusively for this queue.</summary>

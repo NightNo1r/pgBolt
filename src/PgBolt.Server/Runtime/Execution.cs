@@ -12,10 +12,11 @@ internal enum CancelReason { None, Shutdown, CancelRequested, HeartbeatLost, Lea
 /// Execution table entry (§6.2) for one claimed job and its lease. State, the first cancellation reason and validUntil
 /// are updated atomically using CAS and read without locks.
 /// </summary>
-internal sealed class Execution
+internal sealed class Execution : IJobExecutionHooks
 {
     private readonly CancellationTokenSource _cts = new();
     private MonoClock? _clock;
+    private IServerStore? _store;
     private LeaseKeeper? _keeper;
     private Action<Execution, Exception>? _onCancelCallbackFailed;
     private long _cancelledAt;
@@ -23,6 +24,8 @@ internal sealed class Execution
     private int _firstReason;
     private long _validUntil;
     private long _timeoutDeadline = long.MaxValue;
+    private long _lastHandlerPulseAt;
+    private int _hasHandlerPulse;
     private string? _cancelReasonMessage;
     private IDisposable? _cancelSubscription;
 
@@ -43,6 +46,11 @@ internal sealed class Execution
         _validUntil = validUntil;
         _state = (int)initialState;
         _clock = clock;
+        if (clock is not null)
+        {
+            _lastHandlerPulseAt = clock.Now;
+            _hasHandlerPulse = 1;
+        }
     }
 
     public LeasedJob Job { get; }
@@ -74,6 +82,12 @@ internal sealed class Execution
     /// <summary>Job timeout deadline on the monotonic clock, or <see cref="long.MaxValue"/> when unset.</summary>
     public long TimeoutDeadline => Volatile.Read(ref _timeoutDeadline);
 
+    /// <summary>Timestamp of the most recent handler liveness pulse on the monotonic clock, or zero if uninitialized.</summary>
+    internal long LastHandlerPulseAt => Volatile.Read(ref _lastHandlerPulseAt);
+
+    /// <summary>Whether <see cref="LastHandlerPulseAt"/> has been initialized (handles clocks starting at timestamp 0).</summary>
+    internal bool HasHandlerPulse => Volatile.Read(ref _hasHandlerPulse) != 0;
+
     public ExecutionState State => (ExecutionState)Volatile.Read(ref _state);
 
     /// <summary>Set before the transition to OutcomePending. The transition's CAS barrier makes the value visible.</summary>
@@ -93,9 +107,47 @@ internal sealed class Execution
     {
         ArgumentNullException.ThrowIfNull(clock);
         Interlocked.Exchange(ref _clock, clock);
+        if (Volatile.Read(ref _hasHandlerPulse) == 0)
+        {
+            // Publish timestamp before flag so readers observing HasHandlerPulse see the initialized value.
+            Volatile.Write(ref _lastHandlerPulseAt, clock.Now);
+            Volatile.Write(ref _hasHandlerPulse, 1);
+        }
         if (Volatile.Read(ref _firstReason) != (int)CancelReason.None)
         {
             Interlocked.CompareExchange(ref _cancelledAt, clock.Now, 0);
+        }
+    }
+
+    /// <summary>Attaches the store used by <see cref="JobContext.ReportProgressAsync"/> and <see cref="JobContext.SaveCheckpointAsync"/>.</summary>
+    internal void AttachStore(IServerStore store)
+    {
+        Volatile.Write(ref _store, store);
+    }
+
+    /// <inheritdoc />
+    public ValueTask ReportProgressAsync(int percent, string? message, CancellationToken ct)
+    {
+        PulseHeartbeat();
+        var store = Volatile.Read(ref _store);
+        return store is null ? ValueTask.CompletedTask : new ValueTask(store.UpdateProgressAsync(Job.Id, percent, message, ct));
+    }
+
+    /// <inheritdoc />
+    public ValueTask SaveCheckpointAsync(ReadOnlyMemory<byte> checkpointUtf8, CancellationToken ct)
+    {
+        PulseHeartbeat();
+        var store = Volatile.Read(ref _store);
+        return store is null ? ValueTask.CompletedTask : new ValueTask(store.SaveCheckpointAsync(Job.Id, checkpointUtf8, ct));
+    }
+
+    /// <inheritdoc />
+    public void PulseHeartbeat()
+    {
+        if (Volatile.Read(ref _clock) is { } clock)
+        {
+            Volatile.Write(ref _lastHandlerPulseAt, clock.Now);
+            Volatile.Write(ref _hasHandlerPulse, 1);
         }
     }
 

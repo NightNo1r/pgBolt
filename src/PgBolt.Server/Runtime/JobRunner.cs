@@ -132,7 +132,9 @@ internal sealed partial class JobRunner
                         job.RecurringId,
                         WorkflowCodes.ParentBatch(job.Continuation, job.ParentId),
                         queue: execution.Queue,
-                        headers: job.Headers);
+                        headers: job.Headers,
+                        checkpointUtf8: job.CheckpointUtf8,
+                        hooks: execution);
                     var argsUtf8 = job.ArgsUtf8;
                     var pipeline = _filters.ForJob(registration);
                     if (!pipeline.HasFilters)
@@ -348,21 +350,26 @@ internal sealed partial class JobRunner
             var valuePart = part[(eq + 1)..];
             var semi = valuePart.IndexOf(';');
             var rawValueSpan = (semi >= 0 ? valuePart[..semi] : valuePart).Trim();
-            var key = keySpan.ToString();
-            var rawValue = rawValueSpan.ToString();
-            if (rawValueSpan.IndexOf('%') < 0)
-            {
-                span.AddBaggage(key, rawValue);
-                continue;
-            }
-            try
-            {
-                span.AddBaggage(key, Uri.UnescapeDataString(rawValue));
-            }
-            catch (UriFormatException)
-            {
-                span.AddBaggage(key, rawValue);
-            }
+            var key = UnescapeBaggageComponent(keySpan);
+            var value = UnescapeBaggageComponent(rawValueSpan);
+            span.AddBaggage(key, value);
+        }
+    }
+
+    private static string UnescapeBaggageComponent(ReadOnlySpan<char> rawSpan)
+    {
+        var raw = rawSpan.ToString();
+        if (rawSpan.IndexOf('%') < 0)
+        {
+            return raw;
+        }
+        try
+        {
+            return Uri.UnescapeDataString(raw);
+        }
+        catch (UriFormatException)
+        {
+            return raw;
         }
     }
 
@@ -381,6 +388,11 @@ internal sealed partial class JobRunner
             {
                 case JobOutcome.Ack:
                     Log.JobSucceeded(_jobLogger, job.Id, (long)duration.TotalMilliseconds);
+                    if (_options.SlowJobWarningThreshold is { } slow && duration >= slow)
+                    {
+                        Log.JobSlow(_jobLogger, job.Id, job.Type, execution.Queue, (long)duration.TotalMilliseconds,
+                            (long)slow.TotalMilliseconds);
+                    }
                     break;
                 case JobOutcome.Retry { Kind: JobEventKind.NoExecutor } retry:
                     Log.JobNoExecutorWillRetry(_jobLogger, loggedError, job.Id, job.Type, retry.Delay);
@@ -497,6 +509,10 @@ internal sealed partial class JobRunner
         [LoggerMessage(EventId = 3008, EventName = nameof(JobReleased), Level = LogLevel.Debug,
             Message = "PgBolt: job {JobId} was released without spending an attempt (ran: {Ran}).")]
         internal static partial void JobReleased(ILogger logger, Guid jobId, bool ran);
+
+        [LoggerMessage(EventId = 3009, EventName = nameof(JobSlow), Level = LogLevel.Warning,
+            Message = "PgBolt: job {JobId} ({JobType}) on queue {Queue} took {DurationMs} ms (slow threshold {ThresholdMs} ms).")]
+        internal static partial void JobSlow(ILogger logger, Guid jobId, string jobType, string queue, long durationMs, long thresholdMs);
 
         [LoggerMessage(EventId = 3101, EventName = nameof(JobTimeoutCapped), Level = LogLevel.Warning,
             Message = "PgBolt: job '{JobName}' has TimeoutSeconds = {TimeoutSeconds}, above the .NET timer limit; its timeout is capped at {MaxJobTimeout}.")]

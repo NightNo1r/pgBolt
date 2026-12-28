@@ -22,6 +22,7 @@ using I = PgBolt.PgBoltDiagnostics.Instruments;
 
 namespace PgBolt.Server.Tests.Unit;
 
+[Collection(TelemetryCollection.Name)]
 public sealed partial class WaveF3ServerTests
 {
     private static CancellationToken Ct => TestContext.Current.CancellationToken;

@@ -122,6 +122,19 @@ internal sealed partial class Dispatcher
     public void Wake() => _wake.Set();
 
     /// <summary>
+    /// Wakes the dispatcher and resets backoff/limit gates across queues after a cluster queue-settings change (for
+    /// example, resuming a paused queue or increasing a concurrency limit).
+    /// </summary>
+    public void OnQueueSettingsChanged()
+    {
+        for (var i = 0; i < _queues.Length; i++)
+        {
+            SetFlag(_queues[i], FlagLeaseFreed);
+        }
+        _wake.Set();
+    }
+
+    /// <summary>
     /// The cluster limit is exhausted and this server has no running jobs for the queue. An outcome commit will free
     /// capacity.
     /// </summary>

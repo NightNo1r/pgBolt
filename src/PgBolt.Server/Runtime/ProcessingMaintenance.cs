@@ -15,7 +15,8 @@ namespace PgBolt.Server.Runtime;
 /// </summary>
 internal sealed partial class ProcessingMaintenance(IServerStore store, IWakeupSignal wakeup, PgBoltProcessingOptions options,
     IPgBoltMaintenance maintenance, PgBoltOptions core, MonoClock clock, ILogger logger, PgBoltMetrics metrics, ClusterQueueStats cluster,
-    ClusterTableStats tables, RecurringDeclarations? recurring = null, ICompletionSignal? completions = null)
+    ClusterTableStats tables, RecurringDeclarations? recurring = null, ICompletionSignal? completions = null,
+    IJobArgsRedactor? redactor = null)
 {
     internal const int BatchSize = 1000;
     internal static readonly TimeSpan HousekeepingRetryDelay = TimeSpan.FromMinutes(1);
@@ -95,15 +96,18 @@ internal sealed partial class ProcessingMaintenance(IServerStore store, IWakeupS
     }
 
     /// <summary>
-    /// Calls SweepExpiredLeasesAsync(1000, retryDelay) and CancelExpiredBatchesAsync(1000) until each batch is smaller
-    /// than the limit.
+    /// Calls SweepExpiredLeasesAsync(1000, retryDelay), CancelExpiredBatchesAsync(1000), and
+    /// CancelExpiredJobsAsync(1000) until each batch is smaller than the limit.
     /// </summary>
     internal async Task<int> SweepOnceAsync(CancellationToken ct)
     {
+        var effectiveRetryDelay = options.SweeperRetryDelay > TimeSpan.Zero
+            ? options.SweeperRetryDelay
+            : core.SweeperRetryDelay;
         var total = 0;
         while (true)
         {
-            var swept = await store.SweepExpiredLeasesAsync(BatchSize, options.SweeperRetryDelay, ct);
+            var swept = await store.SweepExpiredLeasesAsync(BatchSize, effectiveRetryDelay, ct);
             total += swept;
             if (swept < BatchSize)
             {
@@ -112,9 +116,18 @@ internal sealed partial class ProcessingMaintenance(IServerStore store, IWakeupS
         }
         while (true)
         {
-            var cancelled = await store.CancelExpiredBatchesAsync(BatchSize, ct);
-            total += cancelled;
-            if (cancelled < BatchSize)
+            var cancelledBatches = await store.CancelExpiredBatchesAsync(BatchSize, ct);
+            total += cancelledBatches;
+            if (cancelledBatches < BatchSize)
+            {
+                break;
+            }
+        }
+        while (true)
+        {
+            var cancelledJobs = await store.CancelExpiredJobsAsync(BatchSize, ct);
+            total += cancelledJobs;
+            if (cancelledJobs < BatchSize)
             {
                 return total;
             }
@@ -183,11 +196,15 @@ internal sealed partial class ProcessingMaintenance(IServerStore store, IWakeupS
             Log.ResolverLagging(logger, lagging, options.ResolverInterval);
     }
 
-    /// <summary>Runs consecutive tick transactions while the batch is full. Signals queues that received jobs.</summary>
+    /// <summary>
+    /// Runs up to <see cref="PgBoltProcessingOptions.SchedulerMaxBatchesPerTick"/> consecutive tick transactions while
+    /// batches are full, yielding between ticks to pace catch-up bursts. Signals queues that received jobs.
+    /// </summary>
     internal async Task<int> TickOnceAsync(CancellationToken ct)
     {
         var total = 0;
-        while (true)
+        var maxBatches = Math.Max(1, options.SchedulerMaxBatchesPerTick);
+        for (var batch = 0; batch < maxBatches; batch++)
         {
             var result = await store.TickRecurringAsync(SchedulerBatchSize, SchedulerMaxFires, options.EffectiveMisfireThreshold, ct);
             total += result.Fired;
@@ -196,8 +213,9 @@ internal sealed partial class ProcessingMaintenance(IServerStore store, IWakeupS
                 wakeup.Signal(queue);
             LogTick(result);
             if (!result.Full)
-                return total;
+                break;
         }
+        return total;
     }
 
     /// <summary>Periodically synchronizes the owner's set so it converges after a rolling deployment.</summary>
@@ -218,7 +236,10 @@ internal sealed partial class ProcessingMaintenance(IServerStore store, IWakeupS
         foreach (var error in result.Errors)
         {
             metrics.RecurringEvent(RecurringEventKinds.Error);
-            Log.RecurringFireFailed(logger, error.Id, error.Error, RecurringPlanner.RowErrorDelay);
+            var message = redactor is not null
+                ? OutcomeClassifier.RedactSafe(redactor, error.Id, error.Error)
+                : error.Error;
+            Log.RecurringFireFailed(logger, error.Id, message, RecurringPlanner.RowErrorDelay);
         }
         foreach (var missed in result.Missed)
         {

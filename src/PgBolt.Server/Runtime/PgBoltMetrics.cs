@@ -72,11 +72,14 @@ internal sealed class PgBoltMetrics
     private readonly Counter<long> _recurringEvents;
     private readonly Counter<long> _retentionDeferred;
     private long _resolverLagBits = BitConverter.DoubleToInt64Bits(double.NaN);
+    private int _resolverLagUpdated;
+    private long _resolverLagUpdatedAt;
     private int _todayPartitionsMissing;
     private int _partitionsHorizonDays = -1;
     private int _partitionsUpdated;
     private long _partitionsUpdatedAt;
     private int _attachedPartitions = -1;
+    private int _attachedEventPartitions = -1;
     private int _pinnedPartitions = -1;
     private int _retentionUpdated;
     private long _retentionUpdatedAt;
@@ -113,6 +116,7 @@ internal sealed class PgBoltMetrics
         meter.CreateObservableGauge(I.PartitionsTodayMissing, ObserveTodayPartitionsMissing, "1");
         meter.CreateObservableGauge(I.PartitionsHorizonDays, ObservePartitionsHorizonDays, "d");
         meter.CreateObservableGauge(I.RetentionAttachedPartitions, ObserveAttachedPartitions, "{partition}");
+        meter.CreateObservableGauge(I.RetentionAttachedEventPartitions, ObserveAttachedEventPartitions, "{partition}");
         meter.CreateObservableGauge(I.RetentionPinnedPartitions, ObservePinnedPartitions, "{partition}");
     }
 
@@ -125,8 +129,12 @@ internal sealed class PgBoltMetrics
     internal int? PartitionsHorizonDays =>
         IsPartitionsFresh() && Volatile.Read(ref _partitionsHorizonDays) is var d && d >= 0 ? d : null;
 
-    internal void SetResolverLag(double seconds) =>
+    internal void SetResolverLag(double seconds)
+    {
         Volatile.Write(ref _resolverLagBits, BitConverter.DoubleToInt64Bits(Math.Max(0, seconds)));
+        Volatile.Write(ref _resolverLagUpdatedAt, _cluster.Clock.Now);
+        Volatile.Write(ref _resolverLagUpdated, 1);
+    }
 
     internal void SetPartitionsStatus(bool todayPresent, int horizonDays)
     {
@@ -147,12 +155,27 @@ internal sealed class PgBoltMetrics
         }
     }
 
-    internal void SetRetentionPartitions(int attachedPartitions, int pinnedPartitions)
+    internal void SetRetentionPartitions(int attachedPartitions, int pinnedPartitions, int attachedEventPartitions = -1)
     {
         Volatile.Write(ref _attachedPartitions, attachedPartitions);
         Volatile.Write(ref _pinnedPartitions, pinnedPartitions);
+        Volatile.Write(ref _attachedEventPartitions, attachedEventPartitions);
         Volatile.Write(ref _retentionUpdatedAt, _cluster.Clock.Now);
         Volatile.Write(ref _retentionUpdated, 1);
+    }
+
+    private bool IsResolverLagFresh()
+    {
+        if (Volatile.Read(ref _resolverLagUpdated) == 0)
+        {
+            return false;
+        }
+        var ttl = TimeSpan.FromTicks(Math.Max(
+            Math.Max(
+                4 * _cluster.Options.StatsSnapshotInterval.Ticks,
+                2 * _cluster.Options.ResolverInterval.Ticks),
+            2 * ProcessingMaintenance.ResolverLagCheckInterval.Ticks));
+        return _cluster.Clock.Elapsed(Volatile.Read(ref _resolverLagUpdatedAt)) <= ttl;
     }
 
     private bool IsPartitionsFresh() =>
@@ -396,7 +419,7 @@ internal sealed class PgBoltMetrics
 
     private IEnumerable<Measurement<double>> ObserveResolverLag()
     {
-        if (Volatile.Read(ref _servers).Length == 0)
+        if (Volatile.Read(ref _servers).Length == 0 || !IsResolverLagFresh())
         {
             return [];
         }
@@ -426,6 +449,16 @@ internal sealed class PgBoltMetrics
             return [];
         }
         var count = Volatile.Read(ref _attachedPartitions);
+        return count < 0 ? [] : [new Measurement<int>(count)];
+    }
+
+    private IEnumerable<Measurement<int>> ObserveAttachedEventPartitions()
+    {
+        if (Volatile.Read(ref _servers).Length == 0 || !IsRetentionFresh())
+        {
+            return [];
+        }
+        var count = Volatile.Read(ref _attachedEventPartitions);
         return count < 0 ? [] : [new Measurement<int>(count)];
     }
 

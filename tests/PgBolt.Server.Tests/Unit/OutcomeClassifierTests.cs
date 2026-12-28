@@ -119,6 +119,16 @@ public sealed class OutcomeClassifierTests
     }
 
     [Fact]
+    public void Timeout_prefers_cancel_reason_message_over_fallback()
+    {
+        var execution = Exec();
+        execution.Cancel(CancelReason.Timeout, "handler heartbeat idle for 25s");
+
+        var outcome = Classify(execution, new TaskCanceledException(), Retry, TimeSpan.FromSeconds(60));
+        Assert.Equal("handler heartbeat idle for 25s", Assert.IsType<JobOutcome.Retry>(outcome).Message);
+    }
+
+    [Fact]
     public void Heartbeat_lost_then_shutdown_spends_attempt()
     {
         var execution = Exec(reasons: [CancelReason.HeartbeatLost, CancelReason.Shutdown]);

@@ -39,11 +39,13 @@ public sealed class PgBoltServerOptions
     /// <summary>Number of slots in the shared worker pool.</summary>
     public int Workers { get; set; } = Environment.ProcessorCount * 2;
 
+    /// <summary>Duration for which a claimed job lease remains valid before expiring.</summary>
     public TimeSpan LeaseDuration { get; set; } = TimeSpan.FromSeconds(60);
 
-    /// <summary>Must not exceed <c>LeaseDuration / 3</c>.</summary>
+    /// <summary>Interval between heartbeat renewal requests. Must not exceed <c>LeaseDuration / 3</c>.</summary>
     public TimeSpan HeartbeatInterval { get; set; } = TimeSpan.FromSeconds(15);
 
+    /// <summary>Maximum time to wait for running jobs to finish during graceful shutdown.</summary>
     public TimeSpan ShutdownTimeout { get; set; } = TimeSpan.FromSeconds(25);
 
     /// <summary>Graceful drain window during shutdown before sending cancellation (zero cancels immediately).</summary>
@@ -61,14 +63,37 @@ public sealed class PgBoltServerOptions
     /// <summary>Timeout for jobs without <c>[Job(TimeoutSeconds)]</c>. Null disables the default timeout.</summary>
     public TimeSpan? DefaultJobTimeout { get; set; }
 
+    /// <summary>
+    /// Optional dead-letter queue name. When set, jobs that reach a confirmed terminal failure outside this queue are
+    /// copied onto it with <c>x-pgbolt-dlq-*</c> metadata headers.
+    /// </summary>
+    public string? DeadLetterQueue { get; set; }
+
+    /// <summary>
+    /// Optional maximum idle duration allowed without a handler liveness pulse (<see cref="JobContext.Heartbeat"/>,
+    /// progress update, or checkpoint). When exceeded, the server stops renewing the lease and cancels the job with a
+    /// timeout.
+    /// </summary>
+    public TimeSpan? MaxHeartbeatIdleDuration { get; set; }
+
+    /// <summary>
+    /// Optional duration threshold above which succeeded jobs emit a warning log entry.
+    /// </summary>
+    public TimeSpan? SlowJobWarningThreshold { get; set; }
+
     /// <summary>Retry policy for jobs without <c>retry_delays</c> (§3.4).</summary>
     public RetryPolicy RetryPolicy { get; set; } = RetryPolicy.Default;
 
+    /// <summary>Maximum number of acknowledged jobs flushed in a single batch.</summary>
     public int AckBatchSize { get; set; } = 100;
 
+    /// <summary>Maximum delay before flushing a partial acknowledgment batch.</summary>
     public TimeSpan AckFlushInterval { get; set; } = TimeSpan.FromMilliseconds(20);
 
     /// <summary>Adds a queue. Registration order determines priority in the shared pool (§4.2).</summary>
+    /// <param name="name">Queue name to consume from.</param>
+    /// <param name="configure">Optional callback configuring per-queue options.</param>
+    /// <returns>The options instance for chaining.</returns>
     public PgBoltServerOptions Queue(string name, Action<QueueOptions>? configure = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
@@ -79,6 +104,8 @@ public sealed class PgBoltServerOptions
     }
 
     /// <summary>Adds a filter for this server. It runs after global filters (§3.6).</summary>
+    /// <typeparam name="T">Filter implementation type to execute for this server.</typeparam>
+    /// <returns>The options instance for chaining.</returns>
     public PgBoltServerOptions AddFilter<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] T>()
         where T : class, IJobFilter
     {
@@ -144,6 +171,12 @@ public sealed class PgBoltServerOptions
             throw Invalid(serverName, nameof(DefaultJobTimeout), "must be null or > 0");
         if (DefaultJobTimeout > MaxJobTimeout)
             throw Invalid(serverName, nameof(DefaultJobTimeout), $"must be null or <= {MaxJobTimeout}");
+        if (DeadLetterQueue is not null && string.IsNullOrWhiteSpace(DeadLetterQueue))
+            throw Invalid(serverName, nameof(DeadLetterQueue), "must be null or a non-empty queue name");
+        if (MaxHeartbeatIdleDuration is { } idle && (idle <= TimeSpan.Zero || idle > MaxInterval))
+            throw Invalid(serverName, nameof(MaxHeartbeatIdleDuration), $"must be null or in (0, {MaxInterval}]");
+        if (SlowJobWarningThreshold is { } slow && (slow <= TimeSpan.Zero || slow > MaxInterval))
+            throw Invalid(serverName, nameof(SlowJobWarningThreshold), $"must be null or in (0, {MaxInterval}]");
         if (RetryPolicy is null)
             throw Invalid(serverName, nameof(RetryPolicy), "must not be null");
         if (AckBatchSize < 1)
