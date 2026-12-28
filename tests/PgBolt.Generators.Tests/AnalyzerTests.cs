@@ -483,8 +483,8 @@ public sealed class AnalyzerTests
             }
 
             private static readonly IJobClient Client = null!;
-            private readonly IJobStep _initialized = Client.Workflow().Enqueue("a.job", default);
-            public INodeStep Initialized { get; } = Client.Workflow().Enqueue("a.job", default);
+            private readonly IJobStep _initialized = Client.Workflow().Enqueue("a.job", default(JsonElement));
+            public INodeStep Initialized { get; } = Client.Workflow().Enqueue("a.job", default(JsonElement));
 
             public void ArrayElement(IJobClient c, JsonElement a, INodeStep[] steps) => steps[0] = c.Workflow().Enqueue("a.job", a);
 

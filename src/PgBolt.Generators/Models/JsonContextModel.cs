@@ -1,28 +1,55 @@
 using System;
-using System.Linq;
+using System.Collections.Generic;
 using Microsoft.CodeAnalysis;
 
 namespace PgBolt.Generators
 {
     internal sealed record JsonContextModel(string? ContextFqn, EquatableArray<string> Types)
     {
-        public bool Contains(string typeFqn) => Types.Contains(typeFqn);
+        public bool Contains(string typeFqn) => Types.BinarySearch(typeFqn, StringComparer.Ordinal) >= 0;
 
         public static JsonContextModel From(Compilation compilation)
         {
-            foreach (var attr in compilation.Assembly.GetAttributes())
+            var jsonContextAttr = compilation.GetTypeByMetadataName(KnownNames.JsonContextAttribute);
+            if (jsonContextAttr is null)
             {
-                if (attr.AttributeClass?.ToDisplayString() != KnownNames.JsonContextAttribute
+                return new JsonContextModel(null, new EquatableArray<string>(Array.Empty<string>()));
+            }
+
+            var attrs = compilation.Assembly.GetAttributes();
+            for (var i = 0; i < attrs.Length; i++)
+            {
+                var attr = attrs[i];
+                if (!SymbolEqualityComparer.Default.Equals(attr.AttributeClass, jsonContextAttr)
                     || attr.ConstructorArguments.Length != 1
                     || attr.ConstructorArguments[0].Value is not INamedTypeSymbol context)
+                {
                     continue;
-                var types = context.GetAttributes()
-                    .Where(a => a.AttributeClass?.ToDisplayString() == KnownNames.JsonSerializableAttribute && a.ConstructorArguments.Length > 0)
-                    .Select(a => a.ConstructorArguments[0].Value)
-                    .OfType<ITypeSymbol>()
-                    .Select(t => t.ToDisplayString(KnownNames.Fq))
-                    .OrderBy(t => t, StringComparer.Ordinal)
-                    .ToArray();
+                }
+
+                var serializableAttr = compilation.GetTypeByMetadataName(KnownNames.JsonSerializableAttribute);
+                string[] types;
+                if (serializableAttr is null)
+                {
+                    types = Array.Empty<string>();
+                }
+                else
+                {
+                    var contextAttrs = context.GetAttributes();
+                    var list = new List<string>(contextAttrs.Length);
+                    for (var j = 0; j < contextAttrs.Length; j++)
+                    {
+                        var a = contextAttrs[j];
+                        if (SymbolEqualityComparer.Default.Equals(a.AttributeClass, serializableAttr)
+                            && a.ConstructorArguments.Length > 0
+                            && a.ConstructorArguments[0].Value is ITypeSymbol t)
+                        {
+                            list.Add(t.ToDisplayString(KnownNames.Fq));
+                        }
+                    }
+                    list.Sort(StringComparer.Ordinal);
+                    types = list.Count > 0 ? list.ToArray() : Array.Empty<string>();
+                }
                 return new JsonContextModel(context.ToDisplayString(KnownNames.Fq), new EquatableArray<string>(types));
             }
             return new JsonContextModel(null, new EquatableArray<string>(Array.Empty<string>()));

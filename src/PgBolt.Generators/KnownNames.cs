@@ -1,4 +1,3 @@
-using System.Linq;
 using Microsoft.CodeAnalysis;
 
 namespace PgBolt.Generators
@@ -6,6 +5,7 @@ namespace PgBolt.Generators
     internal static class KnownNames
     {
         public const string JobAttribute = "PgBolt.JobAttribute";
+        public const string JobAliasAttribute = "PgBolt.JobAliasAttribute";
         public const string JobInterfaceMetadata = "PgBolt.IJob`1";
         public const string JobClientMetadata = "PgBolt.IJobClient";
         public const string JsonContextAttribute = "PgBolt.PgBoltJsonContextAttribute";
@@ -16,16 +16,18 @@ namespace PgBolt.Generators
         public const string NodeStepMetadata = "PgBolt.INodeStep";
         public const string BatchBuilderMetadata = "PgBolt.IBatchBuilder";
         public const string WorkflowMetadata = "PgBolt.IWorkflow";
+        public const string EnqueueOptionsMetadata = "PgBolt.EnqueueOptions";
+        public const string StepOptionsMetadata = "PgBolt.StepOptions";
         public const string QueueOptionsMetadata = "PgBolt.Server.QueueOptions";
         public const string ServerOptionsMetadata = "PgBolt.Server.PgBoltServerOptions";
+        public const string ServerExtensionsMetadata = "Microsoft.Extensions.DependencyInjection.PgBoltServerServiceCollectionExtensions";
 
         public static readonly SymbolDisplayFormat Fq = SymbolDisplayFormat.FullyQualifiedFormat;
 
         public static bool IsClientMethod(IMethodSymbol method, INamedTypeSymbol client) =>
             method.Name is "EnqueueAsync" or "EnqueueManyAsync"
             && method.IsGenericMethod
-            && (SymbolEqualityComparer.Default.Equals(method.ContainingType, client)
-                || method.ContainingType.AllInterfaces.Contains(client, SymbolEqualityComparer.Default));
+            && Implements(method.ContainingType, client);
 
         /// <summary>
         /// Typed AddOrUpdateAsync&lt;TArgs&gt; and AddRecurring&lt;TArgs&gt; use JsonTypeInfo from JobMetadata&lt;TArgs&gt;
@@ -33,9 +35,7 @@ namespace PgBolt.Generators
         /// </summary>
         public static bool IsRecurringMethod(IMethodSymbol method, INamedTypeSymbol? manager, INamedTypeSymbol? options) =>
             method.IsGenericMethod
-            && ((method.Name == "AddOrUpdateAsync" && manager is not null
-                    && (SymbolEqualityComparer.Default.Equals(method.ContainingType, manager)
-                        || method.ContainingType.AllInterfaces.Contains(manager, SymbolEqualityComparer.Default)))
+            && ((method.Name == "AddOrUpdateAsync" && Implements(method.ContainingType, manager))
                 || (method.Name == "AddRecurring" && options is not null
                     && SymbolEqualityComparer.Default.Equals(method.ContainingType, options)));
 
@@ -54,9 +54,38 @@ namespace PgBolt.Generators
                 _ => false,
             };
 
-        public static bool Implements(INamedTypeSymbol type, INamedTypeSymbol? contract) =>
-            contract is not null
-            && (SymbolEqualityComparer.Default.Equals(type, contract) || type.AllInterfaces.Contains(contract, SymbolEqualityComparer.Default));
+        public static bool Implements(INamedTypeSymbol type, INamedTypeSymbol? contract)
+        {
+            if (contract is null)
+            {
+                return false;
+            }
+            if (SymbolEqualityComparer.Default.Equals(type, contract))
+            {
+                return true;
+            }
+            var interfaces = type.AllInterfaces;
+            for (var i = 0; i < interfaces.Length; i++)
+            {
+                if (SymbolEqualityComparer.Default.Equals(interfaces[i], contract))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public static bool IsGenericOrNestedInGeneric(INamedTypeSymbol type)
+        {
+            for (var t = type; t is not null; t = t.ContainingType)
+            {
+                if (t.IsGenericType)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
 
         /// <summary>Name used by Compilation.GetTypeByMetadataName, for example Ns.Outer+Inner`1.</summary>
         public static string MetadataName(INamedTypeSymbol type)

@@ -192,4 +192,102 @@ public sealed class QueueOptionsAnalyzerTests
         {|#0:o.QueueSettingsCacheDuration = TimeSpan.Zero|};
         """), server: false,
         Invalid("QueueSettingsCacheDuration", "TimeSpan.Zero", "must be > 0 (use null to disable the cache)"));
+
+    private static DiagnosticResult InvalidConfig(string name, string reason) =>
+        Diagnostic(Diagnostics.InvalidConfiguration).WithLocation(0).WithArguments(name, reason);
+
+    [Fact]
+    public Task Cache_duration_above_one_day_BOLT016() => VerifyAsync(Postgres("""
+        {|#0:o.QueueSettingsCacheDuration = TimeSpan.FromDays(2)|};
+        o.QueueSettingsCacheDuration = TimeSpan.FromDays(1);
+        """),
+        InvalidConfig("QueueSettingsCacheDuration", "must be <= 1 day (TimeSpan.FromDays(1))"));
+
+    [Fact]
+    public Task Heartbeat_above_third_of_lease_BOLT016() => VerifyAsync(Server("""
+        s.LeaseDuration = TimeSpan.FromSeconds(10);
+        {|#0:s.HeartbeatInterval = TimeSpan.FromSeconds(4)|};
+        """),
+        InvalidConfig("HeartbeatInterval", "must be <= LeaseDuration / 3"));
+
+    [Fact]
+    public Task Heartbeat_in_initializer_above_third_of_lease_BOLT016() => VerifyAsync(Server("""
+        _ = new PgBoltServerOptions
+        {
+            LeaseDuration = TimeSpan.FromSeconds(30),
+            {|#0:HeartbeatInterval = TimeSpan.FromSeconds(11)|},
+        };
+        _ = new PgBoltServerOptions
+        {
+            LeaseDuration = TimeSpan.FromSeconds(30),
+            HeartbeatInterval = TimeSpan.FromSeconds(10),
+        };
+        """),
+        InvalidConfig("HeartbeatInterval", "must be <= LeaseDuration / 3"));
+
+    [Fact]
+    public Task Min_poll_above_max_poll_BOLT016() => VerifyAsync(Server("""
+        s.Queue("a", q => { {|#0:q.MinPollInterval = TimeSpan.FromSeconds(5)|}; q.MaxPollInterval = TimeSpan.FromSeconds(2); });
+        s.Queue("b", q => { q.MinPollInterval = TimeSpan.FromSeconds(2); q.MaxPollInterval = TimeSpan.FromSeconds(2); });
+        """),
+        InvalidConfig("MinPollInterval", "must be <= MaxPollInterval"));
+
+    [Fact]
+    public Task Reserved_unique_key_prefix_BOLT016() => VerifyAsync("""
+        using PgBolt;
+
+        public static class S
+        {
+            public static void Go()
+            {
+                _ = new EnqueueOptions { {|#0:UniqueKey = "pgbolt:custom"|} };
+                _ = new StepOptions { {|#1:UniqueKey = "pgbolt:step"|} };
+                _ = new EnqueueOptions { UniqueKey = "user:pgbolt:ok" };
+                _ = new StepOptions { UniqueKey = "order-42" };
+            }
+        }
+        """,
+        Diagnostic(Diagnostics.InvalidConfiguration).WithLocation(0).WithArguments("UniqueKey", "must not start with reserved prefix 'pgbolt:' (got 'pgbolt:custom')"),
+        Diagnostic(Diagnostics.InvalidConfiguration).WithLocation(1).WithArguments("UniqueKey", "must not start with reserved prefix 'pgbolt:' (got 'pgbolt:step')"));
+
+    [Fact]
+    public Task Conditional_branches_do_not_cross_compare_BOLT016() => VerifyAsync(Server("""
+        bool flag = true;
+        if (flag)
+        {
+            s.LeaseDuration = TimeSpan.FromSeconds(10);
+            s.HeartbeatInterval = TimeSpan.FromSeconds(2);
+        }
+        else
+        {
+            s.LeaseDuration = TimeSpan.FromSeconds(60);
+            s.HeartbeatInterval = TimeSpan.FromSeconds(15);
+        }
+        s.Queue("a", q =>
+        {
+            if (flag)
+            {
+                q.MinPollInterval = TimeSpan.FromSeconds(5);
+            }
+            else
+            {
+                q.MaxPollInterval = TimeSpan.FromSeconds(2);
+            }
+        });
+        """));
+
+    [Fact]
+    public Task Separate_instances_and_reassigned_local_do_not_cross_compare_BOLT016() => VerifyAsync(Server("""
+        var a = new PgBoltServerOptions();
+        a.LeaseDuration = TimeSpan.FromSeconds(10);
+        a.HeartbeatInterval = TimeSpan.FromSeconds(2);
+
+        var b = new PgBoltServerOptions();
+        b.LeaseDuration = TimeSpan.FromSeconds(60);
+        b.HeartbeatInterval = TimeSpan.FromSeconds(15);
+
+        a = new PgBoltServerOptions();
+        a.LeaseDuration = TimeSpan.FromSeconds(90);
+        a.HeartbeatInterval = TimeSpan.FromSeconds(20);
+        """));
 }

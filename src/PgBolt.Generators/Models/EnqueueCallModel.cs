@@ -9,19 +9,45 @@ namespace PgBolt.Generators
         public static JobTypeModel? From(GeneratorSyntaxContext ctx, CancellationToken ct)
         {
             if (ctx.SemanticModel.GetSymbolInfo(ctx.Node, ct).Symbol is not IMethodSymbol method)
+            {
                 return null;
+            }
+            // Reject non-generic and multi-arg methods before any metadata lookups.
+            if (!method.IsGenericMethod || method.TypeArguments.Length != 1)
+            {
+                return null;
+            }
+            if (method.TypeArguments[0] is not INamedTypeSymbol args)
+            {
+                return null;
+            }
+
             var compilation = ctx.SemanticModel.Compilation;
-            var client = compilation.GetTypeByMetadataName(KnownNames.JobClientMetadata);
-            var callSite = (client is not null && KnownNames.IsClientMethod(method, client))
-                || KnownNames.IsRecurringMethod(method, compilation.GetTypeByMetadataName(KnownNames.RecurringManagerMetadata),
-                    compilation.GetTypeByMetadataName(KnownNames.OptionsMetadata))
-                || KnownNames.IsWorkflowMethod(method,
-                    compilation.GetTypeByMetadataName(KnownNames.WorkflowScopeMetadata),
-                    compilation.GetTypeByMetadataName(KnownNames.NodeStepMetadata),
-                    compilation.GetTypeByMetadataName(KnownNames.BatchBuilderMetadata));
+            var callSite = method.Name switch
+            {
+                "EnqueueAsync" or "EnqueueManyAsync" =>
+                    KnownNames.Implements(method.ContainingType, compilation.GetTypeByMetadataName(KnownNames.JobClientMetadata)),
+                "AddOrUpdateAsync" =>
+                    KnownNames.Implements(method.ContainingType, compilation.GetTypeByMetadataName(KnownNames.RecurringManagerMetadata)),
+                "AddRecurring" =>
+                    compilation.GetTypeByMetadataName(KnownNames.OptionsMetadata) is { } options
+                    && SymbolEqualityComparer.Default.Equals(method.ContainingType, options),
+                "Enqueue" =>
+                    KnownNames.Implements(method.ContainingType, compilation.GetTypeByMetadataName(KnownNames.WorkflowScopeMetadata)),
+                "ContinueWith" =>
+                    KnownNames.Implements(method.ContainingType, compilation.GetTypeByMetadataName(KnownNames.NodeStepMetadata)),
+                "EnqueueMany" =>
+                    KnownNames.Implements(method.ContainingType, compilation.GetTypeByMetadataName(KnownNames.BatchBuilderMetadata)),
+                _ => false,
+            };
             if (!callSite)
+            {
                 return null;
-            return method.TypeArguments[0] is INamedTypeSymbol args ? JobTypeModel.FromType(args) : null;
+            }
+            return JobTypeModel.FromType(
+                args,
+                compilation.GetTypeByMetadataName(KnownNames.JobAttribute),
+                compilation.GetTypeByMetadataName(KnownNames.JobAliasAttribute));
         }
     }
 }

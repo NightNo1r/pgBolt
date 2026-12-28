@@ -19,7 +19,7 @@ namespace PgBolt.Generators.Analysis
                     queues.Register(start);
                 var state = AnalysisState.TryCreate(start.Compilation);
                 if (state is null)
-                    return; // PgBolt.Abstractions не подключён
+                    return; // PgBolt.Abstractions is not referenced
                 start.RegisterSymbolAction(state.AnalyzeNamedType, SymbolKind.NamedType);
                 start.RegisterOperationAction(state.AnalyzeInvocation, OperationKind.Invocation);
                 start.RegisterCompilationEndAction(state.OnCompilationEnd);

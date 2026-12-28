@@ -65,8 +65,39 @@ namespace PgBolt.Generators.Analysis
             "{0} = {1} is invalid: {2}",
             Category, DiagnosticSeverity.Error, isEnabledByDefault: true);
 
+        public static readonly DiagnosticDescriptor CallArgsNotJob = new(
+            "BOLT012", "Job arguments type is not marked with [Job]",
+            "'{0}' is passed to '{1}', but '{0}' is not marked with [Job]",
+            Category, DiagnosticSeverity.Error, isEnabledByDefault: true);
+
+        public static readonly DiagnosticDescriptor MultipleJsonContexts = new(
+            "BOLT013", "Multiple PgBolt JSON contexts declared",
+            "This assembly declares more than one [assembly: PgBoltJsonContext(...)] attribute",
+            Category, DiagnosticSeverity.Error, isEnabledByDefault: true, customTags: WellKnownDiagnosticTags.CompilationEnd);
+
+        public static readonly DiagnosticDescriptor InvalidJobAttribute = new(
+            "BOLT014", "Invalid [Job] attribute argument",
+            "[Job] argument {0} is invalid: {1}",
+            Category, DiagnosticSeverity.Error, isEnabledByDefault: true);
+
+        public static readonly DiagnosticDescriptor UnsupportedExecutor = new(
+            "BOLT015", "Unsupported job executor declaration",
+            "'{0}' implements IJob<{1}>, but job executors must be non-abstract, non-generic classes",
+            Category, DiagnosticSeverity.Error, isEnabledByDefault: true);
+
+        public static readonly DiagnosticDescriptor InvalidConfiguration = new(
+            "BOLT016", "Invalid configuration value",
+            "{0} is invalid: {1}",
+            Category, DiagnosticSeverity.Error, isEnabledByDefault: true);
+
+        public static readonly DiagnosticDescriptor MissingAddJobs = new(
+            "BOLT017", "AddPgBoltServer called without AddJobs",
+            "This assembly calls AddPgBoltServer(...) and declares job executor(s), but never calls AddJobs(...)",
+            Category, DiagnosticSeverity.Warning, isEnabledByDefault: true, customTags: WellKnownDiagnosticTags.CompilationEnd);
+
         public static readonly ImmutableArray<DiagnosticDescriptor> All = ImmutableArray.Create(
             MissingJsonType, DuplicateName, ArgsNotJob, MultipleExecutors, InvalidName, MissingJsonContext, InvalidTimeout,
-            TimeoutAboveLimit, WorkflowNotSubmitted, ConflictingQueueSetting, InvalidOptionValue);
+            TimeoutAboveLimit, WorkflowNotSubmitted, ConflictingQueueSetting, InvalidOptionValue,
+            CallArgsNotJob, MultipleJsonContexts, InvalidJobAttribute, UnsupportedExecutor, InvalidConfiguration, MissingAddJobs);
     }
 }

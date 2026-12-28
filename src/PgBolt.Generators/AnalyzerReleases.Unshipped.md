@@ -16,3 +16,9 @@ BOLT008 | PgBolt | Warning | Diagnostics
 BOLT009 | PgBolt | Warning | Diagnostics
 BOLT010 | PgBolt | Error | Diagnostics
 BOLT011 | PgBolt | Error | Diagnostics
+BOLT012 | PgBolt | Error | Diagnostics
+BOLT013 | PgBolt | Error | Diagnostics
+BOLT014 | PgBolt | Error | Diagnostics
+BOLT015 | PgBolt | Error | Diagnostics
+BOLT016 | PgBolt | Error | Diagnostics
+BOLT017 | PgBolt | Warning | Diagnostics

@@ -65,11 +65,13 @@ namespace PgBolt.Generators.Analysis
                 var roots = all.OfType<IInvocationOperation>().Where(IsWorkflowCall).ToList();
                 if (roots.Count == 0)
                     continue;
-                var candidates = all.Where(CanJoin).ToList();   // один раз на блок, а не на каждый Workflow()
+                var candidates = all.Where(CanJoin).ToList();   // once per block, not per Workflow()
                 foreach (var root in roots)
                 {
-                    if ((StoredLocals(root).Any() || IsReceiver(root)) && !Escapes(root, candidates))
+                    if ((HasStoredLocal(root) || IsReceiver(root)) && !Escapes(root, candidates))
+                    {
                         ctx.ReportDiagnostic(Diagnostic.Create(Diagnostics.WorkflowNotSubmitted, root.Syntax.GetLocation()));
+                    }
                 }
             }
         }
@@ -99,14 +101,19 @@ namespace PgBolt.Generators.Analysis
         {
             var flow = new HashSet<IOperation> { root };
             var locals = new HashSet<ILocalSymbol>(SymbolEqualityComparer.Default);
+            AddStoredLocals(root, locals);
             bool InFlow(IOperation? op) => op is not null && flow.Contains(Unwrap(op));
+
             for (var changed = true; changed;)
             {
                 changed = false;
-                foreach (var op in candidates)
+                for (var i = 0; i < candidates.Count; i++)
                 {
+                    var op = candidates[i];
                     if (flow.Contains(op))
+                    {
                         continue;
+                    }
                     var joins = op switch
                     {
                         IInvocationOperation call => InFlow(call.Instance)
@@ -116,26 +123,41 @@ namespace PgBolt.Generators.Analysis
                         IPropertyReferenceOperation property => InFlow(property.Instance) && IsFlowType(property.Type),
                         IConditionalOperation conditional => InFlow(conditional.WhenTrue) || InFlow(conditional.WhenFalse),
                         ICoalesceOperation coalesce => InFlow(coalesce.Value) || InFlow(coalesce.WhenNull),
-                        ISwitchExpressionOperation switchExpression => switchExpression.Arms.Any(arm => InFlow(arm.Value)),
+                        ISwitchExpressionOperation switchExpression => AnyArmInFlow(switchExpression, flow),
                         IConditionalAccessOperation access => InFlow(access.WhenNotNull),
                         IConditionalAccessInstanceOperation => ConditionalAccessOf(op) is { } access && InFlow(access.Operation),
                         ISimpleAssignmentOperation assignment => InFlow(assignment.Value),
                         _ => false,
                     };
-                    if (joins)
+                    if (joins && flow.Add(op))
                     {
-                        flow.Add(op);
                         changed = true;
+                        AddStoredLocals(op, locals);
                     }
-                }
-                foreach (var local in flow.ToList().SelectMany(StoredLocals))
-                {
-                    if (locals.Add(local))
-                        changed = true;
                 }
             }
 
-            return flow.Any(Leaves);
+            foreach (var op in flow)
+            {
+                if (Leaves(op))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool AnyArmInFlow(ISwitchExpressionOperation switchExpression, HashSet<IOperation> flow)
+        {
+            var arms = switchExpression.Arms;
+            for (var i = 0; i < arms.Length; i++)
+            {
+                if (flow.Contains(Unwrap(arms[i].Value)))
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         /// <summary>
@@ -144,22 +166,54 @@ namespace PgBolt.Generators.Analysis
         /// </summary>
         private static bool Leaves(IOperation op)
         {
-            if (PatternsOn(op) is { } patterns)
-                return patterns.Any(IsPositional);  // позиционный подшаблон вызывает Deconstruct со значением
-
-            return Parent(op) switch
+            switch (Parent(op))
             {
-                IInvocationOperation call when Is(call.Instance, op) => call.TargetMethod.Name == "SubmitAsync",
-                IPropertyReferenceOperation property when Is(property.Instance, op) => false,  // чтение Id и т. п.
-                IConditionalAccessOperation => false,  // получатель ?. (его использование — у IConditionalAccessInstance) или ветвь
-                IIsTypeOperation => false,
-                ISimpleAssignmentOperation assignment => !Is(assignment.Target, op) && !IsPlainLocal(assignment.Target),
-                IVariableInitializerOperation { Parent: IVariableDeclaratorOperation declarator } => declarator.Symbol.RefKind != RefKind.None,
-                IConditionalOperation or ICoalesceOperation => false,  // ветвь: само выражение в потоке
-                ISwitchExpressionArmOperation arm => !Is(arm.Value, op),
-                IExpressionStatementOperation => false,
-                _ => true,
-            };
+                case IIsPatternOperation isPattern when Is(isPattern.Value, op):
+                    return IsPositional(isPattern.Pattern);  // positional subpattern calls Deconstruct on the value
+                case ISwitchOperation statement when Is(statement.Value, op):
+                    for (var i = 0; i < statement.Cases.Length; i++)
+                    {
+                        var clauses = statement.Cases[i].Clauses;
+                        for (var j = 0; j < clauses.Length; j++)
+                        {
+                            if (clauses[j] is IPatternCaseClauseOperation clause && IsPositional(clause.Pattern))
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                    return false;
+                case ISwitchExpressionOperation expression when Is(expression.Value, op):
+                    for (var i = 0; i < expression.Arms.Length; i++)
+                    {
+                        if (IsPositional(expression.Arms[i].Pattern))
+                        {
+                            return true;
+                        }
+                    }
+                    return false;
+                case IInvocationOperation call when Is(call.Instance, op):
+                    return call.TargetMethod.Name == "SubmitAsync";
+                case IPropertyReferenceOperation property when Is(property.Instance, op):
+                    return false;  // reading Id, etc.
+                case IConditionalAccessOperation:
+                    return false;  // receiver of ?. (usage tracked via IConditionalAccessInstance) or branch
+                case IIsTypeOperation:
+                    return false;
+                case ISimpleAssignmentOperation assignment:
+                    return !Is(assignment.Target, op) && !IsPlainLocal(assignment.Target);
+                case IVariableInitializerOperation { Parent: IVariableDeclaratorOperation declarator }:
+                    return declarator.Symbol.RefKind != RefKind.None;
+                case IConditionalOperation:
+                case ICoalesceOperation:
+                    return false;  // branch: expression itself is in the flow
+                case ISwitchExpressionArmOperation arm:
+                    return !Is(arm.Value, op);
+                case IExpressionStatementOperation:
+                    return false;
+                default:
+                    return true;
+            }
         }
 
         /// <summary>
@@ -196,35 +250,101 @@ namespace PgBolt.Generators.Analysis
         /// Finds locals holding the value through a declaration initializer, assignment or top-level declaration in an is,
         /// case or switch-arm pattern. Nested subpatterns read properties instead.
         /// </summary>
-        private static IEnumerable<ILocalSymbol> StoredLocals(IOperation op)
+        private static void AddStoredLocals(IOperation op, HashSet<ILocalSymbol> locals)
         {
-            if (PatternsOn(op) is { } patterns)
-                return patterns.SelectMany(DeclaredLocals);
-            return Parent(op) switch
+            switch (Parent(op))
             {
-                IVariableInitializerOperation { Parent: IVariableDeclaratorOperation declarator } => [declarator.Symbol],
-                ISimpleAssignmentOperation { Target: ILocalReferenceOperation local } assignment when Is(assignment.Value, op) => [local.Local],
-                _ => [],
-            };
+                case IVariableInitializerOperation { Parent: IVariableDeclaratorOperation declarator }:
+                    locals.Add(declarator.Symbol);
+                    break;
+                case ISimpleAssignmentOperation { Target: ILocalReferenceOperation local } assignment when Is(assignment.Value, op):
+                    locals.Add(local.Local);
+                    break;
+                case IIsPatternOperation isPattern when Is(isPattern.Value, op):
+                    AddDeclaredLocals(isPattern.Pattern, locals);
+                    break;
+                case ISwitchOperation statement when Is(statement.Value, op):
+                    for (var i = 0; i < statement.Cases.Length; i++)
+                    {
+                        var clauses = statement.Cases[i].Clauses;
+                        for (var j = 0; j < clauses.Length; j++)
+                        {
+                            if (clauses[j] is IPatternCaseClauseOperation clause)
+                            {
+                                AddDeclaredLocals(clause.Pattern, locals);
+                            }
+                        }
+                    }
+                    break;
+                case ISwitchExpressionOperation expression when Is(expression.Value, op):
+                    for (var i = 0; i < expression.Arms.Length; i++)
+                    {
+                        AddDeclaredLocals(expression.Arms[i].Pattern, locals);
+                    }
+                    break;
+            }
         }
 
-        /// <summary>Returns a pattern tested against the value itself in an is expression, switch statement or switch expression, or null.</summary>
-        private static IEnumerable<IPatternOperation>? PatternsOn(IOperation op) => Parent(op) switch
+        private static bool HasStoredLocal(IOperation op)
         {
-            IIsPatternOperation isPattern when Is(isPattern.Value, op) => [isPattern.Pattern],
-            ISwitchOperation statement when Is(statement.Value, op) =>
-                statement.Cases.SelectMany(c => c.Clauses).OfType<IPatternCaseClauseOperation>().Select(clause => clause.Pattern),
-            ISwitchExpressionOperation expression when Is(expression.Value, op) => expression.Arms.Select(arm => arm.Pattern),
-            _ => null,
-        };
+            switch (Parent(op))
+            {
+                case IVariableInitializerOperation { Parent: IVariableDeclaratorOperation }:
+                case ISimpleAssignmentOperation { Target: ILocalReferenceOperation } assignment when Is(assignment.Value, op):
+                    return true;
+                case IIsPatternOperation isPattern when Is(isPattern.Value, op):
+                    return HasDeclaredLocal(isPattern.Pattern);
+                case ISwitchOperation statement when Is(statement.Value, op):
+                    for (var i = 0; i < statement.Cases.Length; i++)
+                    {
+                        var clauses = statement.Cases[i].Clauses;
+                        for (var j = 0; j < clauses.Length; j++)
+                        {
+                            if (clauses[j] is IPatternCaseClauseOperation clause && HasDeclaredLocal(clause.Pattern))
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                    return false;
+                case ISwitchExpressionOperation expression when Is(expression.Value, op):
+                    for (var i = 0; i < expression.Arms.Length; i++)
+                    {
+                        if (HasDeclaredLocal(expression.Arms[i].Pattern))
+                        {
+                            return true;
+                        }
+                    }
+                    return false;
+                default:
+                    return false;
+            }
+        }
 
         /// <summary>Locals bound to the value itself by a declaration pattern or either side of an and pattern.</summary>
-        private static IEnumerable<ILocalSymbol> DeclaredLocals(IPatternOperation pattern) => pattern switch
+        private static void AddDeclaredLocals(IPatternOperation pattern, HashSet<ILocalSymbol> locals)
         {
-            IDeclarationPatternOperation { DeclaredSymbol: ILocalSymbol local } => [local],
-            IRecursivePatternOperation { DeclaredSymbol: ILocalSymbol local } => [local],
-            IBinaryPatternOperation binary => DeclaredLocals(binary.LeftPattern).Concat(DeclaredLocals(binary.RightPattern)),
-            _ => [],
+            switch (pattern)
+            {
+                case IDeclarationPatternOperation { DeclaredSymbol: ILocalSymbol local }:
+                    locals.Add(local);
+                    break;
+                case IRecursivePatternOperation { DeclaredSymbol: ILocalSymbol local }:
+                    locals.Add(local);
+                    break;
+                case IBinaryPatternOperation binary:
+                    AddDeclaredLocals(binary.LeftPattern, locals);
+                    AddDeclaredLocals(binary.RightPattern, locals);
+                    break;
+            }
+        }
+
+        private static bool HasDeclaredLocal(IPatternOperation pattern) => pattern switch
+        {
+            IDeclarationPatternOperation { DeclaredSymbol: ILocalSymbol } => true,
+            IRecursivePatternOperation { DeclaredSymbol: ILocalSymbol } => true,
+            IBinaryPatternOperation binary => HasDeclaredLocal(binary.LeftPattern) || HasDeclaredLocal(binary.RightPattern),
+            _ => false,
         };
 
         private static bool IsPositional(IPatternOperation pattern) =>
@@ -243,7 +363,7 @@ namespace PgBolt.Generators.Analysis
 
         private static IOperation Unwrap(IOperation op)
         {
-            while (op is IConversionOperation { OperatorMethod: null } conversion)  // пользовательское преобразование — уход
+            while (op is IConversionOperation { OperatorMethod: null } conversion)  // user-defined conversion counts as an escape
                 op = conversion.Operand;
             return op;
         }

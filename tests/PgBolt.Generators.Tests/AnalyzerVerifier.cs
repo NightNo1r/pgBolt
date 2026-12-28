@@ -14,6 +14,7 @@ internal static class AnalyzerVerifier
     {
         state.AdditionalReferences.Add(MetadataReference.CreateFromFile(typeof(PgBolt.JobAttribute).Assembly.Location));
         state.AdditionalReferences.Add(MetadataReference.CreateFromFile(typeof(Microsoft.Extensions.Logging.ILogger).Assembly.Location));
+        state.AdditionalReferences.Add(MetadataReference.CreateFromFile(typeof(Microsoft.Extensions.DependencyInjection.IServiceCollection).Assembly.Location));
         if (server)
             state.AdditionalReferences.Add(MetadataReference.CreateFromFile(typeof(PgBolt.Server.PgBoltServerOptions).Assembly.Location));
         state.AdditionalReferences.Add(MetadataReference.CreateFromFile(typeof(PgBolt.Postgres.PgBoltOptions).Assembly.Location));
