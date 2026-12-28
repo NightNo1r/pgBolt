@@ -23,6 +23,7 @@ public sealed record JobHarnessOptions
     public ILogger? Logger { get; init; }
     public TimeSpan? Timeout { get; init; }
     public IJobArgsUpcaster? Upcaster { get; init; }
+    public IReadOnlyList<IJobArgsUpcaster>? Upcasters { get; init; }
     public JsonSerializerOptions? JsonOptions { get; init; }
 }
 
@@ -38,9 +39,15 @@ public static class InMemoryJobHarness
     {
         ArgumentNullException.ThrowIfNull(services);
         var job = services.GetRequiredService<TJob>();
-        var effectiveOptions = options?.Upcaster is null && services.GetService<IJobArgsUpcaster>() is { } upcaster
-            ? (options ?? new JobHarnessOptions()) with { Upcaster = upcaster }
-            : options;
+        var effectiveOptions = options;
+        if (options?.Upcaster is null && options?.Upcasters is null)
+        {
+            var registered = services.GetServices<IJobArgsUpcaster>().ToArray();
+            if (registered.Length > 0)
+            {
+                effectiveOptions = (options ?? new JobHarnessOptions()) with { Upcasters = registered };
+            }
+        }
 
         return ExecuteAsync(job, args, effectiveOptions, ct);
     }
@@ -63,7 +70,7 @@ public static class InMemoryJobHarness
         JobMetadata<TArgs>.TryGet(out var descriptor, out var metadataTypeInfo);
         var jobName = opts.JobName ?? descriptor?.Name ?? typeof(TArgs).Name;
         var queue = opts.Queue ?? descriptor?.Queue;
-        var effectiveArgs = ApplyUpcaster(args, jobName, opts.Upcaster, metadataTypeInfo, opts.JsonOptions);
+        var effectiveArgs = ApplyUpcasters(args, jobName, opts.Upcaster, opts.Upcasters, metadataTypeInfo, opts.JsonOptions);
 
         var context = new JobContext(
             opts.JobId ?? JobId.New(),
@@ -90,46 +97,74 @@ public static class InMemoryJobHarness
         await job.ExecuteAsync(effectiveArgs, context, timeoutCts.Token).ConfigureAwait(false);
     }
 
-    private static TArgs ApplyUpcaster<TArgs>(
+    private static TArgs ApplyUpcasters<TArgs>(
         TArgs args,
         string jobName,
-        IJobArgsUpcaster? upcaster,
+        IJobArgsUpcaster? singleUpcaster,
+        IReadOnlyList<IJobArgsUpcaster>? upcasters,
         JsonTypeInfo<TArgs>? metadataTypeInfo,
         JsonSerializerOptions? jsonOptions)
     {
-        if (upcaster is null || !upcaster.CanUpcast(jobName))
+        JsonTypeInfo<TArgs>? typeInfo = null;
+        ReadOnlyMemory<byte> payload = default;
+        var transformed = false;
+
+        if (singleUpcaster is not null && singleUpcaster.CanUpcast(jobName))
+        {
+            typeInfo = RequireTypeInfo(jobName, metadataTypeInfo, jsonOptions);
+            payload = singleUpcaster.Upcast(jobName, JsonSerializer.SerializeToUtf8Bytes(args, typeInfo));
+            transformed = true;
+        }
+
+        if (upcasters is not null)
+        {
+            for (var i = 0; i < upcasters.Count; i++)
+            {
+                var upcaster = upcasters[i];
+                if (!upcaster.CanUpcast(jobName))
+                {
+                    continue;
+                }
+
+                if (!transformed)
+                {
+                    typeInfo = RequireTypeInfo(jobName, metadataTypeInfo, jsonOptions);
+                    payload = JsonSerializer.SerializeToUtf8Bytes(args, typeInfo);
+                    transformed = true;
+                }
+
+                payload = upcaster.Upcast(jobName, payload);
+            }
+        }
+
+        if (!transformed)
         {
             return args;
         }
 
-        var typeInfo = ResolveTypeInfo(metadataTypeInfo, jsonOptions);
-        if (typeInfo is null)
-        {
-            throw new InvalidOperationException(
-                $"Applying IJobArgsUpcaster for '{jobName}' requires AOT JsonTypeInfo metadata for '{typeof(TArgs).FullName}'. " +
-                "Register [Job] metadata or supply JobHarnessOptions.JsonOptions.");
-        }
-
-        var rawUtf8 = JsonSerializer.SerializeToUtf8Bytes(args, typeInfo);
-        var upcastUtf8 = upcaster.Upcast(jobName, rawUtf8);
-        return JsonSerializer.Deserialize(upcastUtf8.Span, typeInfo)
+        return JsonSerializer.Deserialize(payload.Span, typeInfo!)
             ?? throw new InvalidOperationException($"Upcasted arguments for '{jobName}' deserialized to null.");
     }
+
+    private static JsonTypeInfo<TArgs> RequireTypeInfo<TArgs>(
+        string jobName,
+        JsonTypeInfo<TArgs>? metadataTypeInfo,
+        JsonSerializerOptions? jsonOptions) =>
+        ResolveTypeInfo(metadataTypeInfo, jsonOptions)
+        ?? throw new InvalidOperationException(
+            $"Applying IJobArgsUpcaster for '{jobName}' requires AOT JsonTypeInfo metadata for '{typeof(TArgs).FullName}'. " +
+            "Register [Job] metadata or supply JobHarnessOptions.JsonOptions.");
 
     private static JsonTypeInfo<TArgs>? ResolveTypeInfo<TArgs>(
         JsonTypeInfo<TArgs>? metadataTypeInfo,
         JsonSerializerOptions? jsonOptions)
     {
-        if (metadataTypeInfo is not null)
-        {
-            return metadataTypeInfo;
-        }
-
+        // Explicit JsonSerializerOptions take precedence over static JobMetadata<TArgs>.TypeInfo.
         if (jsonOptions is not null && jsonOptions.TryGetTypeInfo(typeof(TArgs), out var resolved))
         {
             return (JsonTypeInfo<TArgs>)resolved;
         }
 
-        return null;
+        return metadataTypeInfo;
     }
 }

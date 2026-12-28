@@ -206,6 +206,7 @@ public sealed class FakeJobClientTests
         var triggered = await client.GetAsync(scheduled.Id!.Value, ct);
         Assert.Equal(JobState.Enqueued, triggered!.State);
         Assert.Contains(triggered.Events, e => e.Kind == JobEventKind.Triggered);
+        Assert.False(await client.TriggerAsync(scheduled.Id!.Value, ct));
 
         Assert.Equal(RequeueResult.NotTerminal, await client.RequeueAsync(scheduled.Id!.Value, ct));
 
@@ -262,6 +263,7 @@ public sealed class FakeJobClientTests
 
         var q1Failed = await client.ListFailedAsync(new FailedJobFilter(Queue: "q1"), ct);
         Assert.Equal(2, q1Failed.Count);
+        Assert.True(q1Failed[0].Id.CompareTo(q1Failed[1].Id) > 0);
 
         var typedFailed = await client.ListFailedAsync(new FailedJobFilter(Type: "process-item"), ct);
         Assert.Single(typedFailed);
@@ -270,6 +272,9 @@ public sealed class FakeJobClientTests
         var paged = await client.ListFailedAsync(new FailedJobFilter(Queue: "q1", Limit: 1, After: q1Failed[0].Id), ct);
         Assert.Single(paged);
         Assert.Equal(q1Failed[1].Id, paged[0].Id);
+
+        var afterOldest = await client.ListFailedAsync(new FailedJobFilter(Queue: "q1", Limit: 10, After: q1Failed[1].Id), ct);
+        Assert.Empty(afterOldest);
 
         var timeWindow = await client.ListFailedAsync(
             new FailedJobFilter(FromUtc: BaseTime.AddSeconds(3), ToUtc: BaseTime.AddSeconds(3)), ct);
@@ -347,5 +352,195 @@ public sealed class FakeJobClientTests
                 uniqueKeySelector: _ => "pgbolt:bad",
                 ct: ct));
         Assert.Empty(client.Jobs);
+    }
+
+    [Fact]
+    public async Task EnqueueTyped_WithExplicitJsonOptions_OverridesStaticJobMetadataTypeInfo()
+    {
+        var customOptions = new JsonSerializerOptions
+        {
+            PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
+            TypeInfoResolver = SnakeCaseTestJsonContext.Default,
+        };
+        var client = new FakeJobClient(jsonOptions: customOptions);
+        var ct = TestContext.Current.CancellationToken;
+
+        var res = await client.EnqueueAsync(new SendEmailArgs("snake@example.com", "Subject"), ct: ct);
+        var info = await client.GetAsync(res.Id!.Value, ct);
+
+        Assert.NotNull(info);
+        Assert.True(info.Args.TryGetProperty("to", out var toProp));
+        Assert.Equal("snake@example.com", toProp.GetString());
+        Assert.False(info.Args.TryGetProperty("To", out _));
+    }
+
+    [Fact]
+    public async Task EnqueueMany_RejectsCooldownAndReplaceConflictPolicy()
+    {
+        var client = new FakeJobClient();
+        var ct = TestContext.Current.CancellationToken;
+
+        await Assert.ThrowsAsync<ArgumentException>(async () =>
+            await client.EnqueueManyAsync(
+                [new ProcessItemArgs(1, "a")],
+                new EnqueueOptions { UniqueCooldown = TimeSpan.FromSeconds(10) },
+                ct: ct));
+
+        await Assert.ThrowsAsync<ArgumentException>(async () =>
+            await client.EnqueueManyAsync(
+                [new ProcessItemArgs(1, "a")],
+                new EnqueueOptions { UniqueConflict = UniqueConflictPolicy.Replace },
+                ct: ct));
+    }
+
+    [Fact]
+    public async Task GetAndListMethods_PopulateHeadersAndCancelReason()
+    {
+        var client = new FakeJobClient();
+        var ct = TestContext.Current.CancellationToken;
+        var headers = new Dictionary<string, string> { ["tenant"] = "acme" };
+
+        var enqueued = await client.EnqueueAsync(
+            new SendEmailArgs("h@example.com", "Headers"),
+            new EnqueueOptions { Headers = headers },
+            ct);
+        Assert.Equal(CancelResult.Cancelled, await client.CancelAsync(enqueued.Id!.Value, "user-cancel", ct));
+
+        var cancelled = await client.GetAsync(enqueued.Id!.Value, ct);
+        Assert.NotNull(cancelled);
+        Assert.Equal("acme", cancelled.Headers!["tenant"]);
+        Assert.Equal("user-cancel", cancelled.CancelReason);
+
+        var failed = await client.EnqueueAsync(
+            new SendEmailArgs("f@example.com", "Fail"),
+            new EnqueueOptions { Headers = new Dictionary<string, string> { ["k"] = "v" } },
+            ct);
+        Assert.True(client.MarkFailed(failed.Id!.Value, "boom"));
+        var failedInfo = Assert.Single(await client.ListFailedAsync(ct: ct));
+        Assert.Equal("v", failedInfo.Headers!["k"]);
+
+        IJobStep member = null!;
+        var wf = client.Workflow();
+        var batch = wf.StartBatch(b =>
+            member = b.Enqueue(new ProcessItemArgs(1, "b"), new StepOptions { Headers = new Dictionary<string, string> { ["batch-h"] = "1" } }));
+        await wf.SubmitAsync(ct);
+        Assert.Equal(CancelResult.Cancelled, await client.CancelAsync(member.Id, "member-cancel", ct));
+
+        var batchJob = Assert.Single(await client.ListBatchJobsAsync(batch.Id, ct: ct));
+        Assert.Equal("1", batchJob.Headers!["batch-h"]);
+        Assert.Equal("member-cancel", batchJob.CancelReason);
+    }
+
+    [Fact]
+    public async Task EnqueueFilters_ExecuteOnEnqueueEnqueueManyAndAddToBatch()
+    {
+        var log = new List<string>();
+        var client = new FakeJobClient(enqueueFilters:
+        [
+            new HeaderFilter("f1", "v1", log),
+            new HeaderFilter("f2", "v2", log),
+        ]);
+        var ct = TestContext.Current.CancellationToken;
+
+        var single = await client.EnqueueAsync(new SendEmailArgs("a@b.com", "1"), ct: ct);
+        var singleInfo = await client.GetAsync(single.Id!.Value, ct);
+        Assert.Equal("v1", singleInfo!.Headers!["f1"]);
+        Assert.Equal("v2", singleInfo.Headers!["f2"]);
+        Assert.Equal(["f1:enter", "f2:enter", "f2:exit", "f1:exit"], log);
+
+        log.Clear();
+        var dynamicJson = JsonSerializer.SerializeToElement(new PlainArgs("d"), TestJsonContext.Default.PlainArgs);
+        var dynamicRes = await client.EnqueueAsync("plain-dyn", dynamicJson, ct: ct);
+        var dynamicInfo = await client.GetAsync(dynamicRes.Id!.Value, ct);
+        Assert.Equal("v1", dynamicInfo!.Headers!["f1"]);
+        Assert.Equal("v2", dynamicInfo.Headers!["f2"]);
+
+        var many = await client.EnqueueManyAsync([new ProcessItemArgs(1, "x"), new ProcessItemArgs(2, "y")], ct: ct);
+        Assert.All(many, r => Assert.True(r.Created));
+        foreach (var r in many)
+        {
+            var mi = await client.GetAsync(r.Id!.Value, ct);
+            Assert.Equal("v1", mi!.Headers!["f1"]);
+            Assert.Equal("v2", mi.Headers!["f2"]);
+        }
+
+        var wf = client.Workflow();
+        var batch = wf.StartBatch(b => b.Enqueue(new ProcessItemArgs(3, "z")));
+        await wf.SubmitAsync(ct);
+
+        var added = await client.AddToBatchAsync(batch.Id, new ProcessItemArgs(4, "w"), ct: ct);
+        var addedInfo = await client.GetAsync(added.Id!.Value, ct);
+        Assert.Equal("v1", addedInfo!.Headers!["f1"]);
+        Assert.Equal("v2", addedInfo.Headers!["f2"]);
+    }
+
+    [Fact]
+    public async Task UniqueKey_ReplaceWithDifferentJobType_KeepsExistingJobUnchanged()
+    {
+        var client = new FakeJobClient(new FakeTimeProvider(BaseTime));
+        var ct = TestContext.Current.CancellationToken;
+
+        var first = await client.EnqueueAsync(
+            new SendEmailArgs("first@example.com", "Subject"),
+            new EnqueueOptions { UniqueKey = "k-type", Priority = 2, Queue = "emails" },
+            ct);
+        Assert.True(first.Created);
+
+        var differentType = await client.EnqueueAsync(
+            new ProcessItemArgs(42, "other"),
+            new EnqueueOptions { UniqueKey = "k-type", UniqueConflict = UniqueConflictPolicy.Replace, Priority = 9, Queue = "other" },
+            ct);
+
+        Assert.False(differentType.Created);
+        Assert.Equal(first.Id, differentType.Id);
+
+        var record = Assert.Single(client.Jobs);
+        Assert.Equal("send-email", record.Name);
+        Assert.Equal("emails", record.Queue);
+        Assert.Equal((short)2, record.Priority);
+        Assert.Equal("first@example.com", record.Args.GetProperty("To").GetString());
+        Assert.Equal("first@example.com", Assert.Single(client.GetEnqueued<SendEmailArgs>()).To);
+        Assert.Empty(client.GetEnqueued<ProcessItemArgs>());
+    }
+
+    [Fact]
+    public async Task ListFailed_OrdersByJobIdDescendingAndPaginatesDownward()
+    {
+        var client = new FakeJobClient(new FakeTimeProvider(BaseTime));
+        var ct = TestContext.Current.CancellationToken;
+
+        var ids = new List<JobId>();
+        for (var i = 0; i < 3; i++)
+        {
+            var enqueued = await client.EnqueueAsync(new ProcessItemArgs(i, $"p{i}"), ct: ct);
+            Assert.True(client.MarkFailed(enqueued.Id!.Value, $"err{i}"));
+            ids.Add(enqueued.Id!.Value);
+        }
+
+        var expectedDesc = ids.OrderDescending().ToArray();
+
+        var all = await client.ListFailedAsync(new FailedJobFilter(Limit: 10), ct);
+        Assert.Equal(expectedDesc, all.Select(static j => j.Id).ToArray());
+
+        var page1 = await client.ListFailedAsync(new FailedJobFilter(Limit: 2), ct);
+        Assert.Equal(expectedDesc[..2], page1.Select(static j => j.Id).ToArray());
+
+        var page2 = await client.ListFailedAsync(new FailedJobFilter(Limit: 2, After: page1[^1].Id), ct);
+        Assert.Equal(expectedDesc[2..], page2.Select(static j => j.Id).ToArray());
+
+        var page3 = await client.ListFailedAsync(new FailedJobFilter(Limit: 2, After: page2[^1].Id), ct);
+        Assert.Empty(page3);
+    }
+
+    private sealed class HeaderFilter(string key, string value, List<string> log) : IEnqueueFilter
+    {
+        public async ValueTask<EnqueueResult> InvokeAsync(JobEnqueuingContext context, JobEnqueueDelegate next)
+        {
+            log.Add($"{key}:enter");
+            context.Headers[key] = value;
+            var result = await next();
+            log.Add($"{key}:exit");
+            return result;
+        }
     }
 }

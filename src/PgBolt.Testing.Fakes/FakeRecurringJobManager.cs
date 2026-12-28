@@ -290,25 +290,32 @@ public sealed class FakeRecurringJobManager : IRecurringJobManager
 
     private (string JobName, JsonElement JsonArgs) DescribeAndSerialize<TArgs>(TArgs args)
     {
-        if (JobMetadata<TArgs>.TryGet(out var descriptor, out var typeInfo))
-        {
-            var jsonArgs = typeInfo is not null
-                ? JsonSerializer.SerializeToElement(args, typeInfo)
-                : args is JsonElement el ? el.Clone() : FakeJobClient.EmptyJsonObject;
-            return (descriptor.Name, jsonArgs);
-        }
+        var hasMetadata = JobMetadata<TArgs>.TryGet(out var descriptor, out var metadataTypeInfo);
+        var jobName = hasMetadata ? descriptor!.Name : typeof(TArgs).Name;
 
-        if (_jsonOptions is not null && _jsonOptions.TryGetTypeInfo(typeof(TArgs), out var resolved))
+        // Explicit JsonSerializerOptions take precedence over static JobMetadata<TArgs>.TypeInfo.
+        var typeInfo = ResolveTypeInfo(metadataTypeInfo);
+        if (typeInfo is not null)
         {
-            return (typeof(TArgs).Name, JsonSerializer.SerializeToElement(args, (JsonTypeInfo<TArgs>)resolved));
+            return (jobName, JsonSerializer.SerializeToElement(args, typeInfo));
         }
 
         if (args is JsonElement element && element.ValueKind != JsonValueKind.Undefined)
         {
-            return (typeof(TArgs).Name, element.Clone());
+            return (jobName, element.Clone());
         }
 
-        return (typeof(TArgs).Name, FakeJobClient.EmptyJsonObject);
+        return (jobName, FakeJobClient.EmptyJsonObject);
+    }
+
+    private JsonTypeInfo<TArgs>? ResolveTypeInfo<TArgs>(JsonTypeInfo<TArgs>? metadataTypeInfo)
+    {
+        if (_jsonOptions is not null && _jsonOptions.TryGetTypeInfo(typeof(TArgs), out var resolved))
+        {
+            return (JsonTypeInfo<TArgs>)resolved;
+        }
+
+        return metadataTypeInfo;
     }
 
     private sealed class RecurringEntry(

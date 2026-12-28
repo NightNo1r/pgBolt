@@ -19,6 +19,10 @@ public sealed record PlainArgs(string Payload);
 [JsonSerializable(typeof(PlainArgs))]
 public sealed partial class TestJsonContext : JsonSerializerContext;
 
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower)]
+[JsonSerializable(typeof(SendEmailArgs))]
+public sealed partial class SnakeCaseTestJsonContext : JsonSerializerContext;
+
 internal static class TestJobMetadataInit
 {
     [ModuleInitializer]

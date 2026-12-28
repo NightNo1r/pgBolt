@@ -15,6 +15,7 @@ public sealed class FakeJobClient : IJobClient
     private readonly Lock _gate = new();
     private readonly TimeProvider _time;
     private readonly JsonSerializerOptions? _jsonOptions;
+    private readonly IReadOnlyList<IEnqueueFilter> _filters;
 
     private readonly Dictionary<JobId, JobEntry> _jobs = [];
     private readonly List<JobId> _jobOrder = [];
@@ -23,10 +24,14 @@ public sealed class FakeJobClient : IJobClient
     private readonly Dictionary<string, JobId> _activeUniqueKeys = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DateTimeOffset> _uniqueCooldowns = new(StringComparer.Ordinal);
 
-    public FakeJobClient(TimeProvider? time = null, JsonSerializerOptions? jsonOptions = null)
+    public FakeJobClient(
+        TimeProvider? time = null,
+        JsonSerializerOptions? jsonOptions = null,
+        IEnumerable<IEnqueueFilter>? enqueueFilters = null)
     {
         _time = time ?? TimeProvider.System;
         _jsonOptions = jsonOptions;
+        _filters = enqueueFilters is null ? [] : enqueueFilters.ToArray();
     }
 
     /// <summary>Snapshots of all recorded jobs in insertion order.</summary>
@@ -108,8 +113,7 @@ public sealed class FakeJobClient : IJobClient
         ct.ThrowIfCancellationRequested();
         var (name, queue, maxAttempts, priority, defaultDelays, jsonArgs) = DescribeAndSerialize(args);
         var resolved = ResolveOptions(queue, maxAttempts, priority, defaultDelays, options, nameof(options));
-        var result = EnqueueCore(name, jsonArgs, args, resolved, options?.UniqueKey, batch: null);
-        return ValueTask.FromResult(result);
+        return EnqueueSingleAsync(name, jsonArgs, args, defaultDelays, resolved, options, ct);
     }
 
     public ValueTask<IReadOnlyList<EnqueueResult>> EnqueueManyAsync<TArgs>(
@@ -121,20 +125,30 @@ public sealed class FakeJobClient : IJobClient
         ArgumentNullException.ThrowIfNull(args);
         ct.ThrowIfCancellationRequested();
 
-        if (args.Count == 0)
-        {
-            return ValueTask.FromResult<IReadOnlyList<EnqueueResult>>([]);
-        }
-
-        // Validate options up front; EnqueueOptions.UniqueKey is rejected in favor of uniqueKeySelector.
+        // Validate options up front; reject unsupported batch-level uniqueness options before checking args.Count.
         ValidateOptions(options, nameof(options));
         if (options?.UniqueKey is not null)
         {
             throw new ArgumentException("EnqueueManyAsync does not support EnqueueOptions.UniqueKey; use uniqueKeySelector instead.", nameof(options));
         }
 
+        if (options?.UniqueCooldown is { } cd && cd > TimeSpan.Zero)
+        {
+            throw new ArgumentException("EnqueueOptions.UniqueCooldown is not supported in EnqueueManyAsync; use EnqueueAsync.", nameof(options));
+        }
+
+        if (options?.UniqueConflict == UniqueConflictPolicy.Replace)
+        {
+            throw new ArgumentException("EnqueueOptions.UniqueConflict.Replace is not supported in EnqueueManyAsync; use EnqueueAsync.", nameof(options));
+        }
+
+        if (args.Count == 0)
+        {
+            return ValueTask.FromResult<IReadOnlyList<EnqueueResult>>([]);
+        }
+
         // Prepare payloads and invoke user selector before taking the lock so exceptions leave state untouched.
-        var prepared = new (string Name, JsonElement JsonArgs, TArgs Item, ResolvedEnqueue Resolved, string? UniqueKey)[args.Count];
+        var prepared = new (string Name, JsonElement JsonArgs, TArgs Item, IReadOnlyList<TimeSpan>? DefaultDelays, ResolvedEnqueue Resolved, string? UniqueKey)[args.Count];
         for (var i = 0; i < args.Count; i++)
         {
             ct.ThrowIfCancellationRequested();
@@ -143,20 +157,25 @@ public sealed class FakeJobClient : IJobClient
             var resolved = ResolveOptions(queue, maxAttempts, priority, defaultDelays, options, nameof(options));
             var uniqueKey = uniqueKeySelector?.Invoke(item);
             ValidateUniqueKey(uniqueKey, nameof(uniqueKeySelector));
-            prepared[i] = (name, jsonArgs, item, resolved, uniqueKey);
+            prepared[i] = (name, jsonArgs, item, defaultDelays, resolved, uniqueKey);
         }
 
-        var results = new EnqueueResult[args.Count];
-        lock (_gate)
+        if (_filters.Count == 0)
         {
-            for (var i = 0; i < prepared.Length; i++)
+            var results = new EnqueueResult[args.Count];
+            lock (_gate)
             {
-                var p = prepared[i];
-                results[i] = EnqueueCoreUnlocked(p.Name, p.JsonArgs, p.Item, p.Resolved, p.UniqueKey, batch: null);
+                for (var i = 0; i < prepared.Length; i++)
+                {
+                    var p = prepared[i];
+                    results[i] = EnqueueCoreUnlocked(p.Name, p.JsonArgs, p.Item, p.Resolved, p.UniqueKey, batch: null);
+                }
             }
+
+            return ValueTask.FromResult<IReadOnlyList<EnqueueResult>>(results);
         }
 
-        return ValueTask.FromResult<IReadOnlyList<EnqueueResult>>(results);
+        return EnqueueManyFilteredAsync(prepared, options, ct);
     }
 
     public ValueTask<EnqueueResult> EnqueueAsync(
@@ -170,8 +189,7 @@ public sealed class FakeJobClient : IJobClient
 
         var resolved = ResolveOptions(DefaultQueue, DefaultMaxAttempts, defaultPriority: 0, defaultDelays: null, options, nameof(options));
         var clonedArgs = CloneElement(args);
-        var result = EnqueueCore(jobName, clonedArgs, typedArgs: null, resolved, options?.UniqueKey, batch: null);
-        return ValueTask.FromResult(result);
+        return EnqueueSingleAsync(jobName, clonedArgs, typedArgs: null, defaultDelays: null, resolved, options, ct);
     }
 
     public ValueTask<CancelResult> CancelAsync(JobId id, string? reason = null, CancellationToken ct = default)
@@ -212,7 +230,7 @@ public sealed class FakeJobClient : IJobClient
                 return ValueTask.FromResult(false);
             }
 
-            if (job.State is not (JobState.Scheduled or JobState.Enqueued))
+            if (job.State != JobState.Scheduled)
             {
                 return ValueTask.FromResult(false);
             }
@@ -377,19 +395,30 @@ public sealed class FakeJobClient : IJobClient
         CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
+        if (options?.UniqueKey is not null)
+        {
+            throw new ArgumentException("EnqueueOptions.UniqueKey is not allowed for batch members: a conflict would change the batch total.", nameof(options));
+        }
+
         var (name, queue, maxAttempts, priority, defaultDelays, jsonArgs) = DescribeAndSerialize(args);
         var resolved = ResolveOptions(queue, maxAttempts, priority, defaultDelays, options, nameof(options));
 
-        lock (_gate)
+        if (_filters.Count == 0)
         {
-            if (!_batches.TryGetValue(batchId, out var batch))
+            return ValueTask.FromResult(AddToBatchCore(batchId, name, jsonArgs, args, resolved));
+        }
+
+        var context = CreateFilterContext(name, resolved, options, uniqueKey: null, ct);
+        return RunFilterChainAsync(0, context, () =>
+        {
+            if (context.UniqueKey is not null)
             {
-                throw new ParentNotFoundException(batchId.Value);
+                throw new ArgumentException("EnqueueOptions.UniqueKey is not allowed for batch members: a conflict would change the batch total.", nameof(options));
             }
 
-            var result = EnqueueCoreUnlocked(name, jsonArgs, args, resolved, options?.UniqueKey, batch);
-            return ValueTask.FromResult(result);
-        }
+            var updated = ResolveFromFilterContext(context, defaultDelays, options);
+            return ValueTask.FromResult(AddToBatchCore(batchId, name, jsonArgs, args, updated));
+        });
     }
 
     /// <summary>Transitions a non-terminal job to <see cref="JobState.Processing"/> for cancellation/replace tests.</summary>
@@ -619,16 +648,136 @@ public sealed class FakeJobClient : IJobClient
     internal (string Name, string Queue, int MaxAttempts, short Priority, IReadOnlyList<TimeSpan>? DefaultDelays, JsonElement JsonArgs)
         DescribeAndSerialize<TArgs>(TArgs args)
     {
-        if (JobMetadata<TArgs>.TryGet(out var descriptor, out var typeInfo))
+        var typeInfo = ResolveTypeInfo<TArgs>();
+        var jsonArgs = SerializeWithTypeInfo(args, typeInfo);
+        if (JobMetadata<TArgs>.TryGet(out var descriptor, out _))
         {
-            var defaultDelays = ToTimeSpanList(descriptor.RetryDelaysSeconds);
-            var jsonArgs = SerializeWithTypeInfo(args, typeInfo);
-            return (descriptor.Name, descriptor.Queue, descriptor.MaxAttempts, descriptor.Priority, defaultDelays, jsonArgs);
+            return (descriptor.Name, descriptor.Queue, descriptor.MaxAttempts, descriptor.Priority, ToTimeSpanList(descriptor.RetryDelaysSeconds), jsonArgs);
         }
 
-        var fallbackTypeInfo = ResolveTypeInfo<TArgs>();
-        var fallbackArgs = SerializeWithTypeInfo(args, fallbackTypeInfo);
-        return (typeof(TArgs).Name, DefaultQueue, DefaultMaxAttempts, 0, null, fallbackArgs);
+        return (typeof(TArgs).Name, DefaultQueue, DefaultMaxAttempts, 0, null, jsonArgs);
+    }
+
+    private ValueTask<EnqueueResult> EnqueueSingleAsync(
+        string name,
+        JsonElement jsonArgs,
+        object? typedArgs,
+        IReadOnlyList<TimeSpan>? defaultDelays,
+        ResolvedEnqueue resolved,
+        EnqueueOptions? options,
+        CancellationToken ct)
+    {
+        if (_filters.Count == 0)
+        {
+            return ValueTask.FromResult(EnqueueCore(name, jsonArgs, typedArgs, resolved, options?.UniqueKey, batch: null));
+        }
+
+        var context = CreateFilterContext(name, resolved, options, options?.UniqueKey, ct);
+        return RunFilterChainAsync(0, context, () =>
+        {
+            var updated = ResolveFromFilterContext(context, defaultDelays, options);
+            return ValueTask.FromResult(EnqueueCore(name, jsonArgs, typedArgs, updated, context.UniqueKey, batch: null));
+        });
+    }
+
+    private async ValueTask<IReadOnlyList<EnqueueResult>> EnqueueManyFilteredAsync<TArgs>(
+        (string Name, JsonElement JsonArgs, TArgs Item, IReadOnlyList<TimeSpan>? DefaultDelays, ResolvedEnqueue Resolved, string? UniqueKey)[] prepared,
+        EnqueueOptions? options,
+        CancellationToken ct)
+    {
+        var results = new EnqueueResult[prepared.Length];
+        for (var i = 0; i < prepared.Length; i++)
+        {
+            var p = prepared[i];
+            var context = CreateFilterContext(p.Name, p.Resolved, options, p.UniqueKey, ct);
+            results[i] = await RunFilterChainAsync(0, context, () =>
+            {
+                var updated = ResolveFromFilterContext(context, p.DefaultDelays, options);
+                return ValueTask.FromResult(EnqueueCore(p.Name, p.JsonArgs, p.Item, updated, context.UniqueKey, batch: null));
+            }).ConfigureAwait(false);
+        }
+
+        return results;
+    }
+
+    private EnqueueResult AddToBatchCore(
+        BatchId batchId,
+        string name,
+        JsonElement jsonArgs,
+        object? typedArgs,
+        ResolvedEnqueue resolved)
+    {
+        lock (_gate)
+        {
+            if (!_batches.TryGetValue(batchId, out var batch))
+            {
+                throw new ParentNotFoundException(batchId.Value);
+            }
+
+            if (batch.CancellationRequested)
+            {
+                throw new InvalidOperationException($"Cannot add jobs to batch '{batchId}' because cancellation has been requested.");
+            }
+
+            if (IsBatchTerminal(batch.State))
+            {
+                throw new InvalidOperationException($"Cannot add jobs to batch '{batchId}' in state {batch.State}.");
+            }
+
+            return EnqueueCoreUnlocked(name, jsonArgs, typedArgs, resolved, uniqueKey: null, batch);
+        }
+    }
+
+    private ValueTask<EnqueueResult> RunFilterChainAsync(int index, JobEnqueuingContext context, JobEnqueueDelegate terminal)
+    {
+        if (index >= _filters.Count)
+        {
+            return terminal();
+        }
+
+        var filter = _filters[index];
+        return filter.InvokeAsync(context, () => RunFilterChainAsync(index + 1, context, terminal));
+    }
+
+    private static JobEnqueuingContext CreateFilterContext(
+        string name,
+        ResolvedEnqueue resolved,
+        EnqueueOptions? options,
+        string? uniqueKey,
+        CancellationToken ct) =>
+        new(
+            name,
+            resolved.Queue,
+            resolved.Priority,
+            options?.RunAt,
+            options?.Delay,
+            uniqueKey,
+            resolved.MaxAttempts,
+            options?.RetryDelays ?? resolved.RetryDelays,
+            options?.Headers,
+            ct);
+
+    private static ResolvedEnqueue ResolveFromFilterContext(
+        JobEnqueuingContext context,
+        IReadOnlyList<TimeSpan>? defaultDelays,
+        EnqueueOptions? originalOptions)
+    {
+        var updatedOptions = new EnqueueOptions
+        {
+            Queue = context.Queue,
+            Priority = context.Priority,
+            RunAt = context.RunAt,
+            Delay = context.Delay,
+            UniqueKey = context.UniqueKey,
+            MaxAttempts = context.MaxAttempts,
+            RetryDelays = context.RetryDelays,
+            Transaction = originalOptions?.Transaction,
+            Headers = context.HasHeaders ? (IReadOnlyDictionary<string, string>)context.Headers : null,
+            UniqueConflict = originalOptions?.UniqueConflict ?? UniqueConflictPolicy.Skip,
+            UniqueCooldown = originalOptions?.UniqueCooldown,
+        };
+
+        return ResolveOptions(DefaultQueue, DefaultMaxAttempts, defaultPriority: 0, defaultDelays, updatedOptions, "options");
     }
 
     private EnqueueResult EnqueueCore(
@@ -668,9 +817,11 @@ public sealed class FakeJobClient : IJobClient
 
             if (_activeUniqueKeys.TryGetValue(uniqueKey, out var existingId) && _jobs.TryGetValue(existingId, out var existing))
             {
-                if (resolved.UniqueConflict == UniqueConflictPolicy.Replace && existing.State is JobState.Scheduled or JobState.Enqueued)
+                // Match PgBoltStore.ReplaceUniqueTemplate: replace only when the existing job is unclaimed and has the same job type.
+                if (resolved.UniqueConflict == UniqueConflictPolicy.Replace
+                    && existing.State is JobState.Scheduled or JobState.Enqueued
+                    && string.Equals(existing.Name, name, StringComparison.Ordinal))
                 {
-                    existing.Name = name;
                     existing.Queue = resolved.Queue;
                     existing.Priority = resolved.Priority;
                     existing.MaxAttempts = resolved.MaxAttempts;
@@ -719,11 +870,6 @@ public sealed class FakeJobClient : IJobClient
         if (batch is not null)
         {
             batch.Total++;
-            if (IsBatchTerminal(batch.State))
-            {
-                ReopenBatchChainUnlocked(batch);
-            }
-
             RecomputeBatchChainUnlocked(batch, now);
         }
 
@@ -798,7 +944,7 @@ public sealed class FakeJobClient : IJobClient
                 continue;
             }
 
-            if (filter.After is { } after && job.Id.CompareTo(after) <= 0)
+            if (filter.After is { } after && job.Id.CompareTo(after) >= 0)
             {
                 continue;
             }
@@ -806,7 +952,8 @@ public sealed class FakeJobClient : IJobClient
             matched.Add(job);
         }
 
-        matched.Sort(static (left, right) => left.Id.CompareTo(right.Id));
+        // Match PgBoltStore.ListFailedAsync: ORDER BY j.id DESC with job_id < @after_id cursor.
+        matched.Sort(static (left, right) => right.Id.CompareTo(left.Id));
         if (matched.Count > take)
         {
             matched.RemoveRange(take, matched.Count - take);
@@ -875,77 +1022,78 @@ public sealed class FakeJobClient : IJobClient
 
     private void ResolveContinuationsForJobUnlocked(JobEntry parent, DateTimeOffset now)
     {
-        foreach (var child in _jobs.Values)
+        if (TryToOutcome(parent.State) is { } outcome)
         {
-            if (child.ParentId != parent.Id || child.State != JobState.Awaiting || child.Continuation is not { } condition)
-            {
-                continue;
-            }
-
-            if (ShouldTrigger(condition, parent.State))
-            {
-                ActivateJobUnlocked(child, now);
-            }
-            else if (condition == ContinuationCondition.OnSuccess && parent.State == JobState.Cancelled)
-            {
-                CancelJobUnlocked(child, "Parent job was cancelled.", now);
-            }
-        }
-
-        foreach (var childBatch in _batches.Values)
-        {
-            if (childBatch.ParentId != parent.Id || childBatch.State != BatchState.Awaiting || childBatch.Condition is not { } condition)
-            {
-                continue;
-            }
-
-            if (ShouldTrigger(condition, parent.State))
-            {
-                ActivateBatchUnlocked(childBatch, now);
-            }
-            else if (condition == ContinuationCondition.OnSuccess && parent.State == JobState.Cancelled)
-            {
-                CancelBatchUnlocked(childBatch, "Parent job was cancelled.", now);
-            }
+            ResolveContinuationsUnlocked(parent.Id, parentBatchId: null, outcome, GetCancelReason("job", outcome), now);
         }
     }
 
     private void ResolveContinuationsForBatchUnlocked(BatchEntry parentBatch, DateTimeOffset now)
     {
+        if (TryToOutcome(parentBatch.State) is { } outcome)
+        {
+            ResolveContinuationsUnlocked(parentJobId: null, parentBatch.Id, outcome, GetCancelReason("batch", outcome), now);
+        }
+    }
+
+    private void ResolveContinuationsUnlocked(
+        JobId? parentJobId,
+        BatchId? parentBatchId,
+        TerminalOutcome outcome,
+        string? cancelReason,
+        DateTimeOffset now)
+    {
         foreach (var child in _jobs.Values)
         {
-            if (child.ParentBatchId != parentBatch.Id || child.State != JobState.Awaiting || child.Continuation is not { } condition)
+            if (child.State != JobState.Awaiting
+                || child.Continuation is not { } condition
+                || !MatchesParent(child.ParentId, child.ParentBatchId, parentJobId, parentBatchId))
             {
                 continue;
             }
 
-            if (ShouldTrigger(condition, parentBatch.State))
+            if (ShouldTrigger(condition, outcome))
             {
                 ActivateJobUnlocked(child, now);
             }
-            else if (condition == ContinuationCondition.OnSuccess && parentBatch.State == BatchState.Cancelled)
+            else if (cancelReason is not null)
             {
-                CancelJobUnlocked(child, "Parent batch was cancelled.", now);
+                CancelJobUnlocked(child, cancelReason, now);
             }
         }
 
         foreach (var childBatch in _batches.Values)
         {
-            if (childBatch.ParentBatchId != parentBatch.Id || childBatch.State != BatchState.Awaiting || childBatch.Condition is not { } condition)
+            if (childBatch.State != BatchState.Awaiting
+                || childBatch.Condition is not { } condition
+                || !MatchesParent(childBatch.ParentId, childBatch.ParentBatchId, parentJobId, parentBatchId))
             {
                 continue;
             }
 
-            if (ShouldTrigger(condition, parentBatch.State))
+            if (ShouldTrigger(condition, outcome))
             {
                 ActivateBatchUnlocked(childBatch, now);
             }
-            else if (condition == ContinuationCondition.OnSuccess && parentBatch.State == BatchState.Cancelled)
+            else if (cancelReason is not null)
             {
-                CancelBatchUnlocked(childBatch, "Parent batch was cancelled.", now);
+                CancelBatchUnlocked(childBatch, cancelReason, now);
             }
         }
     }
+
+    private static bool MatchesParent(JobId? childParentId, BatchId? childParentBatchId, JobId? parentJobId, BatchId? parentBatchId) =>
+        parentJobId is not null ? childParentId == parentJobId : childParentBatchId == parentBatchId;
+
+    // Matches PgBoltStore.Resolver.cs: Succeeded cancels OnFailed/OnCancelled; Cancelled cancels OnSuccess/OnFailed;
+    // Failed leaves OnSuccess/OnCancelled Awaiting so requeuing the failed parent can still activate them.
+    private static string? GetCancelReason(string parentKind, TerminalOutcome outcome) =>
+        outcome switch
+        {
+            TerminalOutcome.Succeeded => $"Parent {parentKind} succeeded.",
+            TerminalOutcome.Cancelled => $"Parent {parentKind} was cancelled.",
+            _ => null,
+        };
 
     private void ActivateJobUnlocked(JobEntry job, DateTimeOffset now)
     {
@@ -1121,14 +1269,15 @@ public sealed class FakeJobClient : IJobClient
 
     private JsonTypeInfo<TArgs>? ResolveTypeInfo<TArgs>()
     {
-        if (JobMetadata<TArgs>.TryGet(out _, out var metadataTypeInfo) && metadataTypeInfo is not null)
-        {
-            return metadataTypeInfo;
-        }
-
+        // Explicit JsonSerializerOptions take precedence over static JobMetadata<TArgs>.TypeInfo.
         if (_jsonOptions is not null && _jsonOptions.TryGetTypeInfo(typeof(TArgs), out var resolved))
         {
             return (JsonTypeInfo<TArgs>)resolved;
+        }
+
+        if (JobMetadata<TArgs>.TryGet(out _, out var metadataTypeInfo) && metadataTypeInfo is not null)
+        {
+            return metadataTypeInfo;
         }
 
         return null;
@@ -1158,25 +1307,40 @@ public sealed class FakeJobClient : IJobClient
     private static bool IsBatchTerminal(BatchState state) =>
         state is BatchState.Succeeded or BatchState.Failed or BatchState.Cancelled;
 
-    private static bool ShouldTrigger(ContinuationCondition condition, JobState parentState) =>
+    private static TerminalOutcome? TryToOutcome(JobState state) =>
+        state switch
+        {
+            JobState.Succeeded => TerminalOutcome.Succeeded,
+            JobState.Failed => TerminalOutcome.Failed,
+            JobState.Cancelled => TerminalOutcome.Cancelled,
+            _ => null,
+        };
+
+    private static TerminalOutcome? TryToOutcome(BatchState state) =>
+        state switch
+        {
+            BatchState.Succeeded => TerminalOutcome.Succeeded,
+            BatchState.Failed => TerminalOutcome.Failed,
+            BatchState.Cancelled => TerminalOutcome.Cancelled,
+            _ => null,
+        };
+
+    private static bool ShouldTrigger(ContinuationCondition condition, TerminalOutcome outcome) =>
         condition switch
         {
-            ContinuationCondition.OnSuccess => parentState == JobState.Succeeded,
-            ContinuationCondition.OnAnyFinished => IsTerminal(parentState),
-            ContinuationCondition.OnFailed => parentState == JobState.Failed,
-            ContinuationCondition.OnCancelled => parentState == JobState.Cancelled,
+            ContinuationCondition.OnSuccess => outcome == TerminalOutcome.Succeeded,
+            ContinuationCondition.OnAnyFinished => true,
+            ContinuationCondition.OnFailed => outcome == TerminalOutcome.Failed,
+            ContinuationCondition.OnCancelled => outcome == TerminalOutcome.Cancelled,
             _ => false,
         };
 
-    private static bool ShouldTrigger(ContinuationCondition condition, BatchState parentState) =>
-        condition switch
-        {
-            ContinuationCondition.OnSuccess => parentState == BatchState.Succeeded,
-            ContinuationCondition.OnAnyFinished => IsBatchTerminal(parentState),
-            ContinuationCondition.OnFailed => parentState == BatchState.Failed,
-            ContinuationCondition.OnCancelled => parentState == BatchState.Cancelled,
-            _ => false,
-        };
+    private enum TerminalOutcome
+    {
+        Succeeded,
+        Failed,
+        Cancelled,
+    }
 
     internal static void ValidateOptions(EnqueueOptions? options, string paramName)
     {

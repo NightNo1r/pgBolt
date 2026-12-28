@@ -46,6 +46,41 @@ public sealed class FakeWorkflowTests
         Assert.Equal(CancelResult.Cancelled, await client.CancelAsync(r2.Id, "abort", ct));
         Assert.Equal(JobState.Cancelled, (await client.GetAsync(s2.Id, ct))!.State);
         Assert.Equal(JobState.Enqueued, (await client.GetAsync(c2.Id, ct))!.State);
+
+        // Cancelled parent also cancels OnFailed; Succeeded parent cancels OnFailed & OnCancelled (matching PgBoltStore.Resolver.cs).
+        var wf3 = client.Workflow();
+        var r3 = wf3.Enqueue(new PlainArgs("r3"));
+        var f3 = r3.ContinueWith(new PlainArgs("f3"), ContinuationCondition.OnFailed);
+        var c3 = r3.ContinueWith(new PlainArgs("c3"), ContinuationCondition.OnCancelled);
+        await wf3.SubmitAsync(ct);
+
+        Assert.True(client.MarkSucceeded(r3.Id));
+        Assert.Equal(JobState.Cancelled, (await client.GetAsync(f3.Id, ct))!.State);
+        Assert.Equal(JobState.Cancelled, (await client.GetAsync(c3.Id, ct))!.State);
+
+        var wf4 = client.Workflow();
+        var r4 = wf4.Enqueue(new PlainArgs("r4"));
+        var f4 = r4.ContinueWith(new PlainArgs("f4"), ContinuationCondition.OnFailed);
+        var fb4 = r4.ContinueWithBatch(b => b.Enqueue(new PlainArgs("fb4")), ContinuationCondition.OnFailed);
+        var sb4 = r4.ContinueWithBatch(b => b.Enqueue(new PlainArgs("sb4")), ContinuationCondition.OnSuccess);
+        await wf4.SubmitAsync(ct);
+
+        Assert.Equal(CancelResult.Cancelled, await client.CancelAsync(r4.Id, "stop", ct));
+        Assert.Equal(JobState.Cancelled, (await client.GetAsync(f4.Id, ct))!.State);
+        Assert.Equal(BatchState.Cancelled, (await client.GetBatchAsync(fb4.Id, ct))!.State);
+        Assert.Equal(BatchState.Cancelled, (await client.GetBatchAsync(sb4.Id, ct))!.State);
+
+        // Batch parent Succeeded cancels OnFailed & OnCancelled continuations.
+        var wf5 = client.Workflow();
+        IJobStep b5Job = null!;
+        var b5 = wf5.StartBatch(b => b5Job = b.Enqueue(new PlainArgs("b5")));
+        var b5Fail = b5.ContinueWith(new PlainArgs("b5-fail"), ContinuationCondition.OnFailed);
+        var b5Cancel = b5.ContinueWith(new PlainArgs("b5-cancel"), ContinuationCondition.OnCancelled);
+        await wf5.SubmitAsync(ct);
+
+        Assert.True(client.MarkSucceeded(b5Job.Id));
+        Assert.Equal(JobState.Cancelled, (await client.GetAsync(b5Fail.Id, ct))!.State);
+        Assert.Equal(JobState.Cancelled, (await client.GetAsync(b5Cancel.Id, ct))!.State);
     }
 
     [Fact]
@@ -133,7 +168,7 @@ public sealed class FakeWorkflowTests
     }
 
     [Fact]
-    public async Task AddToBatchAndListBatchJobs_SupportsPaginationAndReopening()
+    public async Task AddToBatchAndListBatchJobs_SupportsPaginationAndRejectsTerminalOrUniqueKey()
     {
         var client = new FakeJobClient();
         var ct = TestContext.Current.CancellationToken;
@@ -143,8 +178,8 @@ public sealed class FakeWorkflowTests
         var batch = wf.StartBatch(b => initial = b.Enqueue(new ProcessItemArgs(1, "one")));
         await wf.SubmitAsync(ct);
 
-        Assert.True(client.MarkSucceeded(initial.Id));
-        Assert.Equal(BatchState.Succeeded, (await client.GetBatchAsync(batch.Id, ct))!.State);
+        await Assert.ThrowsAsync<ArgumentException>(async () =>
+            await client.AddToBatchAsync(batch.Id, new ProcessItemArgs(9, "dup"), new EnqueueOptions { UniqueKey = "k" }, ct));
 
         var added = await client.AddToBatchAsync(batch.Id, new ProcessItemArgs(2, "two"), ct: ct);
         Assert.True(added.Created);
@@ -152,13 +187,29 @@ public sealed class FakeWorkflowTests
         var info = await client.GetBatchAsync(batch.Id, ct);
         Assert.Equal(BatchState.Active, info!.State);
         Assert.Equal(2, info.Total);
-        Assert.Equal(1, info.Succeeded);
 
         var page1 = await client.ListBatchJobsAsync(batch.Id, limit: 1, ct: ct);
         Assert.Single(page1);
         var page2 = await client.ListBatchJobsAsync(batch.Id, limit: 10, after: page1[0].Id, ct: ct);
         Assert.Single(page2);
         Assert.NotEqual(page1[0].Id, page2[0].Id);
+
+        Assert.True(client.MarkSucceeded(initial.Id));
+        Assert.True(client.MarkSucceeded(added.Id!.Value));
+        Assert.Equal(BatchState.Succeeded, (await client.GetBatchAsync(batch.Id, ct))!.State);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            await client.AddToBatchAsync(batch.Id, new ProcessItemArgs(3, "late"), ct: ct));
+
+        IJobStep running = null!;
+        var wf2 = client.Workflow();
+        var cancelBatch = wf2.StartBatch(b => running = b.Enqueue(new PlainArgs("run")));
+        await wf2.SubmitAsync(ct);
+        Assert.True(client.MarkProcessing(running.Id));
+        Assert.Equal(BatchCancelResult.CancellationRequested, await client.CancelBatchAsync(cancelBatch.Id, "stop", ct));
+
+        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            await client.AddToBatchAsync(cancelBatch.Id, new PlainArgs("blocked"), ct: ct));
 
         await Assert.ThrowsAsync<ParentNotFoundException>(async () =>
             await client.AddToBatchAsync(BatchId.New(), new PlainArgs("missing"), ct: ct));
@@ -364,11 +415,7 @@ public sealed class FakeWorkflowTests
         Assert.False(reopenedOuter.CancellationRequested);
         Assert.Equal(0, reopenedOuter.Cancelled);
 
-        Assert.True(client.MarkSucceeded(innerMember.Id));
-        Assert.Equal(BatchState.Succeeded, (await client.GetBatchAsync(outerBatch.Id, ct))!.State);
-        Assert.Equal(1, (await client.GetBatchAsync(outerBatch.Id, ct))!.Succeeded);
-
-        // Adding to the succeeded nested batch reopens both batches and decrements outer Succeeded immediately.
+        // Adding to the active nested batch increments total on both inner and outer batches.
         await client.AddToBatchAsync(innerBatch.Id, new PlainArgs("m2"), ct: ct);
         var afterAddInner = await client.GetBatchAsync(innerBatch.Id, ct);
         var afterAddOuter = await client.GetBatchAsync(outerBatch.Id, ct);
@@ -376,5 +423,16 @@ public sealed class FakeWorkflowTests
         Assert.Equal(2, afterAddInner.Total);
         Assert.Equal(BatchState.Active, afterAddOuter!.State);
         Assert.Equal(0, afterAddOuter.Succeeded);
+
+        Assert.True(client.MarkSucceeded(innerMember.Id));
+        Assert.Equal(BatchState.Active, (await client.GetBatchAsync(outerBatch.Id, ct))!.State);
+
+        var m2 = (await client.ListBatchJobsAsync(innerBatch.Id, ct: ct)).Single(j => j.Id != innerMember.Id);
+        Assert.True(client.MarkSucceeded(m2.Id));
+        Assert.Equal(BatchState.Succeeded, (await client.GetBatchAsync(outerBatch.Id, ct))!.State);
+        Assert.Equal(1, (await client.GetBatchAsync(outerBatch.Id, ct))!.Succeeded);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            await client.AddToBatchAsync(innerBatch.Id, new PlainArgs("m3-late"), ct: ct));
     }
 }

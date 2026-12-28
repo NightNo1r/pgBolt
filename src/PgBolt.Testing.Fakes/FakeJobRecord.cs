@@ -55,7 +55,9 @@ public sealed record FakeJobRecord(
             ParentId,
             ParentBatchId,
             BatchId,
-            Continuation);
+            Continuation,
+            Headers,
+            CancelReason);
 }
 
 /// <summary>Immutable snapshot of a batch stored in <see cref="FakeJobClient"/>.</summary>

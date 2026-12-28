@@ -41,6 +41,26 @@ public sealed class InMemoryJobHarnessAndDiTests
         }
     }
 
+    private sealed class StepUpcaster(string from, string to) : IJobArgsUpcaster
+    {
+        public bool CanUpcast(string jobType) => jobType == "send-email";
+
+        public ReadOnlyMemory<byte> Upcast(string jobType, ReadOnlyMemory<byte> argsUtf8)
+        {
+            var json = Encoding.UTF8.GetString(argsUtf8.Span).Replace(from, to, StringComparison.Ordinal);
+            return Encoding.UTF8.GetBytes(json);
+        }
+    }
+
+    private sealed class RecordingEnqueueFilter : IEnqueueFilter
+    {
+        public ValueTask<EnqueueResult> InvokeAsync(JobEnqueuingContext context, JobEnqueueDelegate next)
+        {
+            context.Headers["di-filter"] = "applied";
+            return next();
+        }
+    }
+
     [Fact]
     public async Task ExecuteAsync_PopulatesJobContextAndDefaultsLogger()
     {
@@ -141,5 +161,84 @@ public sealed class InMemoryJobHarnessAndDiTests
 
         await client.EnqueueAsync(new PlainArgs("clock"), ct: TestContext.Current.CancellationToken);
         Assert.Equal(start, Assert.Single(fakeClient.Jobs).CreatedAt);
+    }
+
+    [Fact]
+    public async Task AddPgBoltFakes_WiresRegisteredEnqueueFilters()
+    {
+        var services = new ServiceCollection();
+        services.AddSingleton<IEnqueueFilter, RecordingEnqueueFilter>();
+        services.AddPgBoltFakes();
+        using var provider = services.BuildServiceProvider();
+
+        var client = provider.GetRequiredService<IJobClient>();
+        var res = await client.EnqueueAsync(new PlainArgs("filtered"), ct: TestContext.Current.CancellationToken);
+        var info = await client.GetAsync(res.Id!.Value, TestContext.Current.CancellationToken);
+        Assert.Equal("applied", info!.Headers!["di-filter"]);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_AppliesChainedUpcastersInOrderViaDiAndOptions()
+    {
+        var services = new ServiceCollection();
+        services.AddSingleton<CapturingEmailJob>();
+        services.AddSingleton<IJobArgsUpcaster>(new StepUpcaster("v1", "v2"));
+        services.AddSingleton<IJobArgsUpcaster>(new StepUpcaster("v2", "v3"));
+        using var provider = services.BuildServiceProvider();
+
+        await InMemoryJobHarness.ExecuteAsync<CapturingEmailJob, SendEmailArgs>(
+            provider,
+            new SendEmailArgs("v1@example.com", "Chain"),
+            ct: TestContext.Current.CancellationToken);
+
+        Assert.Equal("v3@example.com", provider.GetRequiredService<CapturingEmailJob>().ReceivedArgs!.To);
+
+        var directJob = new CapturingEmailJob();
+        await InMemoryJobHarness.ExecuteAsync(
+            directJob,
+            new SendEmailArgs("v1@example.com", "OptionsChain"),
+            new JobHarnessOptions
+            {
+                Upcasters = [new StepUpcaster("v1", "v2"), new StepUpcaster("v2", "v3")],
+            },
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal("v3@example.com", directJob.ReceivedArgs!.To);
+
+        var combinedJob = new CapturingEmailJob();
+        await InMemoryJobHarness.ExecuteAsync(
+            combinedJob,
+            new SendEmailArgs("v1@example.com", "Combined"),
+            new JobHarnessOptions
+            {
+                Upcaster = new StepUpcaster("v1", "v2"),
+                Upcasters = [new StepUpcaster("v2", "v3")],
+            },
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal("v3@example.com", combinedJob.ReceivedArgs!.To);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_UpcasterWithExplicitJsonOptions_OverridesStaticJobMetadataTypeInfo()
+    {
+        var job = new CapturingEmailJob();
+        var customOptions = new System.Text.Json.JsonSerializerOptions
+        {
+            PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.SnakeCaseLower,
+            TypeInfoResolver = SnakeCaseTestJsonContext.Default,
+        };
+
+        await InMemoryJobHarness.ExecuteAsync(
+            job,
+            new SendEmailArgs("a@example.com", "Before"),
+            new JobHarnessOptions
+            {
+                JsonOptions = customOptions,
+                Upcaster = new StepUpcaster("\"to\":\"a@example.com\"", "\"to\":\"snake-upcast@example.com\""),
+            },
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal("snake-upcast@example.com", job.ReceivedArgs!.To);
     }
 }

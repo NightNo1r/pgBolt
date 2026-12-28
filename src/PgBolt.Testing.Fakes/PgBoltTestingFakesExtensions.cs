@@ -15,7 +15,9 @@ public static class PgBoltTestingFakesExtensions
     {
         ArgumentNullException.ThrowIfNull(services);
 
-        services.TryAddSingleton(sp => new FakeJobClient(sp.GetService<TimeProvider>()));
+        services.TryAddSingleton(sp => new FakeJobClient(
+            sp.GetService<TimeProvider>(),
+            enqueueFilters: sp.GetServices<IEnqueueFilter>()));
         services.TryAddSingleton<IJobClient>(sp => sp.GetRequiredService<FakeJobClient>());
 
         services.TryAddSingleton(sp => new FakeRecurringJobManager(sp.GetService<TimeProvider>()));

@@ -99,4 +99,25 @@ public sealed class FakeRecurringJobManagerTests
         await Assert.ThrowsAsync<ArgumentException>(async () =>
             await manager.AddOrUpdateAsync("j1", "* * * * *", new PlainArgs("x"), new RecurringJobOptions { RetryDelays = [TimeSpan.FromSeconds(-1)] }, ct));
     }
+
+    [Fact]
+    public async Task AddOrUpdate_WithExplicitJsonOptions_OverridesStaticJobMetadataTypeInfo()
+    {
+        var customOptions = new JsonSerializerOptions
+        {
+            PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
+            TypeInfoResolver = SnakeCaseTestJsonContext.Default,
+        };
+        var manager = new FakeRecurringJobManager(jsonOptions: customOptions);
+        var ct = TestContext.Current.CancellationToken;
+
+        await manager.AddOrUpdateAsync("snake-email", "0 9 * * *", new SendEmailArgs("snake@example.com", "Hi"), ct: ct);
+
+        var info = await manager.GetAsync("snake-email", ct);
+        Assert.NotNull(info);
+        Assert.Equal("send-email", info.JobName);
+        Assert.True(info.Args.TryGetProperty("to", out var toProp));
+        Assert.Equal("snake@example.com", toProp.GetString());
+        Assert.False(info.Args.TryGetProperty("To", out _));
+    }
 }
