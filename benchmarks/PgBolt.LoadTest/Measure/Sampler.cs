@@ -95,9 +95,10 @@ internal sealed class Sampler(
 
     private async Task TakeAsync(TimeSpan at, bool withCounts, CancellationToken ct)
     {
-        long? backlog = null, queueBytes = null, delayed = null, leased = null, wal = null, databaseBytes = null;
+        long? backlog = null, queueBytes = null, delayed = null, leased = null, wal = null, databaseBytes = null,
+            uniqueCooldownsBytes = null;
         int? connections = null, lockWaits = null, autovacuumWorkers = null;
-        TableSample? queue = null, completions = null;
+        TableSample? queue = null, completions = null, uniqueCooldowns = null;
         IReadOnlyDictionary<string, long>? indexBytes = null;
         CheckpointerSample? checkpointer = null;
         IReadOnlyList<VacuumProgress>? vacuums = null;
@@ -133,15 +134,37 @@ internal sealed class Sampler(
         }, ct);
 
         anyOk |= await TryAsync("""
-            SELECT relname, n_live_tup, n_dead_tup, autovacuum_count, last_autovacuum FROM pg_stat_user_tables
-            WHERE schemaname = @schema AND relname IN ('queue', 'completions')
+            SELECT relname, n_live_tup, n_dead_tup, autovacuum_count, last_autovacuum, n_tup_upd, n_tup_hot_upd
+            FROM pg_stat_user_tables
+            WHERE schemaname = @schema AND relname IN ('queue', 'completions', 'unique_cooldowns')
             """, ps => ps.AddWithValue("schema", schema), r =>
         {
-            var table = new TableSample(r.GetInt64(1), r.GetInt64(2), r.GetInt64(3),
-                r.IsDBNull(4) ? null : r.GetDateTime(4));
-            if (r.GetString(0) == "queue") queue = table;
-            else completions = table;
+            var table = new TableSample(
+                r.GetInt64(1),
+                r.GetInt64(2),
+                r.GetInt64(3),
+                r.IsDBNull(4) ? null : r.GetDateTime(4),
+                r.GetInt64(5),
+                r.GetInt64(6));
+            switch (r.GetString(0))
+            {
+                case "queue":
+                    queue = table;
+                    break;
+                case "completions":
+                    completions = table;
+                    break;
+                case "unique_cooldowns":
+                    uniqueCooldowns = table;
+                    break;
+            }
         }, ct);
+
+        anyOk |= await TryAsync("""
+            SELECT pg_total_relation_size(c.oid)
+            FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = @schema AND c.relname = 'unique_cooldowns'
+            """, ps => ps.AddWithValue("schema", schema), r => uniqueCooldownsBytes = r.GetInt64(0), ct);
 
         var indexRows = new Dictionary<string, long>();
         if (await TryAsync($"""
@@ -219,7 +242,8 @@ internal sealed class Sampler(
         {
             var sample = new Sample(at, backlog, queueBytes, maxWait, clWaiting, connections,
                 completedNow, delayed, leased, queue, completions, indexBytes, wal, checkpointer, lockWaits,
-                svActive, svIdle, autovacuumWorkers, vacuums, queryTime, countsTime, databaseBytes);
+                svActive, svIdle, autovacuumWorkers, vacuums, queryTime, countsTime, databaseBytes,
+                uniqueCooldowns, uniqueCooldownsBytes);
             lock (_samples) _samples.Add(sample);
         }
         lock (_schedule) _schedule.OnCompleted(anyOk);

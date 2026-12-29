@@ -7,7 +7,8 @@ namespace PgBolt.Postgres.Client;
 /// Manages queue limit and weight overrides. Validates before accessing the database. After any write attempt, clears this process's read cache
 /// and refreshes local servers. A write that reported failure might still have committed.
 /// </summary>
-internal sealed class QueueSettingsManager(PgBoltStore store, QueueSettingsReadCache cache, IServiceProvider services) : IQueueSettingsManager
+internal sealed class QueueSettingsManager(PgBoltStore store, QueueSettingsReadCache cache, IServiceProvider services,
+    string? serviceKey = null) : IQueueSettingsManager
 {
     internal const int MaxWeight = 1000;
 
@@ -15,12 +16,12 @@ internal sealed class QueueSettingsManager(PgBoltStore store, QueueSettingsReadC
         cache.GetAsync(store.ListQueueSettingsAsync, ct);
 
     // Без кэша — одна строка, не вся таблица.
-    public async ValueTask<QueueSettings?> GetAsync(string queue, CancellationToken ct = default)
+    public ValueTask<QueueSettings?> GetAsync(string queue, CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(queue);
-        if (!cache.Enabled)
-            return await store.GetQueueSettingsAsync(queue, ct);
-        return (await ListAsync(ct)).FirstOrDefault(s => s.Queue == queue);
+        return cache.Enabled
+            ? cache.GetQueueAsync(queue, store.ListQueueSettingsAsync, ct)
+            : new(store.GetQueueSettingsAsync(queue, ct));
     }
 
     public async ValueTask SetConcurrencyOverrideAsync(string queue, int? maxConcurrency, string? updatedBy = null, CancellationToken ct = default)
@@ -51,6 +52,29 @@ internal sealed class QueueSettingsManager(PgBoltStore store, QueueSettingsReadC
         await WriteAsync(() => store.ResetWeightOverrideAsync(queue, ct));
     }
 
+    public async ValueTask PauseQueueAsync(string queue, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(queue);
+        await WriteAsync(() => store.SetQueuePausedAsync(queue, paused: true, ct));
+    }
+
+    public async ValueTask ResumeQueueAsync(string queue, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(queue);
+        await WriteAsync(() => store.SetQueuePausedAsync(queue, paused: false, ct));
+    }
+
+    public async ValueTask SetClusterRateLimitAsync(string queue, double? maxJobsPerSecond, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(queue);
+        if (maxJobsPerSecond is { } rate && (rate <= 0 || !double.IsFinite(rate)))
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxJobsPerSecond), rate, "maxJobsPerSecond must be null or positive and finite.");
+        }
+
+        await WriteAsync(() => store.SetClusterRateLimitAsync(queue, maxJobsPerSecond, ct));
+    }
+
     public void InvalidateCache() => cache.Invalidate();
 
     // Рефрешер берётся при вызове: AddPgBoltServer может быть вызван после AddPgBolt.
@@ -63,7 +87,10 @@ internal sealed class QueueSettingsManager(PgBoltStore store, QueueSettingsReadC
         finally
         {
             cache.Invalidate();
-            services.GetService<IQueueSettingsRefresher>()?.RefreshNow();
+            var refresher = serviceKey is not null
+                ? services.GetKeyedService<IQueueSettingsRefresher>(serviceKey)
+                : services.GetService<IQueueSettingsRefresher>();
+            refresher?.RefreshNow();
         }
     }
 }

@@ -1,3 +1,6 @@
+using System.Buffers;
+using System.Text;
+using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using PgBolt.Postgres.Recurring;
 using PgBolt.Postgres.Storage;
@@ -14,6 +17,10 @@ internal sealed class PgBoltServerStore(PgBoltStore store) : IServerStore
 
     public Task<LimitedDequeueResult> DequeueLimitedAsync(string queue, int max, Guid serverId, TimeSpan lease, CancellationToken ct) =>
         _store.DequeueLimitedAsync(queue, max, serverId, lease, ct);
+
+    public Task<LimitedDequeueResult> DequeueLimitedAsync(string queue, int max, Guid serverId, TimeSpan lease, CancellationToken ct,
+        double? clusterMaxJobsPerSecond) =>
+        _store.DequeueLimitedAsync(queue, max, serverId, lease, ct, clusterMaxJobsPerSecond);
 
     public Task<IReadOnlyList<Guid>> AckAsync(Guid serverId, IReadOnlyList<LeaseRef> leases, CancellationToken ct) =>
         _store.AckAsync(serverId, leases, ct);
@@ -46,6 +53,60 @@ internal sealed class PgBoltServerStore(PgBoltStore store) : IServerStore
 
     public Task<int> SweepExpiredLeasesAsync(int batchSize, CancellationToken ct) =>
         _store.SweepExpiredLeasesAsync(batchSize, ct);
+
+    public Task<int> SweepExpiredLeasesAsync(int batchSize, TimeSpan retryDelay, CancellationToken ct) =>
+        _store.SweepExpiredLeasesAsync(batchSize, retryDelay, ct);
+
+    public Task<int> CancelExpiredBatchesAsync(int limit, CancellationToken ct) =>
+        _store.CancelExpiredBatchesAsync(limit, ct);
+
+    public Task<int> CancelExpiredJobsAsync(int limit, CancellationToken ct) =>
+        _store.CancelExpiredJobsAsync(limit, ct);
+
+    public Task<bool> UpdateProgressAsync(Guid jobId, int percent, string? message, CancellationToken ct) =>
+        _store.UpdateProgressAsync(jobId, percent, message, ct);
+
+    public Task<bool> SaveCheckpointAsync(Guid jobId, ReadOnlyMemory<byte> checkpointUtf8, CancellationToken ct) =>
+        _store.SaveCheckpointAsync(jobId, checkpointUtf8, ct);
+
+    public async Task EnqueueDeadLetterAsync(LeasedJob job, string deadLetterQueue, IReadOnlyDictionary<string, string> headers,
+        JobEventKind failureKind, string? errorMessage, CancellationToken ct)
+    {
+        var headersJson = SerializeHeaders(headers);
+        var batch = new EnqueueBatch(
+            Type: job.Type,
+            Queue: deadLetterQueue,
+            Priority: 0,
+            MaxAttempts: 1,
+            RetryDelaysSeconds: null,
+            TraceParent: job.TraceParent,
+            Delay: TimeSpan.Zero,
+            Ids: [Guid.CreateVersion7()],
+            ArgsJson: [job.ArgsJson],
+            RunAtUtc: [null],
+            UniqueKeys: [null])
+        {
+            TraceState = job.TraceState,
+            Baggage = job.Baggage,
+            HeadersJson = [headersJson],
+        };
+        await _store.EnqueueAsync(batch, transaction: null, ct);
+    }
+
+    private static string SerializeHeaders(IReadOnlyDictionary<string, string> headers)
+    {
+        var buffer = new ArrayBufferWriter<byte>(256);
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            writer.WriteStartObject();
+            foreach (var (key, value) in headers)
+            {
+                writer.WriteString(key, value);
+            }
+            writer.WriteEndObject();
+        }
+        return Encoding.UTF8.GetString(buffer.WrittenSpan);
+    }
 
     public Task<IReadOnlyList<string>> PublishJobTypesAsync(IReadOnlyList<JobTypeRecord> types, string publishedBy, CancellationToken ct) =>
         _store.PublishJobTypesAsync(types, publishedBy, ct);

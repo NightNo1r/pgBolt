@@ -1,9 +1,13 @@
+@{
+    var lang = Context?.Language ?? DashboardLanguage.English;
+}
 <section class="pgbolt-error">
-    <h1>Error @Status</h1>
+    <h1>@DashboardText.TitleError(lang) @Status</h1>
     <p>@Message</p>
 </section>
 
 @code {
     [Parameter] public int Status { get; set; }
     [Parameter] public string Message { get; set; } = "";
+    [Parameter] public DashboardContext? Context { get; set; }
 }

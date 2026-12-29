@@ -3,6 +3,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Npgsql;
 using PgBolt.Postgres;
 using PgBolt.Postgres.Client;
 using PgBolt.Postgres.Diagnostics;
@@ -26,14 +27,21 @@ internal sealed partial class PgBoltProcessingService : IHostedService
     private static readonly TimeSpan ShutdownReserve = TimeSpan.FromSeconds(2);
 
     private readonly IServiceProvider _services;
+    private readonly string? _serviceKey;
     private readonly Func<CancellationToken, Task> _waitReady;
     private readonly ILoggerFactory _loggers;
     private readonly ILogger _logger;
     private readonly List<PgBoltServer> _servers = [];
-    private readonly OutcomeStats _stats;   // счётчики исходов процесса, общие для всех виртуальных серверов
+    private volatile PgBoltServer[] _serversSnapshot = [];
+    private volatile bool _isRunning;
+    private volatile Exception? _startFailure;
+    private MonoClock? _clock;
+    private long _startedAt;
+    private int _hasStartedAt;
+    private readonly OutcomeStats _stats; // shared process-wide outcome counters
 
-    public PgBoltProcessingService(IServiceProvider services)
-        : this(services, ct => services.GetRequiredService<PgBoltInitializer>().Ready.WaitAsync(ct))
+    public PgBoltProcessingService(IServiceProvider services, string? serviceKey = null)
+        : this(services, ct => GetRequired<PgBoltInitializer>(services, serviceKey).Ready.WaitAsync(ct), serviceKey)
     {
     }
 
@@ -41,16 +49,39 @@ internal sealed partial class PgBoltProcessingService : IHostedService
     /// For tests, replaces the wait for PgBoltInitializer.Ready, whose TaskCompletionSource cannot be completed
     /// externally.
     /// </summary>
-    internal PgBoltProcessingService(IServiceProvider services, Func<CancellationToken, Task> waitReady)
+    internal PgBoltProcessingService(IServiceProvider services, Func<CancellationToken, Task> waitReady, string? serviceKey = null)
     {
         _services = services;
+        _serviceKey = serviceKey;
         _waitReady = waitReady;
         _loggers = services.GetService<ILoggerFactory>() ?? NullLoggerFactory.Instance;
-        _logger = _loggers.CreateLogger("PgBolt.Processing");
+        _logger = _loggers.CreateLogger(serviceKey is null ? "PgBolt.Processing" : $"PgBolt.Processing.{serviceKey}");
         _stats = new OutcomeStats(services.GetRequiredService<TimeProvider>());
     }
 
-    internal IReadOnlyList<PgBoltServer> Servers => _servers;
+    private static T GetRequired<T>(IServiceProvider sp, string? key) where T : notnull =>
+        key is null ? sp.GetRequiredService<T>() : sp.GetRequiredKeyedService<T>(key);
+
+    private static T? GetOptional<T>(IServiceProvider sp, string? key) where T : class =>
+        key is null ? sp.GetService<T>() : sp.GetKeyedService<T>(key);
+
+    private static IEnumerable<T> GetAll<T>(IServiceProvider sp, string? key) =>
+        key is null ? sp.GetServices<T>() : sp.GetKeyedServices<T>(key);
+
+    internal IReadOnlyList<PgBoltServer> Servers => _serversSnapshot;
+
+    internal bool IsRunning => _isRunning;
+
+    internal Exception? StartFailure => _startFailure;
+
+    internal bool IsInStartupGrace(TimeSpan grace)
+    {
+        if (Volatile.Read(ref _hasStartedAt) == 0 || _clock is null)
+        {
+            return false;
+        }
+        return _clock.Elapsed(Volatile.Read(ref _startedAt)) < grace;
+    }
 
     /// <summary>For tests, null means there are no servers and outcome counter flushing never started.</summary>
     internal OutcomeStatsFlusher? Flusher { get; private set; }
@@ -63,89 +94,139 @@ internal sealed partial class PgBoltProcessingService : IHostedService
 
     public async Task StartAsync(CancellationToken cancellationToken)
     {
-        await _waitReady(cancellationToken);
-
-        var store = _services.GetRequiredService<IServerStore>();
-        var registry = _services.GetRequiredService<JobRegistry>();
-        var wakeup = _services.GetRequiredService<IWakeupSignal>();
-        var clock = _services.GetRequiredService<MonoClock>();
-        var scopes = _services.GetRequiredService<IServiceScopeFactory>();
-
-        var publishedBy = $"{Environment.MachineName}/{Environment.ProcessId}";
-        var mismatches = await store.PublishJobTypesAsync(registry.ToJobTypeRecords(), publishedBy, cancellationToken);
-        if (mismatches.Count > 0)
-            Log.JobTypeSchemaMismatch(_logger, string.Join(", ", mismatches));
-
-        var definitions = _services.GetServices<ServerDefinition>().ToList();
-        PgBoltMetrics? metrics = null;
-        if (definitions.Count > 0)
-        {
-            // Без списка лимитированных очередей сервер нарушил бы лимит с первого dequeue, а первый план слотов
-            // не увидел бы веса: снимок загружается до создания серверов, ошибка — ошибка старта.
-            var defaults = QueueDefaults.Collect(definitions);
-            WarnAboutOverwrittenDefaults(defaults, await store.SyncQueueDefaultsAsync(defaults, publishedBy, cancellationToken));
-            var settings = _services.GetRequiredService<QueueSettingsCache>();
-            await settings.LoadAsync(cancellationToken);
-            QueueSettings = settings;
-
-            var globalFilters = _services.GetServices<GlobalJobFilter>().Select(f => f.FilterType).ToArray();
-            metrics = _services.GetRequiredService<PgBoltMetrics>();
-            foreach (var definition in definitions)
-                _servers.Add(new PgBoltServer(definition, store, registry, scopes, globalFilters, wakeup, clock, _loggers, _stats, settings,
-                    metrics));
-        }
-
-        // Все серверы регистрируются до запуска любого — ошибка регистрации не оставляет работающих серверов.
-        foreach (var server in _servers)
-            await server.RegisterAsync(cancellationToken);
-
-        var processing = _services.GetRequiredService<PgBoltProcessingOptions>();
-        var core = _services.GetRequiredService<PgBoltOptions>();
-        WarnIfHostShutdownTooShort();
-        WarnIfMaintenanceMisconfigured(processing, core);
-
         try
         {
-            QueueSettings?.Start();   // до серверов: их выборка читает снимок с первого dequeue
-            if (metrics is not null)
+            await _waitReady(cancellationToken);
+
+            var store = GetRequired<IServerStore>(_services, _serviceKey);
+            var registry = GetRequired<JobRegistry>(_services, _serviceKey);
+            var wakeup = GetRequired<IWakeupSignal>(_services, _serviceKey);
+            var clock = GetRequired<MonoClock>(_services, _serviceKey);
+            _clock = clock;
+            var scopes = _services.GetRequiredService<IServiceScopeFactory>();
+
+            var core = GetRequired<PgBoltOptions>(_services, _serviceKey);
+            var publishedBy = $"{Environment.MachineName}/{Environment.ProcessId}";
+            var mismatches = await RetryStartupAsync(core, clock,
+                ct => store.PublishJobTypesAsync(registry.ToJobTypeRecords(), publishedBy, ct), cancellationToken);
+            if (mismatches.Count > 0)
+                Log.JobTypeSchemaMismatch(_logger, string.Join(", ", mismatches));
+
+            var definitions = GetAll<ServerDefinition>(_services, _serviceKey).ToList();
+            var redactors = GetAll<IJobArgsRedactor>(_services, _serviceKey).ToArray();
+            IJobArgsRedactor? redactor = redactors.Length switch
             {
-                // Цикл stats публикует кластерный снимок на каждом поде с серверами, даже без обслуживания и планировщика.
-                Maintenance = new ProcessingMaintenance(store, wakeup, processing, _services.GetRequiredService<IPgBoltMaintenance>(),
-                    core, clock, _logger, metrics, _services.GetRequiredService<ClusterQueueStats>(),
-                    _services.GetRequiredService<ClusterTableStats>(),
-                    _services.GetService<RecurringDeclarations>(), _services.GetService<ICompletionSignal>());
-                Maintenance.Start();
-                Flusher = new OutcomeStatsFlusher(store, _stats, processing.StatsFlushInterval, clock, _logger, metrics);
-                Flusher.Start();
+                0 => null,
+                1 => redactors[0],
+                _ => new CompositeJobArgsRedactor(redactors),
+            };
+            var failureHandlers = GetAll<IJobFailureHandler>(_services, _serviceKey).ToArray();
+            PgBoltMetrics? metrics = null;
+            if (definitions.Count > 0)
+            {
+                // Load settings before creating servers so limits and weights are active from the first dequeue.
+                var defaults = QueueDefaults.Collect(definitions);
+                var conflicts = await RetryStartupAsync(core, clock,
+                    ct => store.SyncQueueDefaultsAsync(defaults, publishedBy, ct), cancellationToken);
+                WarnAboutOverwrittenDefaults(defaults, conflicts);
+                var settings = GetRequired<QueueSettingsCache>(_services, _serviceKey);
+                await RetryStartupAsync(core, clock, async ct =>
+                {
+                    await settings.LoadAsync(ct);
+                    return 0;
+                }, cancellationToken);
+                QueueSettings = settings;
+
+                var globalFilters = _services.GetServices<GlobalJobFilter>().Select(f => f.FilterType).ToArray();
+                metrics = GetRequired<PgBoltMetrics>(_services, _serviceKey);
+                var cancelSignal = GetOptional<ICancelSignal>(_services, _serviceKey);
+                foreach (var definition in definitions)
+                    _servers.Add(new PgBoltServer(definition, store, registry, scopes, globalFilters, wakeup, clock, _loggers, _stats, settings,
+                        metrics, cancelSignal, redactor, failureHandlers));
+                _serversSnapshot = [.. _servers];
             }
+
+            // Register all servers before starting any so a registration failure leaves no running servers.
             foreach (var server in _servers)
-                server.Start();
+                await RetryStartupAsync(core, clock, async ct =>
+                {
+                    await server.RegisterAsync(ct);
+                    return 0;
+                }, cancellationToken);
+
+            var processing = GetRequired<PgBoltProcessingOptions>(_services, _serviceKey);
+            WarnIfHostShutdownTooShort();
+            WarnIfMaintenanceMisconfigured(processing, core);
+
+            try
+            {
+                QueueSettings?.Start(); // before servers so dequeues read the live snapshot immediately
+                if (metrics is not null)
+                {
+                    // The stats loop publishes cluster snapshots on every pod with servers, even without maintenance/scheduler.
+                    Maintenance = new ProcessingMaintenance(store, wakeup, processing,
+                        GetRequired<IPgBoltMaintenance>(_services, _serviceKey),
+                        core, clock, _logger, metrics,
+                        GetRequired<ClusterQueueStats>(_services, _serviceKey),
+                        GetRequired<ClusterTableStats>(_services, _serviceKey),
+                        GetOptional<RecurringDeclarations>(_services, _serviceKey),
+                        GetOptional<ICompletionSignal>(_services, _serviceKey),
+                        redactor);
+                    Maintenance.Start();
+                    Flusher = new OutcomeStatsFlusher(store, _stats, processing.StatsFlushInterval, clock, _logger, metrics);
+                    Flusher.Start();
+                }
+                foreach (var server in _servers)
+                    server.Start();
+                _startFailure = null;
+                Volatile.Write(ref _startedAt, clock.Now);
+                Volatile.Write(ref _hasStartedAt, 1);
+                _isRunning = true;
+            }
+            catch (Exception e)
+            {
+                _startFailure = e;
+                _isRunning = false;
+                // The host does not call StopAsync after StartAsync fails: clean up what was started.
+                Log.ProcessingStartFailed(_logger, e);
+                await StopAsync(CancellationToken.None);
+                throw;
+            }
         }
         catch (Exception e)
         {
-            // Хост не вызывает StopAsync после ошибки StartAsync: уже запущенное останавливается здесь.
-            Log.ProcessingStartFailed(_logger, e);
-            await StopAsync(CancellationToken.None);
+            _startFailure = e;
+            _isRunning = false;
             throw;
         }
     }
 
     public async Task StopAsync(CancellationToken cancellationToken)
     {
+        _isRunning = false;
+        Volatile.Write(ref _hasStartedAt, 0);
         var maintenance = Maintenance?.StopAsync() ?? Task.CompletedTask;
         foreach (var server in _servers)
-            server.BeginStop();
+        {
+            if (server.Options.DrainBeforeCancel > TimeSpan.Zero)
+            {
+                server.BeginDrain();
+            }
+            else
+            {
+                server.BeginStop();
+            }
+        }
 
         await Task.WhenAll(_servers.Select(s => s.WaitExecutionsAsync(cancellationToken)));
         if (cancellationToken.IsCancellationRequested)
             Log.HostStopTimeoutServers(_logger);
-        // И при отменённом токене: sink прерывает отправку сразу, LeaseKeeper и watchdog останавливаются (иначе heartbeat
-        // продлевал бы lease и после StopAsync, если процесс живёт дальше); RemoveServerAsync пропускается.
+        // Even on a cancelled token, stop sinks, LeaseKeeper and watchdogs; only RemoveServerAsync is skipped.
         await Task.WhenAll(_servers.Select(s => s.FlushAndStopAsync(cancellationToken)));
         if (QueueSettings is not null)
-            await QueueSettings.StopAsync();   // после серверов: их dequeue в полёте ещё читали снимок
+            await QueueSettings.StopAsync(); // after servers: in-flight dequeues still read the snapshot
         if (Flusher is not null)
-            await Flusher.StopAsync(cancellationToken);   // последние исходы учтены sink'ами
+            await Flusher.StopAsync(cancellationToken); // after sinks have recorded final outcomes
         try
         {
             await maintenance.WaitAsync(cancellationToken);
@@ -153,6 +234,74 @@ internal sealed partial class PgBoltProcessingService : IHostedService
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             Log.HostStopTimeoutMaintenance(_logger);
+        }
+    }
+
+    private static bool IsTransientStartupError(Exception error) => error switch
+    {
+        TimeoutException => true,
+        PostgresException pg => pg.IsTransient || pg.SqlState is "57P03" or "53300" || pg.SqlState.StartsWith("08", StringComparison.Ordinal),
+        NpgsqlException npg => npg.IsTransient,
+        _ => false,
+    };
+
+    private sealed class CompositeJobArgsRedactor(IJobArgsRedactor[] redactors) : IJobArgsRedactor
+    {
+        public string RedactArgs(string jobType, string argsJson)
+        {
+            var current = argsJson;
+            try
+            {
+                for (var i = 0; i < redactors.Length; i++)
+                {
+                    current = redactors[i].RedactArgs(jobType, current) ?? string.Empty;
+                }
+                return current;
+            }
+            catch
+            {
+                return "[REDACTED]";
+            }
+        }
+
+        public string RedactException(string jobType, string messageOrStackTrace)
+        {
+            var current = messageOrStackTrace;
+            try
+            {
+                for (var i = 0; i < redactors.Length; i++)
+                {
+                    current = redactors[i].RedactException(jobType, current) ?? string.Empty;
+                }
+                return current;
+            }
+            catch
+            {
+                return "[REDACTED]";
+            }
+        }
+    }
+
+    private static async Task<T> RetryStartupAsync<T>(PgBoltOptions core, MonoClock clock, Func<CancellationToken, Task<T>> action,
+        CancellationToken cancellationToken)
+    {
+        var maxAttempts = 1 + Math.Max(0, core.StartupRetryAttempts);
+        var baseDelay = core.StartupRetryBaseDelay;
+        var maxDelay = core.StartupRetryMaxDelay;
+
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                return await action(cancellationToken);
+            }
+            catch (Exception e) when (attempt < maxAttempts && !cancellationToken.IsCancellationRequested && IsTransientStartupError(e))
+            {
+                var expMs = Math.Min(maxDelay.TotalMilliseconds, baseDelay.TotalMilliseconds * Math.Pow(2, attempt - 1));
+                var jitterMs = Random.Shared.NextDouble() * (expMs * 0.25);
+                var delay = TimeSpan.FromMilliseconds(Math.Min(maxDelay.TotalMilliseconds, expMs + jitterMs));
+                await Task.Delay(delay, clock.Time, cancellationToken);
+            }
         }
     }
 

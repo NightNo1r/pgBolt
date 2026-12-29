@@ -27,7 +27,11 @@ internal abstract class FreshRows<T>(MonoClock clock, PgBoltProcessingOptions op
 
     private State? _state;
 
-    protected MonoClock Clock => clock;
+    internal MonoClock Clock => clock;
+
+    internal PgBoltProcessingOptions Options => options;
+
+    internal bool HasSnapshot => Volatile.Read(ref _state) is not null;
 
     /// <param name="rows">Rows from this read.</param>
     /// <param name="readAt">

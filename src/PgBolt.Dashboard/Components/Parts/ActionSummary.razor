@@ -1,5 +1,8 @@
-@* Итог действия над выбранными задачами (§7): выполнено N, неприменимо M и перечень неприменимых. *@
-<p>Applied @Done, not applicable @NotApplicable.Count</p>
+@{
+    var lang = Context?.Language ?? DashboardLanguage.English;
+    var totalSkipped = NotApplicable.Count + SkippedCount;
+}
+<p>@DashboardText.SummaryPrefix(lang, Done, totalSkipped)</p>
 @if (NotApplicable.Count > 0)
 {
     <ul>
@@ -13,4 +16,6 @@
 @code {
     [Parameter] public int Done { get; set; }
     [Parameter] public IReadOnlyList<(Guid Id, string Message)> NotApplicable { get; set; } = [];
+    [Parameter] public int SkippedCount { get; set; }
+    [Parameter] public DashboardContext? Context { get; set; }
 }

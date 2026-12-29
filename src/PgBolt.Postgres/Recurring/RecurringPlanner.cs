@@ -44,12 +44,29 @@ internal static class RecurringPlanner
             case MisfirePolicy.CatchUp:
             {
                 var windowStart = dbNow - row.CatchUpWindow;
+                var start = next < windowStart ? windowStart : next;
                 var missed = next < windowStart ? new MissedRange(next, windowStart) : (MissedRange?)null;
-                var take = row.Overlap == OverlapPolicy.Allow ? MaxCatchUpFires : 1;
-                var fires = s.Between(next < windowStart ? windowStart : next, dbNow).Take(take).ToList();
-                return fires.Count == 0
-                    ? Moved([], s.After(dbNow), dbNow, missed)
-                    : Moved(fires, s.After(fires[^1]), dbNow, missed);
+                var first = s.After(start.AddTicks(-1));
+                if (first is not { } at || at > dbNow)
+                    return Moved([], s.After(dbNow), dbNow, missed);
+                if (row.Overlap != OverlapPolicy.Allow)
+                    return Moved([at], s.After(at), dbNow, missed);
+
+                var second = s.After(at);
+                if (second is not { } at2 || at2 > dbNow)
+                    return Moved([at], second, dbNow, missed);
+
+                var fires = new List<DateTime>(16) { at, at2 };
+                var last = at2;
+                while (fires.Count < MaxCatchUpFires)
+                {
+                    var cur = s.After(last);
+                    if (cur is not { } nextAt || nextAt > dbNow)
+                        return Moved(fires, cur, dbNow, missed);
+                    fires.Add(nextAt);
+                    last = nextAt;
+                }
+                return Moved(fires, s.After(last), dbNow, missed);
             }
 
             default:

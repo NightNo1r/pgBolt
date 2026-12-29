@@ -1,9 +1,8 @@
-@* Поля args формы «Поставить» (§8): имя поля — args.{Path}, объекты — fieldset (рекурсивно), ошибки — у поля. *@
 @using PgBolt.Dashboard.Forms
 @using Microsoft.AspNetCore.Http
 @foreach (var f in Fields)
 {
-    var name = "args." + f.Path;
+    var name = f.FormKey;
     var value = Values?[name].ToString() ?? "";
     var required = f.Required && !f.Nullable;
     if (f.Kind == FieldKind.Object)
@@ -31,9 +30,12 @@
                             {
                                 <option value=""></option>
                             }
-                            @foreach (var option in f.EnumValues.OfType<string>())
+                            @foreach (var option in f.EnumValues)
                             {
-                                <option value="@option" selected="@(option == value)">@option</option>
+                                if (option is not null)
+                                {
+                                    <option value="@option" selected="@(option == value)">@option</option>
+                                }
                             }
                         </select>
                         break;

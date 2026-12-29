@@ -6,8 +6,14 @@ namespace PgBolt;
 /// </summary>
 public interface IQueueSettingsManager
 {
+    /// <summary>Lists all known queue settings records.</summary>
+    /// <param name="ct">Token for cancelling the operation.</param>
+    /// <returns>The list of queue settings.</returns>
     ValueTask<IReadOnlyList<QueueSettings>> ListAsync(CancellationToken ct = default);
 
+    /// <summary>Returns the settings record for the specified queue, if any.</summary>
+    /// <param name="queue">Name of the queue to query.</param>
+    /// <param name="ct">Token for cancelling the operation.</param>
     /// <returns>null if the queue has neither code-defined settings nor overrides.</returns>
     ValueTask<QueueSettings?> GetAsync(string queue, CancellationToken ct = default);
 
@@ -23,6 +29,8 @@ public interface IQueueSettingsManager
     ValueTask SetConcurrencyOverrideAsync(string queue, int? maxConcurrency, string? updatedBy = null, CancellationToken ct = default);
 
     /// <summary>Removes the concurrency override and restores the code-defined limit.</summary>
+    /// <param name="queue">Name of the queue to update.</param>
+    /// <param name="ct">Token for cancelling the operation.</param>
     ValueTask ResetConcurrencyOverrideAsync(string queue, CancellationToken ct = default);
 
     /// <summary>
@@ -36,7 +44,28 @@ public interface IQueueSettingsManager
     ValueTask SetWeightOverrideAsync(string queue, int? weight, string? updatedBy = null, CancellationToken ct = default);
 
     /// <summary>Removes the weight override and restores the code-defined weight.</summary>
+    /// <param name="queue">Name of the queue to update.</param>
+    /// <param name="ct">Token for cancelling the operation.</param>
     ValueTask ResetWeightOverrideAsync(string queue, CancellationToken ct = default);
+
+    /// <summary>Pauses dequeuing from the specified queue without overwriting its concurrency limit override.</summary>
+    /// <param name="queue">Name of the queue to pause.</param>
+    /// <param name="ct">Token for cancelling the operation.</param>
+    ValueTask PauseQueueAsync(string queue, CancellationToken ct = default) =>
+        throw new NotSupportedException();
+
+    /// <summary>Resumes dequeuing from a paused queue while preserving its concurrency limit override.</summary>
+    /// <param name="queue">Name of the queue to resume.</param>
+    /// <param name="ct">Token for cancelling the operation.</param>
+    ValueTask ResumeQueueAsync(string queue, CancellationToken ct = default) =>
+        throw new NotSupportedException();
+
+    /// <summary>Configures or clears the cluster-wide dispatch rate limit for the specified queue.</summary>
+    /// <param name="queue">Name of the queue to update.</param>
+    /// <param name="maxJobsPerSecond">Positive rate limit in jobs per second, or null to disable rate limiting.</param>
+    /// <param name="ct">Token for cancelling the operation.</param>
+    ValueTask SetClusterRateLimitAsync(string queue, double? maxJobsPerSecond, CancellationToken ct = default) =>
+        throw new NotSupportedException();
 
     /// <summary>Clears the cache in this process if caching is enabled.</summary>
     void InvalidateCache();

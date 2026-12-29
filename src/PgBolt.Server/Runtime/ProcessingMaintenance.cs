@@ -15,7 +15,8 @@ namespace PgBolt.Server.Runtime;
 /// </summary>
 internal sealed partial class ProcessingMaintenance(IServerStore store, IWakeupSignal wakeup, PgBoltProcessingOptions options,
     IPgBoltMaintenance maintenance, PgBoltOptions core, MonoClock clock, ILogger logger, PgBoltMetrics metrics, ClusterQueueStats cluster,
-    ClusterTableStats tables, RecurringDeclarations? recurring = null, ICompletionSignal? completions = null)
+    ClusterTableStats tables, RecurringDeclarations? recurring = null, ICompletionSignal? completions = null,
+    IJobArgsRedactor? redactor = null)
 {
     internal const int BatchSize = 1000;
     internal static readonly TimeSpan HousekeepingRetryDelay = TimeSpan.FromMinutes(1);
@@ -30,8 +31,10 @@ internal sealed partial class ProcessingMaintenance(IServerStore store, IWakeupS
     internal const int StatsTrimBatchSize = 10_000;
     internal const double StatsClaimFactor = 0.8;
     internal static readonly TimeSpan StatsErrorLogPeriod = TimeSpan.FromMinutes(1);
+    internal static readonly TimeSpan MaxErrorBackoff = TimeSpan.FromMinutes(1);
 
     private readonly LogThrottle _statsErrors = new(clock, StatsErrorLogPeriod);
+    private int _statsReadFailed;
 
     private readonly AsyncAutoResetEvent _resolverWake = new();
     private IDisposable? _completionSubscription;
@@ -55,16 +58,17 @@ internal sealed partial class ProcessingMaintenance(IServerStore store, IWakeupS
         var loops = new List<Task>();
         if (options.RunMaintenance)
         {
-            loops.Add(Task.Run(() => LoopAsync("promoter", PromoteOnceAsync, options.PromoterInterval)));
-            loops.Add(Task.Run(() => LoopAsync("sweeper", SweepOnceAsync, options.SweeperInterval)));
+            loops.Add(Task.Run(() => LoopAsync("promoter", PromoteOnceAsync, options.PromoterInterval, recordRun: true)));
+            loops.Add(Task.Run(() => LoopAsync("sweeper", SweepOnceAsync, options.SweeperInterval, recordRun: true)));
             loops.Add(Task.Run(() => LoopAsync("housekeeping", HousekeepingOnceAsync, options.MaintenancePollInterval)));
             _completionSubscription = completions?.Subscribe(_resolverWake.Set);
             loops.Add(Task.Run(() => LoopAsync("resolver", ResolveOnceAsync, options.ResolverInterval, _resolverWake,
-                ResolveOnTimerAsync)));
+                ResolveOnTimerAsync, recordRun: true)));
         }
-        loops.Add(Task.Run(() => LoopAsync("stats", StatsOnceAsync, options.StatsSnapshotInterval, errorLog: _statsErrors)));
+        loops.Add(Task.Run(() => LoopAsync("stats", StatsOnceAsync, options.StatsSnapshotInterval, errorLog: _statsErrors,
+            hasFailed: () => Interlocked.Exchange(ref _statsReadFailed, 0) != 0)));
         if (options.RunScheduler)
-            loops.Add(Task.Run(() => LoopAsync("scheduler", TickOnceAsync, options.SchedulerInterval)));
+            loops.Add(Task.Run(() => LoopAsync("scheduler", TickOnceAsync, options.SchedulerInterval, recordRun: true)));
         if (recurring is { HasSync: true })
             loops.Add(Task.Run(() => LoopAsync("recurring-sync", SyncOnceAsync, options.RecurringSyncInterval)));
         _loops = Task.WhenAll(loops);
@@ -91,16 +95,42 @@ internal sealed partial class ProcessingMaintenance(IServerStore store, IWakeupS
         return result.Promoted;
     }
 
-    /// <summary>Calls SweepExpiredLeasesAsync(1000) until a batch is smaller than the limit.</summary>
+    /// <summary>
+    /// Calls SweepExpiredLeasesAsync(1000, retryDelay), CancelExpiredBatchesAsync(1000), and
+    /// CancelExpiredJobsAsync(1000) until each batch is smaller than the limit.
+    /// </summary>
     internal async Task<int> SweepOnceAsync(CancellationToken ct)
     {
+        var effectiveRetryDelay = options.SweeperRetryDelay > TimeSpan.Zero
+            ? options.SweeperRetryDelay
+            : core.SweeperRetryDelay;
         var total = 0;
         while (true)
         {
-            var swept = await store.SweepExpiredLeasesAsync(BatchSize, ct);
+            var swept = await store.SweepExpiredLeasesAsync(BatchSize, effectiveRetryDelay, ct);
             total += swept;
             if (swept < BatchSize)
+            {
+                break;
+            }
+        }
+        while (true)
+        {
+            var cancelledBatches = await store.CancelExpiredBatchesAsync(BatchSize, ct);
+            total += cancelledBatches;
+            if (cancelledBatches < BatchSize)
+            {
+                break;
+            }
+        }
+        while (true)
+        {
+            var cancelledJobs = await store.CancelExpiredJobsAsync(BatchSize, ct);
+            total += cancelledJobs;
+            if (cancelledJobs < BatchSize)
+            {
                 return total;
+            }
         }
     }
 
@@ -160,15 +190,21 @@ internal sealed partial class ProcessingMaintenance(IServerStore store, IWakeupS
     {
         if (!_lagCheck.TryEnter())
             return;
-        if (await store.OldestCompletionAgeAsync(ct) is { } age && age > 10 * options.ResolverInterval)
-            Log.ResolverLagging(logger, age, options.ResolverInterval);
+        var age = await store.OldestCompletionAgeAsync(ct);
+        metrics.SetResolverLag(age?.TotalSeconds ?? 0);
+        if (age is { } lagging && lagging > 10 * options.ResolverInterval)
+            Log.ResolverLagging(logger, lagging, options.ResolverInterval);
     }
 
-    /// <summary>Runs consecutive tick transactions while the batch is full. Signals queues that received jobs.</summary>
+    /// <summary>
+    /// Runs up to <see cref="PgBoltProcessingOptions.SchedulerMaxBatchesPerTick"/> consecutive tick transactions while
+    /// batches are full, yielding between ticks to pace catch-up bursts. Signals queues that received jobs.
+    /// </summary>
     internal async Task<int> TickOnceAsync(CancellationToken ct)
     {
         var total = 0;
-        while (true)
+        var maxBatches = Math.Max(1, options.SchedulerMaxBatchesPerTick);
+        for (var batch = 0; batch < maxBatches; batch++)
         {
             var result = await store.TickRecurringAsync(SchedulerBatchSize, SchedulerMaxFires, options.EffectiveMisfireThreshold, ct);
             total += result.Fired;
@@ -177,8 +213,9 @@ internal sealed partial class ProcessingMaintenance(IServerStore store, IWakeupS
                 wakeup.Signal(queue);
             LogTick(result);
             if (!result.Full)
-                return total;
+                break;
         }
+        return total;
     }
 
     /// <summary>Periodically synchronizes the owner's set so it converges after a rolling deployment.</summary>
@@ -197,15 +234,30 @@ internal sealed partial class ProcessingMaintenance(IServerStore store, IWakeupS
     private void LogTick(RecurringTickResult result)
     {
         foreach (var error in result.Errors)
-            Log.RecurringFireFailed(logger, error.Id, error.Error, RecurringPlanner.RowErrorDelay);
+        {
+            metrics.RecurringEvent(RecurringEventKinds.Error);
+            var message = redactor is not null
+                ? OutcomeClassifier.RedactSafe(redactor, error.Id, error.Error)
+                : error.Error;
+            Log.RecurringFireFailed(logger, error.Id, message, RecurringPlanner.RowErrorDelay);
+        }
         foreach (var missed in result.Missed)
+        {
+            metrics.RecurringEvent(RecurringEventKinds.Misfire);
             Log.RecurringMisfireSkipped(logger, missed.Id, missed.FromUtc, missed.ToUtc);
+        }
         foreach (var id in result.OverlapSkipped)
+        {
+            metrics.RecurringEvent(RecurringEventKinds.OverlapSkipped);
             Log.RecurringOverlapSkipped(logger, id);
+        }
         foreach (var id in result.Waiting)
             Log.RecurringWaitingForPrevious(logger, id);
         foreach (var id in result.Exhausted)
+        {
+            metrics.RecurringEvent(RecurringEventKinds.Exhausted);
             Log.RecurringExhausted(logger, id);
+        }
     }
 
     /// <summary>
@@ -216,7 +268,14 @@ internal sealed partial class ProcessingMaintenance(IServerStore store, IWakeupS
     {
         var ran = 0;
         if (await RunTaskAsync("partitions", options.PartitionsInterval, EnsurePartitionsAsync, HousekeepingRetryDelay, ct))
+        {
             ran++;
+        }
+        else
+        {
+            // Another pod owns the partitions claim; clear any stale unhealthy state after our retry window.
+            metrics.ClearPartitionsStatusIfMissing(HousekeepingRetryDelay);
+        }
         if (await RunTaskAsync("servers", options.ServersCleanupInterval, RemoveDeadServersAsync, HousekeepingRetryDelay, ct))
             ran++;
         if (await RunTaskAsync("retention", options.RetentionInterval, ApplyRetentionAsync, errorRetryDelay: null, ct))
@@ -244,20 +303,21 @@ internal sealed partial class ProcessingMaintenance(IServerStore store, IWakeupS
         {
             if (!ct.IsCancellationRequested)
             {
-                await PublishQueueStatsAsync(ct);
-                await PublishTableStatsAsync(ct);
+                var queueOk = await PublishQueueStatsAsync(ct);
+                var tableOk = await PublishTableStatsAsync(ct);
+                Interlocked.Exchange(ref _statsReadFailed, !queueOk || !tableOk ? 1 : 0);
             }
         }
         return ran;
     }
 
     /// <summary>A failed read preserves the previous snapshot. Its original timestamp lets it expire and disappear.</summary>
-    private Task PublishQueueStatsAsync(CancellationToken ct) =>
+    private Task<bool> PublishQueueStatsAsync(CancellationToken ct) =>
         ReadStatsAsync("queue", StorageOperations.StatsRead, Log.QueueStatsReadFailed,
             async () => cluster.Publish(await store.ReadQueueStatsAsync(ct)), ct);
 
     /// <summary>A failed read preserves the previous values until they expire and disappear.</summary>
-    private Task PublishTableStatsAsync(CancellationToken ct) =>
+    private Task<bool> PublishTableStatsAsync(CancellationToken ct) =>
         ReadStatsAsync("table", StorageOperations.TableStatsRead, Log.TableStatsReadFailed,
             async () => tables.Update(await store.ReadTableStatsAsync(ct)), ct);
 
@@ -265,12 +325,13 @@ internal sealed partial class ProcessingMaintenance(IServerStore store, IWakeupS
     /// Reads gauge data. Shutdown cancellation propagates <see cref="OperationCanceledException"/> without recording a
     /// metric or log. Other failures record a metric and log at most once per minute.
     /// </summary>
-    private async Task ReadStatsAsync(string what, string operation, Action<ILogger, Exception> logFailure, Func<Task> read,
+    private async Task<bool> ReadStatsAsync(string what, string operation, Action<ILogger, Exception> logFailure, Func<Task> read,
         CancellationToken ct)
     {
         try
         {
             await read();
+            return true;
         }
         catch (Exception e) when (ct.IsCancellationRequested)
         {
@@ -281,6 +342,7 @@ internal sealed partial class ProcessingMaintenance(IServerStore store, IWakeupS
             metrics.StorageError(operation);
             if (_statsErrors.TryEnter())
                 logFailure(logger, e);
+            return false;
         }
     }
 
@@ -312,7 +374,7 @@ internal sealed partial class ProcessingMaintenance(IServerStore store, IWakeupS
         try
         {
             outcome = await run(ct);
-            result = outcome.Error is null ? MaintenanceResults.Ok : MaintenanceResults.Deferred;
+            result = outcome.Result ?? (outcome.Error is null ? MaintenanceResults.Ok : MaintenanceResults.Deferred);
         }
         catch (Exception e) when (ct.IsCancellationRequested)
         {
@@ -329,20 +391,27 @@ internal sealed partial class ProcessingMaintenance(IServerStore store, IWakeupS
             result = MaintenanceResults.Error;
         }
         metrics.MaintenanceRun(name, result, clock.Elapsed(started));
-        await store.CompleteMaintenanceAsync(name, claimedAt, outcome.Error, outcome.RetryDelay, ct);
+        await store.CompleteMaintenanceAsync(name, claimedAt, TextSanitizer.SanitizeAndTruncate(outcome.Error), outcome.RetryDelay, ct);
         return true;
     }
 
     private async Task<TaskOutcome> EnsurePartitionsAsync(CancellationToken ct)
     {
         var result = await maintenance.EnsurePartitionsAsync(null, ct);
+        metrics.SetPartitionsStatus(result.TodayPresent, result.HorizonDays);
         if (!result.TimedOut)
-            return TaskOutcome.Ok;
+        {
+            return result.TodayPresent
+                ? TaskOutcome.Ok
+                : new TaskOutcome("today_missing", HousekeepingRetryDelay, MaintenanceResults.TodayMissing);
+        }
         if (result.TodayPresent)
+        {
             Log.FuturePartitionsLockTimeout(logger, HousekeepingRetryDelay);
-        else
-            Log.TodayPartitionsMissing(logger, HousekeepingRetryDelay);
-        return new TaskOutcome("lock_timeout", HousekeepingRetryDelay);
+            return new TaskOutcome("lock_timeout", HousekeepingRetryDelay, MaintenanceResults.Deferred);
+        }
+        Log.TodayPartitionsMissing(logger, HousekeepingRetryDelay);
+        return new TaskOutcome("lock_timeout", HousekeepingRetryDelay, MaintenanceResults.TodayMissing);
     }
 
     private async Task<TaskOutcome> RemoveDeadServersAsync(CancellationToken ct)
@@ -371,16 +440,34 @@ internal sealed partial class ProcessingMaintenance(IServerStore store, IWakeupS
     /// Iteration to run after a timeout rather than a wake signal. Null uses once. The first iteration always uses once.
     /// </param>
     /// <param name="errorLog">Iteration error log rate limiter. Null logs every error.</param>
+    /// <param name="recordRun">When true, records maintenance run count and duration metrics per iteration.</param>
+    /// <param name="hasFailed">Optional check for non-throwing iteration failures that should still trigger backoff.</param>
     private async Task LoopAsync(string name, Func<CancellationToken, Task<int>> once, TimeSpan interval,
-        AsyncAutoResetEvent? wake = null, Func<CancellationToken, Task<int>>? onTimer = null, LogThrottle? errorLog = null)
+        AsyncAutoResetEvent? wake = null, Func<CancellationToken, Task<int>>? onTimer = null, LogThrottle? errorLog = null,
+        bool recordRun = false, Func<bool>? hasFailed = null)
     {
         var ct = _stop.Token;
         var timedOut = false;
+        var consecutiveFailures = 0;
+        var throttle = errorLog ?? new LogThrottle(clock, StatsErrorLogPeriod);
         while (!ct.IsCancellationRequested)
         {
+            var started = recordRun ? clock.Now : 0;
             try
             {
                 await (timedOut && onTimer is not null ? onTimer(ct) : once(ct));
+                if (hasFailed?.Invoke() == true)
+                {
+                    consecutiveFailures++;
+                }
+                else
+                {
+                    consecutiveFailures = 0;
+                }
+                if (recordRun)
+                {
+                    metrics.MaintenanceRun(name, MaintenanceResults.Ok, clock.Elapsed(started));
+                }
             }
             catch (Exception) when (ct.IsCancellationRequested)
             {
@@ -388,18 +475,33 @@ internal sealed partial class ProcessingMaintenance(IServerStore store, IWakeupS
             }
             catch (Exception e)
             {
+                consecutiveFailures++;
+                if (recordRun)
+                {
+                    metrics.MaintenanceRun(name, MaintenanceResults.Error, clock.Elapsed(started));
+                }
                 metrics.StorageError(name);
-                if (errorLog?.TryEnter() ?? true)
+                if (throttle.TryEnter())
                     Log.MaintenanceLoopIterationFailed(logger, e, name);
             }
 
             try
             {
-                var delay = interval * (1 + IntervalJitter * (2 * NextRandom() - 1));
-                var pause = wake is null ? Task.Delay(delay, clock.Time, ct) : wake.WaitAsync(delay, clock.Time, ct);
-                Interlocked.Increment(ref _idleWaits);
-                await pause;
-                timedOut = pause is not Task<bool> { Result: true };
+                var baseDelay = ComputeBackoffDelay(interval, consecutiveFailures);
+                var delay = baseDelay * (1 + IntervalJitter * (2 * NextRandom() - 1));
+                if (wake is null)
+                {
+                    var pause = Task.Delay(delay, clock.Time, ct);
+                    Interlocked.Increment(ref _idleWaits);
+                    await pause;
+                    timedOut = true;
+                }
+                else
+                {
+                    var pause = wake.WaitAsync(delay, clock.Time, ct);
+                    Interlocked.Increment(ref _idleWaits);
+                    timedOut = !await pause;
+                }
             }
             catch (OperationCanceledException)
             {
@@ -408,8 +510,21 @@ internal sealed partial class ProcessingMaintenance(IServerStore store, IWakeupS
         }
     }
 
+    internal static TimeSpan ComputeBackoffDelay(TimeSpan interval, int consecutiveFailures)
+    {
+        if (consecutiveFailures <= 0 || interval >= MaxErrorBackoff)
+        {
+            return interval;
+        }
+        var shift = Math.Min(consecutiveFailures - 1, 30);
+        var multiplier = 1L << shift;
+        return interval.Ticks > MaxErrorBackoff.Ticks / multiplier
+            ? MaxErrorBackoff
+            : TimeSpan.FromTicks(Math.Min(interval.Ticks * multiplier, MaxErrorBackoff.Ticks));
+    }
+
     /// <summary>Maintenance task result for CompleteMaintenanceAsync. A null/null pair indicates success.</summary>
-    private readonly record struct TaskOutcome(string? Error, TimeSpan? RetryDelay)
+    private readonly record struct TaskOutcome(string? Error, TimeSpan? RetryDelay, string? Result = null)
     {
         public static TaskOutcome Ok => default;
     }

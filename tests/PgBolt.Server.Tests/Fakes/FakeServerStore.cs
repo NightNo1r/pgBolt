@@ -25,6 +25,8 @@ internal sealed class FakeServerStore : IServerStore
     public Func<string, int, CancellationToken, Task<LimitedDequeueResult>> OnDequeueLimited { get; set; } =
         (_, _, _) => Task.FromResult(new LimitedDequeueResult([], false));
 
+    public Func<string, int, double?, CancellationToken, Task<LimitedDequeueResult>>? OnDequeueLimitedWithRate { get; set; }
+
     public Func<IReadOnlyList<QueueDefault>, string, CancellationToken, Task<IReadOnlyList<QueueDefaultConflict>>> OnSyncQueueDefaults { get; set; } =
         (_, _, _) => Task.FromResult<IReadOnlyList<QueueDefaultConflict>>([]);
 
@@ -53,6 +55,21 @@ internal sealed class FakeServerStore : IServerStore
         (_, _) => Task.FromResult(new PromoteResult(0, []));
 
     public Func<int, CancellationToken, Task<int>> OnSweep { get; set; } = (_, _) => Task.FromResult(0);
+
+    public Func<int, TimeSpan, CancellationToken, Task<int>>? OnSweepWithDelay { get; set; }
+
+    public Func<int, CancellationToken, Task<int>> OnCancelExpiredBatches { get; set; } = (_, _) => Task.FromResult(0);
+
+    public Func<int, CancellationToken, Task<int>> OnCancelExpiredJobs { get; set; } = (_, _) => Task.FromResult(0);
+
+    public Func<Guid, int, string?, CancellationToken, Task<bool>> OnUpdateProgress { get; set; } =
+        (_, _, _, _) => Task.FromResult(true);
+
+    public Func<Guid, ReadOnlyMemory<byte>, CancellationToken, Task<bool>> OnSaveCheckpoint { get; set; } =
+        (_, _, _) => Task.FromResult(true);
+
+    public Func<LeasedJob, string, IReadOnlyDictionary<string, string>, JobEventKind, string?, CancellationToken, Task> OnEnqueueDeadLetter { get; set; } =
+        (_, _, _, _, _, _) => Task.CompletedTask;
 
     public Func<IReadOnlyList<string>, CancellationToken, Task<IReadOnlyList<string>>> OnJobTypeNames { get; set; } =
         (_, _) => Task.FromResult<IReadOnlyList<string>>([]);
@@ -100,6 +117,15 @@ internal sealed class FakeServerStore : IServerStore
     {
         Calls.Enqueue(new StoreCall("DequeueLimited", Detail: (queue, max, serverId, lease)));
         return OnDequeueLimited(queue, max, ct);
+    }
+
+    public Task<LimitedDequeueResult> DequeueLimitedAsync(string queue, int max, Guid serverId, TimeSpan lease, CancellationToken ct,
+        double? clusterMaxJobsPerSecond)
+    {
+        Calls.Enqueue(new StoreCall("DequeueLimitedRate", Detail: (queue, max, serverId, lease, clusterMaxJobsPerSecond)));
+        return OnDequeueLimitedWithRate is not null
+            ? OnDequeueLimitedWithRate(queue, max, clusterMaxJobsPerSecond, ct)
+            : OnDequeueLimited(queue, max, ct);
     }
 
     public Task<IReadOnlyList<Guid>> AckAsync(Guid serverId, IReadOnlyList<LeaseRef> leases, CancellationToken ct)
@@ -165,6 +191,43 @@ internal sealed class FakeServerStore : IServerStore
     {
         Calls.Enqueue(new StoreCall("Sweep", Detail: batchSize));
         return OnSweep(batchSize, ct);
+    }
+
+    public Task<int> SweepExpiredLeasesAsync(int batchSize, TimeSpan retryDelay, CancellationToken ct)
+    {
+        Calls.Enqueue(new StoreCall("Sweep", Detail: batchSize));
+        return OnSweepWithDelay is not null ? OnSweepWithDelay(batchSize, retryDelay, ct) : OnSweep(batchSize, ct);
+    }
+
+    public Task<int> CancelExpiredBatchesAsync(int limit, CancellationToken ct)
+    {
+        Calls.Enqueue(new StoreCall("CancelExpiredBatches", Detail: limit));
+        return OnCancelExpiredBatches(limit, ct);
+    }
+
+    public Task<int> CancelExpiredJobsAsync(int limit, CancellationToken ct)
+    {
+        Calls.Enqueue(new StoreCall("CancelExpiredJobs", Detail: limit));
+        return OnCancelExpiredJobs(limit, ct);
+    }
+
+    public Task<bool> UpdateProgressAsync(Guid jobId, int percent, string? message, CancellationToken ct)
+    {
+        Calls.Enqueue(new StoreCall("UpdateProgress", jobId, Detail: (percent, message)));
+        return OnUpdateProgress(jobId, percent, message, ct);
+    }
+
+    public Task<bool> SaveCheckpointAsync(Guid jobId, ReadOnlyMemory<byte> checkpointUtf8, CancellationToken ct)
+    {
+        Calls.Enqueue(new StoreCall("SaveCheckpoint", jobId, Detail: checkpointUtf8));
+        return OnSaveCheckpoint(jobId, checkpointUtf8, ct);
+    }
+
+    public Task EnqueueDeadLetterAsync(LeasedJob job, string deadLetterQueue, IReadOnlyDictionary<string, string> headers,
+        JobEventKind failureKind, string? errorMessage, CancellationToken ct)
+    {
+        Calls.Enqueue(new StoreCall("EnqueueDeadLetter", job.Id, job.LeaseId, (deadLetterQueue, headers, failureKind, errorMessage)));
+        return OnEnqueueDeadLetter(job, deadLetterQueue, headers, failureKind, errorMessage, ct);
     }
 
     public Task<IReadOnlyList<string>> PublishJobTypesAsync(IReadOnlyList<JobTypeRecord> types, string publishedBy, CancellationToken ct)

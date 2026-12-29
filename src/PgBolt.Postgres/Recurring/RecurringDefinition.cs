@@ -21,11 +21,13 @@ internal sealed record RecurringDefinition(
 
     /// <summary>Validates everything except the job type and arguments (§4.2). Code-defined schedules validate these on first
     /// synchronization.</summary>
-    public static void Validate(string id, string cron, RecurringJobOptions? options) => _ = Normalize(id, cron, options);
+    public static void Validate(string id, string cron, RecurringJobOptions? options, TimeProvider? timeProvider = null) =>
+        _ = Normalize(id, cron, options, timeProvider);
 
-    public static RecurringDefinition Create(string id, string type, string argsJson, string cron, RecurringJobOptions? options)
+    public static RecurringDefinition Create(string id, string type, string argsJson, string cron, RecurringJobOptions? options,
+        TimeProvider? timeProvider = null)
     {
-        var n = Normalize(id, cron, options);
+        var n = Normalize(id, cron, options, timeProvider);
         ArgumentException.ThrowIfNullOrEmpty(type);
         ArgumentNullException.ThrowIfNull(argsJson);
         return new RecurringDefinition(id, type, argsJson, cron, n.TimeZone, n.Misfire, n.CatchUpWindow, n.Overlap,
@@ -34,7 +36,7 @@ internal sealed record RecurringDefinition(
 
     public CronSchedule Schedule() => CronSchedule.Parse(Cron, TimeZone);
 
-    private static Normalized Normalize(string id, string cron, RecurringJobOptions? options)
+    private static Normalized Normalize(string id, string cron, RecurringJobOptions? options, TimeProvider? timeProvider)
     {
         options ??= Defaults;
         if (string.IsNullOrEmpty(id) || id.Length > MaxIdLength)
@@ -52,7 +54,8 @@ internal sealed record RecurringDefinition(
         {
             throw new ArgumentException($"Invalid cron '{cron}' in time zone '{timeZone}': {e.Message}", nameof(cron), e);
         }
-        if (schedule.After(DateTime.UtcNow) is null)
+        var nowUtc = (timeProvider ?? TimeProvider.System).GetUtcNow().UtcDateTime;
+        if (schedule.After(nowUtc) is null)
             throw new ArgumentException($"Cron '{cron}' has no future occurrences.", nameof(cron));
 
         var window = TimeSpan.FromTicks(options.CatchUpWindow.Ticks / TimeSpan.TicksPerMicrosecond * TimeSpan.TicksPerMicrosecond);

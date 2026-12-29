@@ -1,12 +1,15 @@
+@{
+    var lang = Context.Language;
+}
 <tr>
-    <td><a href="recurring/item?id=@Uri.EscapeDataString(Row.Id)">@Row.Id</a>@if (Row.Paused) { <span class="muted"> paused</span> }</td>
+    <td><a href="recurring/item?id=@Uri.EscapeDataString(Row.Id)">@Row.Id</a>@if (Row.Paused) { <span class="muted"> @DashboardText.PausedLower(lang)</span> }</td>
     <td>@Row.Type</td>
     <td>@Row.Cron</td>
     <td>@Row.TimeZone</td>
     <td>@Row.Owner</td>
     <td><Time Utc="Row.NextFireAt" /></td>
-    <td><Time Utc="Row.LastFireAt" />@if (Row.LastJobId is { } last) { <text> </text><a href="jobs/@last">job</a> }</td>
-    <td>@if (Row.LastError is { } error) { <pre>@error</pre> }</td>
+    <td><Time Utc="Row.LastFireAt" />@if (Row.LastJobId is { } last) { <text> </text><a href="jobs/@last">@DashboardText.JobLink(lang)</a> }</td>
+    <td>@if (Row.LastError is { } error) { @if (Context.HideExceptionStackTraces) { <span class="muted">@DashboardText.Redacted(lang)</span> } else { <pre>@JobCard.FormatException(Row.Type, error, Context)</pre> } }</td>
     @if (Context.CanAct)
     {
         <td><RecurringActions Id="@Row.Id" Paused="Row.Paused" Owner="@Row.Owner" View="row" Context="Context" /></td>

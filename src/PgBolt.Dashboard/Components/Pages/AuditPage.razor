@@ -1,0 +1,80 @@
+@using Microsoft.AspNetCore.WebUtilities
+@using PgBolt.Postgres.Storage
+@{
+    var lang = Context.Language;
+    var baseUrl = BuildBaseUrl();
+}
+<h1>@DashboardText.NavAudit(lang)</h1>
+<form class="pgbolt-filter" method="get" action="audit" hx-push-url="true">
+    <input name="actor" value="@Actor" placeholder="@DashboardText.FilterByActorPlaceholder(lang)">
+    <input name="targetType" value="@TargetType" placeholder="@DashboardText.FilterByTargetTypePlaceholder(lang)">
+    <input name="targetId" value="@TargetId" placeholder="@DashboardText.FilterByTargetIdPlaceholder(lang)">
+    <button>@DashboardText.Apply(lang)</button>
+    <a href="@baseUrl">@DashboardText.Refresh(lang)</a>
+</form>
+<div class="pgbolt-table-wrap">
+    <table>
+        <thead>
+            <tr>
+                <th>@DashboardText.TimeHeader(lang)</th>
+                <th>@DashboardText.ActorHeader(lang)</th>
+                <th>@DashboardText.ActionsHeader(lang)</th>
+                <th>@DashboardText.TargetHeader(lang)</th>
+                <th>@DashboardText.ClientIpHeader(lang)</th>
+                <th>@DashboardText.TraceIdHeader(lang)</th>
+                <th>@DashboardText.DetailsHeader(lang)</th>
+            </tr>
+        </thead>
+        <tbody>
+            @foreach (var entry in Entries)
+            {
+                <tr>
+                    <td><Time Utc="entry.At.UtcDateTime" /></td>
+                    <td>@entry.Actor</td>
+                    <td>@entry.Action</td>
+                    <td>@entry.TargetType@if (!string.IsNullOrEmpty(entry.TargetId)) { <text>: @entry.TargetId</text> }</td>
+                    <td>@(entry.ClientIp ?? "—")</td>
+                    <td>@(entry.TraceId ?? "—")</td>
+                    <td>@if (!string.IsNullOrEmpty(entry.Details)) { <pre>@JobCard.FormatException("*", entry.Details, Context)</pre> }</td>
+                </tr>
+            }
+            @if (Entries.Count == 0)
+            {
+                <tr><td colspan="7" class="muted">@DashboardText.NoAuditLogs(lang)</td></tr>
+            }
+        </tbody>
+    </table>
+</div>
+@if (NextBeforeId is { } next)
+{
+    <p class="pgbolt-pager">
+        <a href="@QueryHelpers.AddQueryString(baseUrl, "beforeId", next.ToString(System.Globalization.CultureInfo.InvariantCulture))">@DashboardText.NextPage(lang)</a>
+    </p>
+}
+
+@code {
+    [Parameter] public IReadOnlyList<AuditLogRow> Entries { get; set; } = [];
+    [Parameter] public long? NextBeforeId { get; set; }
+    [Parameter] public string? Actor { get; set; }
+    [Parameter] public string? TargetType { get; set; }
+    [Parameter] public string? TargetId { get; set; }
+    [Parameter] public DashboardContext Context { get; set; } = null!;
+
+    private string BuildBaseUrl()
+    {
+        var url = "audit";
+        if (Actor is not null)
+        {
+            url = QueryHelpers.AddQueryString(url, "actor", Actor);
+        }
+        if (TargetType is not null)
+        {
+            url = QueryHelpers.AddQueryString(url, "targetType", TargetType);
+        }
+        if (TargetId is not null)
+        {
+            url = QueryHelpers.AddQueryString(url, "targetId", TargetId);
+        }
+        return url;
+    }
+}

@@ -16,6 +16,7 @@ Telemetry adds little overhead without subscribers. See [Overhead](#overhead).
 - [Cardinality](#cardinality)
 - [Logs](#logs)
 - [PromQL examples](#promql-examples)
+- [Grafana dashboard, alerts, and runbooks](#turnkey-monitoring-assets)
 - [Overhead](#overhead)
 
 ## Setup
@@ -30,7 +31,10 @@ The package has no references to `PgBolt.Postgres` or `PgBolt.Server`.
 builder.Services.AddOpenTelemetry()                               // OpenTelemetry.Extensions.Hosting package
     .ConfigureResource(r => r.AddService("orders-worker"))        // sets service.instance.id, see below
     .WithTracing(t => t.AddPgBoltInstrumentation().AddOtlpExporter())
-    .WithMetrics(m => m.AddPgBoltInstrumentation().AddOtlpExporter());
+    .WithMetrics(m => m
+        .AddPgBoltInstrumentation(o => o.CardinalityLimit = 5000) // optional cardinality limit
+        .AddMeter("Npgsql")                                       // connection pool saturation telemetry
+        .AddOtlpExporter());
 ```
 
 - `TracerProviderBuilder.AddPgBoltInstrumentation()` subscribes the provider to the `PgBolt` activity source.
@@ -81,7 +85,7 @@ Each execution attempt gets a separate consumer span under the same parent. Jobs
 
 ### Connecting execution to enqueue
 
-The `jobs.trace_parent` column stores the W3C `traceparent`. PgBolt does not propagate `tracestate` or baggage.
+The `jobs.trace_parent`, `jobs.trace_state`, and `jobs.baggage` columns propagate W3C `traceparent`, `tracestate`, and `baggage` across enqueue and execution (schema V004+).
 
 - When a call has a producer span, PgBolt stores its ID. The consumer span uses the producer as its **remote parent**. This parent-child relationship, instead of an
   `ActivityLink`, keeps the entire path in one trace, from HTTP through enqueue and execution to calls made by the job (HttpClient, Npgsql).
@@ -134,19 +138,35 @@ Exact names depend on the exporter and its translation settings.
 |---|---|---|---|
 | `pgbolt.job.enqueued` | Counter, `{job}` | `pgbolt.queue`, `pgbolt.job.type`, `pgbolt.enqueue.result` = `created` / `duplicate` | Client-enqueued jobs from enqueue, workflow submission, or recurring `TriggerAsync` |
 | `pgbolt.recurring.fired` | Counter, `{job}` | — | Jobs enqueued by a scheduler tick |
+| `pgbolt.recurring.events` | Counter, `{event}` | `pgbolt.recurring.event.kind` = `misfire` / `error` / `overlap_skipped` / `exhausted` | Recurring scheduler lifecycle events |
 | `pgbolt.job.duration` | Histogram, `s` | `pgbolt.queue`, `pgbolt.job.type`, `pgbolt.job.outcome` | Duration of one execution attempt |
 | `pgbolt.job.wait_time` | Histogram, `s` | `pgbolt.queue`, `pgbolt.job.type` | Time from `run_at` to lease acquisition |
+| `pgbolt.client.enqueue.duration` | Histogram, `s` | `pgbolt.queue`, `pgbolt.job.type` | Client enqueue API call duration |
 | `pgbolt.job.outcome.dropped` | Counter, `{job}` | `pgbolt.queue`, `pgbolt.drop.reason` = `lease_lost` / `abandoned` / `stopped` / `send_timeout` | Outcomes the runtime could not apply |
+| `pgbolt.job.ignored_cancellations` | ObservableGauge, `{job}` | `pgbolt.server.name` | Running jobs currently ignoring cancellation tokens |
+| `pgbolt.lease.heartbeat_lost` | ObservableGauge, `1` | `pgbolt.server.name` | `1` while a virtual server's lease heartbeat is lost, else `0` |
+| `pgbolt.completion_sink.pending` | ObservableGauge, `{job}` | `pgbolt.server.name` | Completed job outcomes buffered awaiting PostgreSQL delivery |
+| `pgbolt.resolver.lag` | ObservableGauge, `s` | — | Age of the oldest unprocessed workflow completion signal |
+| `pgbolt.partitions.today_missing` | ObservableGauge, `1` | — | `1` if today's UTC partition is missing, else `0` |
+| `pgbolt.partitions.horizon_days` | ObservableGauge, `d` | — | Days ahead of prepared future UTC partitions |
 | `pgbolt.worker.active` | ObservableUpDownCounter, `{worker}` | `pgbolt.server.name`, `pgbolt.queue` | Occupied queue slots |
 | `pgbolt.worker.capacity` | ObservableUpDownCounter, `{worker}` | `pgbolt.server.name` | Virtual server capacity, including `Workers` and the sum of `Reserved` slots |
 | `pgbolt.storage.errors` | Counter, `{error}` | `pgbolt.storage.operation` | Caught database access errors |
-| `pgbolt.maintenance.runs` | Counter, `{run}` | `pgbolt.maintenance.task`, `pgbolt.maintenance.result` = `ok` / `error` / `deferred` | Maintenance task runs |
+| `pgbolt.storage.retries` | Counter, `{retry}` | `error.type` | Transient client storage retry attempts |
+| `pgbolt.client.errors` | Counter, `{error}` | `pgbolt.storage.operation`, `error.type` | Client API errors by operation and exception type |
+| `pgbolt.maintenance.runs` | Counter, `{run}` | `pgbolt.maintenance.task`, `pgbolt.maintenance.result` = `ok` / `error` / `deferred` / `today_missing` | Maintenance task runs |
 | `pgbolt.maintenance.duration` | Histogram, `s` | `pgbolt.maintenance.task` | Duration of a maintenance task run |
 | `pgbolt.retention.deferred` | Counter, `{partition}` | `pgbolt.retention.reason` | Partitions retention could not process in this pass |
+| `pgbolt.retention.attached_partitions` | ObservableGauge, `{partition}` | — | Currently attached `jobs` partitions |
+| `pgbolt.retention.attached_event_partitions` | ObservableGauge, `{partition}` | — | Currently attached `job_events` partitions |
+| `pgbolt.retention.pinned_partitions` | ObservableGauge, `{partition}` | — | Attached `jobs` partitions pinned by live jobs |
 
-Prometheus names are `pgbolt_job_enqueued_total`, `pgbolt_recurring_fired_total`, `pgbolt_job_duration_seconds_{bucket,sum,count}`,
-`pgbolt_job_wait_time_seconds_*`, `pgbolt_job_outcome_dropped_total`, `pgbolt_worker_active`, `pgbolt_worker_capacity`,
-`pgbolt_storage_errors_total`, `pgbolt_maintenance_runs_total`, `pgbolt_maintenance_duration_seconds_*`, and `pgbolt_retention_deferred_total`.
+Prometheus names are `pgbolt_job_enqueued_total`, `pgbolt_recurring_fired_total`, `pgbolt_recurring_events_total`, `pgbolt_job_duration_seconds_{bucket,sum,count}`,
+`pgbolt_job_wait_time_seconds_*`, `pgbolt_client_enqueue_duration_seconds_*`, `pgbolt_job_outcome_dropped_total`, `pgbolt_job_ignored_cancellations`,
+`pgbolt_lease_heartbeat_lost`, `pgbolt_completion_sink_pending`, `pgbolt_resolver_lag_seconds`, `pgbolt_partitions_today_missing`, `pgbolt_partitions_horizon_days`,
+`pgbolt_worker_active`, `pgbolt_worker_capacity`, `pgbolt_storage_errors_total`, `pgbolt_storage_retries_total`, `pgbolt_client_errors_total`,
+`pgbolt_maintenance_runs_total`, `pgbolt_maintenance_duration_seconds_*`, `pgbolt_retention_deferred_total`, `pgbolt_retention_attached_partitions`,
+`pgbolt_retention_attached_event_partitions`, and `pgbolt_retention_pinned_partitions`.
 Tags become labels with underscores, such as `pgbolt_queue` and `pgbolt_job_outcome`.
 
 **`pgbolt.job.enqueued`.** Counts rows. Each call records one measurement per combination of queue, job type, and result, since workflow nodes
@@ -194,7 +214,7 @@ Errors inside maintenance tasks count toward `pgbolt.maintenance.runs` with `res
 
 **Histogram bucket boundaries** are fixed and identical across pods, so `histogram_quantile` over `sum by (le)` is valid.
 
-- `pgbolt.job.duration`, `pgbolt.job.wait_time`, in seconds, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600, 1800, 3600.
+- `pgbolt.job.duration`, `pgbolt.job.wait_time`, `pgbolt.client.enqueue.duration`, in seconds, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600, 1800, 3600.
 - `pgbolt.maintenance.duration`, in seconds, 0.01, 0.05, 0.1, 0.5, 1, 5, 10, 30, 60, 300.
 
 ## Cluster metrics and aggregation
@@ -298,15 +318,12 @@ Tags exclude individual job, batch, and server IDs.
 By default, the OTel .NET SDK keeps up to 2000 series per metric and records excess values in an overflow series.
 If you have hundreds of job types, estimate the series count first and raise `CardinalityLimit` if needed.
 
-`MeterProviderBuilder.AddPgBoltInstrumentation()` already adds bucket views for `pgbolt.job.duration`, `pgbolt.job.wait_time`, and
-`pgbolt.maintenance.duration`. A second view for the same instrument creates a **duplicate metric**.
-To raise the limit, subscribe without `AddPgBoltInstrumentation()`. The instruments supply their own bucket boundaries.
+`MeterProviderBuilder.AddPgBoltInstrumentation(o => o.CardinalityLimit = ...)` applies the configured limit to every PgBolt metric stream
+and keeps the explicit histogram bucket views on `pgbolt.job.duration`, `pgbolt.job.wait_time`, `pgbolt.client.enqueue.duration`, and
+`pgbolt.maintenance.duration` without creating duplicate streams.
 
 ```csharp
-metrics
-    .AddMeter(PgBoltDiagnostics.MeterName)
-    .AddView(PgBoltDiagnostics.Instruments.JobDuration, new MetricStreamConfiguration { CardinalityLimit = 5000 })
-    .AddView(PgBoltDiagnostics.Instruments.JobWaitTime, new MetricStreamConfiguration { CardinalityLimit = 5000 });
+metrics.AddPgBoltInstrumentation(options => options.CardinalityLimit = 5000);
 ```
 
 ## Logs
@@ -585,6 +602,16 @@ Use this alert when pods with servers are running. Idle queues retain a zero-val
 ```promql
 absent(pgbolt_cluster_queue_jobs)
 ```
+
+## Turnkey monitoring assets
+
+Ready-to-import monitoring definitions and incident playbooks live in the repository:
+
+- **Grafana dashboard:** [monitoring/grafana/pgbolt-dashboard.json](../monitoring/grafana/pgbolt-dashboard.json) (uses a `$datasource` Prometheus variable and exact `PgBoltDiagnostics.Instruments` names plus `db_client_connections_usage`).
+- **Prometheus alert rules:** [monitoring/prometheus/pgbolt-alerts.yaml](../monitoring/prometheus/pgbolt-alerts.yaml) (partition safety, heartbeat loss, sink backlog, resolver lag, queue age, failure/storage error rates, ignored cancellations, queue bloat, and Npgsql pool saturation).
+- **SRE runbooks:** [docs/runbooks.md](runbooks.md) (triage SQL, immediate mitigation, and root-cause fixes for every alert).
+
+To monitor connection pool saturation alongside PgBolt metrics, subscribe to Npgsql's built-in meter (`.AddMeter("Npgsql")`), which exports `db.client.connections.usage` (`db_client_connections_usage` in Prometheus) and `db.client.connections.pending_requests`.
 
 ## Overhead
 

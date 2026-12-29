@@ -6,5 +6,6 @@ namespace PgBolt.Server;
 public sealed class JobExecutorNotFoundException(string jobName)
     : Exception($"No executor is registered for job type '{jobName}'.")
 {
+    /// <summary>Registered job type name that had no matching executor.</summary>
     public string JobName { get; } = jobName;
 }

@@ -36,25 +36,28 @@ public sealed partial class PgBoltStore
           AND (p.default_max_concurrency IS DISTINCT FROM u.lim OR p.default_weight IS DISTINCT FROM u.weight)
         """;
 
-    /// <summary>Effective concurrency limit in queue_settings. An override takes precedence over the code-defined value. NULL means
-    /// unlimited.</summary>
+    /// <summary>Effective concurrency limit in queue_settings. Explicit pause overrides limits to 0; otherwise an override takes precedence over
+    /// the code-defined value. NULL means unlimited.</summary>
     private const string EffectiveLimit =
-        "CASE WHEN override_concurrency_set THEN override_max_concurrency ELSE default_max_concurrency END";
+        "CASE WHEN paused THEN 0 WHEN override_concurrency_set THEN override_max_concurrency ELSE default_max_concurrency END";
 
     private const string ActiveQueueSettingsTemplate = $$"""
-        SELECT queue, lim, weight FROM (
+        SELECT queue, lim, weight, paused, max_jobs_per_second FROM (
             SELECT queue, {{EffectiveLimit}} AS lim,
-                   CASE WHEN override_weight_set THEN override_weight ELSE default_weight END AS weight
+                   CASE WHEN override_weight_set THEN override_weight ELSE default_weight END AS weight,
+                   paused,
+                   max_jobs_per_second
             FROM {schema}.queue_settings
         ) s
-        WHERE lim IS NOT NULL OR weight IS NOT NULL
+        WHERE lim IS NOT NULL OR weight IS NOT NULL OR paused OR max_jobs_per_second IS NOT NULL
         ORDER BY queue
         """;
 
     private const string QueueSettingsColumns = """
         queue, default_max_concurrency, default_weight, default_published_by,
         override_concurrency_set, override_max_concurrency, override_concurrency_updated_by, override_concurrency_updated_at,
-        override_weight_set, override_weight, override_weight_updated_by, override_weight_updated_at
+        override_weight_set, override_weight, override_weight_updated_by, override_weight_updated_at,
+        paused, max_jobs_per_second
         """;
 
     private const string ListQueueSettingsTemplate = "SELECT " + QueueSettingsColumns + " FROM {schema}.queue_settings ORDER BY queue";
@@ -89,6 +92,18 @@ public sealed partial class PgBoltStore
         WHERE queue = @queue
         """;
 
+    private const string SetQueuePausedTemplate = """
+        INSERT INTO {schema}.queue_settings (queue, paused)
+        VALUES (@queue, @paused)
+        ON CONFLICT (queue) DO UPDATE SET paused = EXCLUDED.paused
+        """;
+
+    private const string SetClusterRateLimitTemplate = """
+        INSERT INTO {schema}.queue_settings (queue, max_jobs_per_second)
+        VALUES (@queue, @rate)
+        ON CONFLICT (queue) DO UPDATE SET max_jobs_per_second = EXCLUDED.max_jobs_per_second
+        """;
+
     private string SyncQueueDefaultsSql => field ??= Render(SyncQueueDefaultsTemplate);
     private string ActiveQueueSettingsSql => field ??= Render(ActiveQueueSettingsTemplate);
     private string ListQueueSettingsSql => field ??= Render(ListQueueSettingsTemplate);
@@ -97,6 +112,8 @@ public sealed partial class PgBoltStore
     private string ResetConcurrencyOverrideSql => field ??= Render(ResetConcurrencyOverrideTemplate);
     private string SetWeightOverrideSql => field ??= Render(SetWeightOverrideTemplate);
     private string ResetWeightOverrideSql => field ??= Render(ResetWeightOverrideTemplate);
+    private string SetQueuePausedSql => field ??= Render(SetQueuePausedTemplate);
+    private string SetClusterRateLimitSql => field ??= Render(SetClusterRateLimitTemplate);
 
     /// <summary>
     /// Publishes code-defined queue defaults. Entries in <paramref name="defaults"/> are unique by <see cref="QueueDefault.Queue"/>. SQL ORDER BY
@@ -105,47 +122,116 @@ public sealed partial class PgBoltStore
     public Task<IReadOnlyList<QueueDefaultConflict>> SyncQueueDefaultsAsync(IReadOnlyList<QueueDefault> defaults, string publishedBy, CancellationToken ct)
     {
         if (defaults.Count == 0)
+        {
             return Task.FromResult<IReadOnlyList<QueueDefaultConflict>>([]);
+        }
 
-        var queues = defaults.Select(d => d.Queue).ToArray();
-        var limits = defaults.Select(d => d.MaxConcurrency).ToArray();
-        var weights = defaults.Select(d => d.Weight).ToArray();
-        return QueryAsync<IReadOnlyList<QueueDefaultConflict>>(SyncQueueDefaultsSql, ps =>
+        var count = defaults.Count;
+        var queues = new string[count];
+        var limits = new int?[count];
+        var weights = new int?[count];
+        for (var i = 0; i < count; i++)
+        {
+            var d = defaults[i];
+            queues[i] = d.Queue;
+            limits[i] = d.MaxConcurrency;
+            weights[i] = d.Weight;
+        }
+
+        return QueryAsync(
+            SyncQueueDefaultsSql,
+            (Queues: queues, Limits: limits, Weights: weights, PublishedBy: publishedBy),
+            static (ps, s) =>
             {
-                P.Add(ps, "queues", queues);
-                P.Add(ps, "limits", limits, NpgsqlDbType.Array | NpgsqlDbType.Integer);
-                P.Add(ps, "weights", weights, NpgsqlDbType.Array | NpgsqlDbType.Integer);
-                P.Add(ps, "published_by", publishedBy);
+                P.Add(ps, "queues", s.Queues);
+                P.Add(ps, "limits", s.Limits, NpgsqlDbType.Array | NpgsqlDbType.Integer);
+                P.Add(ps, "weights", s.Weights, NpgsqlDbType.Array | NpgsqlDbType.Integer);
+                P.Add(ps, "published_by", s.PublishedBy);
             },
-            async (r, c) => await r.ReadAllAsync(static r => new QueueDefaultConflict(
-                r.GetString(0), r.GetNullableValue<int>(1), r.GetNullableValue<int>(2), r.GetString(3)), c), ct);
+            static (r, _, c) => r.ReadListAsync(static r => new QueueDefaultConflict(
+                r.GetString(0), r.GetNullableValue<int>(1), r.GetNullableValue<int>(2), r.GetString(3)), c),
+            ct);
     }
 
-    /// <summary>Queues with an effective limit or weight, applying overrides before code-defined defaults.</summary>
+    /// <summary>Queues with an effective limit, weight, pause flag, or cluster rate limit, applying overrides before code-defined defaults.</summary>
     public Task<IReadOnlyList<ActiveQueueSetting>> GetActiveQueueSettingsAsync(CancellationToken ct) =>
-        QueryAsync<IReadOnlyList<ActiveQueueSetting>>(ActiveQueueSettingsSql, static _ => { },
-            async (r, c) => await r.ReadAllAsync(static r => new ActiveQueueSetting(
-                r.GetString(0), r.GetNullableValue<int>(1), r.GetNullableValue<int>(2)), c), ct);
+        QueryAsync(
+            ActiveQueueSettingsSql,
+            0,
+            static (_, _) => { },
+            static (r, _, c) => r.ReadListAsync(static r => new ActiveQueueSetting(
+                r.GetString(0),
+                r.GetNullableValue<int>(1),
+                r.GetNullableValue<int>(2),
+                r.GetBoolean(3),
+                r.GetNullableValue<double>(4)), c),
+            ct);
 
     internal Task<IReadOnlyList<QueueSettings>> ListQueueSettingsAsync(CancellationToken ct) =>
-        QueryAsync<IReadOnlyList<QueueSettings>>(ListQueueSettingsSql, static _ => { },
-            async (r, c) => await r.ReadAllAsync(ReadQueueSettings, c), ct);
+        QueryAsync(
+            ListQueueSettingsSql,
+            0,
+            static (_, _) => { },
+            static (r, _, c) => r.ReadListAsync(ReadQueueSettings, c),
+            ct);
 
     internal Task<QueueSettings?> GetQueueSettingsAsync(string queue, CancellationToken ct) =>
-        QueryAsync(GetQueueSettingsSql, ps => P.Add(ps, "queue", queue),
-            async (r, c) => await r.ReadAsync(c) ? ReadQueueSettings(r) : null, ct);
+        QuerySingleAsync(
+            GetQueueSettingsSql,
+            queue,
+            static (ps, q) => P.Add(ps, "queue", q),
+            static async (r, _, c) => await r.ReadAsync(c) ? ReadQueueSettings(r) : null,
+            ct);
 
     internal Task SetConcurrencyOverrideAsync(string queue, int? maxConcurrency, string? updatedBy, CancellationToken ct) =>
-        NonQueryAsync(SetConcurrencyOverrideSql, ps => BindOverride(ps, queue, maxConcurrency, updatedBy), ct);
+        NonQueryAsync(
+            SetConcurrencyOverrideSql,
+            (Queue: queue, Value: maxConcurrency, By: updatedBy),
+            static (ps, s) => BindOverride(ps, s.Queue, s.Value, s.By),
+            ct);
 
     internal Task ResetConcurrencyOverrideAsync(string queue, CancellationToken ct) =>
-        NonQueryAsync(ResetConcurrencyOverrideSql, ps => P.Add(ps, "queue", queue), ct);
+        NonQueryAsync(
+            ResetConcurrencyOverrideSql,
+            queue,
+            static (ps, q) => P.Add(ps, "queue", q),
+            ct);
 
     internal Task SetWeightOverrideAsync(string queue, int? weight, string? updatedBy, CancellationToken ct) =>
-        NonQueryAsync(SetWeightOverrideSql, ps => BindOverride(ps, queue, weight, updatedBy), ct);
+        NonQueryAsync(
+            SetWeightOverrideSql,
+            (Queue: queue, Value: weight, By: updatedBy),
+            static (ps, s) => BindOverride(ps, s.Queue, s.Value, s.By),
+            ct);
 
     internal Task ResetWeightOverrideAsync(string queue, CancellationToken ct) =>
-        NonQueryAsync(ResetWeightOverrideSql, ps => P.Add(ps, "queue", queue), ct);
+        NonQueryAsync(
+            ResetWeightOverrideSql,
+            queue,
+            static (ps, q) => P.Add(ps, "queue", q),
+            ct);
+
+    internal Task SetQueuePausedAsync(string queue, bool paused, CancellationToken ct) =>
+        NonQueryAsync(
+            SetQueuePausedSql,
+            (Queue: queue, Paused: paused),
+            static (ps, s) =>
+            {
+                P.Add(ps, "queue", s.Queue);
+                P.Add(ps, "paused", s.Paused);
+            },
+            ct);
+
+    internal Task SetClusterRateLimitAsync(string queue, double? maxJobsPerSecond, CancellationToken ct) =>
+        NonQueryAsync(
+            SetClusterRateLimitSql,
+            (Queue: queue, Rate: maxJobsPerSecond),
+            static (ps, s) =>
+            {
+                P.Add(ps, "queue", s.Queue);
+                P.AddValue(ps, "rate", s.Rate, NpgsqlDbType.Double);
+            },
+            ct);
 
     private static void BindOverride(NpgsqlParameterCollection ps, string queue, int? value, string? updatedBy)
     {
@@ -157,5 +243,6 @@ public sealed partial class PgBoltStore
     private static QueueSettings ReadQueueSettings(NpgsqlDataReader r) => new(
         r.GetString(0), r.GetNullableValue<int>(1), r.GetNullableValue<int>(2), r.GetNullable<string>(3),
         r.GetBoolean(4), r.GetNullableValue<int>(5), r.GetNullable<string>(6), r.GetNullableValue<DateTimeOffset>(7),
-        r.GetBoolean(8), r.GetNullableValue<int>(9), r.GetNullable<string>(10), r.GetNullableValue<DateTimeOffset>(11));
+        r.GetBoolean(8), r.GetNullableValue<int>(9), r.GetNullable<string>(10), r.GetNullableValue<DateTimeOffset>(11),
+        r.GetBoolean(12), r.GetNullableValue<double>(13));
 }

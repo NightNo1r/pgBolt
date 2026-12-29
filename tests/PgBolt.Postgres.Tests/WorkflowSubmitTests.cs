@@ -287,7 +287,133 @@ public abstract class WorkflowSubmitTests(PostgresFixture pg, ConnectionMode mod
         Assert.Equal(JobState.Scheduled, (await Client.GetAsync(r.Jobs[0], Ct))!.State);
         Assert.Empty(Wakeup.Signals);
     }
+
+    [Fact]
+    public async Task Many_external_job_and_batch_parents_subscribe_active_and_terminal()
+    {
+        var liveJobs = new List<Guid>(8);
+        for (var i = 0; i < 8; i++)
+            liveJobs.Add(await ParentAsync(i % 2 == 0 ? ParentKind.Pending : ParentKind.Awaiting));
+        var succeeded = await ParentAsync(ParentKind.Succeeded);
+        var failed = await ParentAsync(ParentKind.Failed);
+        var cancelled = await ParentAsync(ParentKind.Cancelled);
+        var batches = new List<Guid>(4);
+        for (var i = 0; i < 4; i++)
+            batches.Add((await Client.Workflow().StartBatch(b => b.Enqueue(A(i))).SubmitAsync(Ct)).Batches[0].Value);
+        var before = Signal.Count;
+
+        var wf = Client.Workflow();
+        foreach (var id in liveJobs)
+            wf.After(new JobId(id)).ContinueWith(A(10));
+        wf.After(new JobId(succeeded)).ContinueWith(A(11));
+        wf.After(new JobId(failed)).ContinueWith(A(12), ContinuationCondition.OnAnyFinished);
+        wf.After(new JobId(cancelled)).ContinueWith(A(13), ContinuationCondition.OnAnyFinished);
+        foreach (var id in batches)
+            wf.After(new BatchId(id)).ContinueWith(A(14));
+        await wf.SubmitAsync(Ct);
+
+        foreach (var id in liveJobs)
+            Assert.True(await Db.ScalarAsync<bool>("SELECT notify FROM {schema}.queue WHERE job_id = @id", ("id", id)));
+        var signals = await Db.ScalarAsync<string>(
+            "SELECT string_agg(node_id || ':' || kind, ',' ORDER BY node_id, kind) FROM {schema}.completions");
+        var expected = new[] { (succeeded, (short)2), (failed, (short)3), (cancelled, (short)4) }
+            .Concat(batches.Select(id => (id, (short)7)))
+            .OrderBy(x => x.Item1)
+            .ThenBy(x => x.Item2)
+            .Select(x => $"{x.Item1}:{x.Item2}");
+        Assert.Equal(string.Join(',', expected), signals);
+        Assert.Equal(before + 1, Signal.Count);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Missing_parent_among_many_external_parents_throws_and_writes_nothing(bool missingBatch)
+    {
+        var liveJobs = new List<Guid>(6);
+        for (var i = 0; i < 6; i++)
+            liveJobs.Add(await ParentAsync(ParentKind.Pending));
+        var batches = new List<Guid>(6);
+        for (var i = 0; i < 6; i++)
+            batches.Add((await Client.Workflow().StartBatch(b => b.Enqueue(A(i))).SubmitAsync(Ct)).Batches[0].Value);
+        var missing = Guid.CreateVersion7();
+        var jobsBefore = await Db.ScalarAsync<long>("SELECT count(*) FROM {schema}.jobs");
+
+        var wf = Client.Workflow();
+        foreach (var id in liveJobs)
+            wf.After(new JobId(id)).ContinueWith(A(1));
+        foreach (var id in batches)
+            wf.After(new BatchId(id)).ContinueWith(A(2));
+        if (missingBatch)
+            wf.After(new BatchId(missing)).ContinueWith(A(3));
+        else
+            wf.After(new JobId(missing)).ContinueWith(A(3));
+
+        var ex = await Assert.ThrowsAsync<ParentNotFoundException>(async () => await wf.SubmitAsync(Ct));
+        Assert.Equal(missing, ex.ParentId);
+        Assert.Equal(jobsBefore, await Db.ScalarAsync<long>("SELECT count(*) FROM {schema}.jobs"));
+        Assert.Null(await CompletionsAsync());
+    }
 }
 
 public sealed class WorkflowSubmitTests_Direct(PostgresFixture pg) : WorkflowSubmitTests(pg, ConnectionMode.Direct);
 public sealed class WorkflowSubmitTests_Bouncer(PostgresFixture pg) : WorkflowSubmitTests(pg, ConnectionMode.Bouncer);
+
+/// <summary>Smoke test for UsePreparedStatements = true across workflow submit, resolver, batch cancel, and recurring tick. Direct only (PgBouncer max_prepared_statements = 0).</summary>
+public sealed class WorkflowPreparedStatementsTests(PostgresFixture pg) : WorkflowTestBase(pg, ConnectionMode.Direct)
+{
+    [Fact]
+    public async Task Workflow_resolver_cancel_and_recurring_work_with_prepared_statements()
+    {
+        var prepared = new PgBolt.Postgres.Storage.PgBoltStore(Db.DataSource, Db.Schema, usePreparedStatements: true, retryOnConflict: true)
+        {
+            Completions = Signal,
+        };
+        var client = ClientTelemetry.Client(prepared, Wakeup);
+        await Db.ExecAsync("""
+            INSERT INTO {schema}.job_types (name, args_schema, default_queue, default_max_attempts, default_priority, published_by, last_seen_at)
+            VALUES ('client.test', '{}'::jsonb, 'client', 3, 0, 'test', now())
+            ON CONFLICT (name) DO NOTHING
+            """);
+
+        for (var round = 0; round < 2; round++)
+        {
+            // Multiple external job (live + terminal) and batch parents
+            var live1 = (await client.Workflow().Enqueue(A(1)).SubmitAsync(Ct)).Jobs[0];
+            var live2 = (await client.Workflow().Enqueue(A(2)).SubmitAsync(Ct)).Jobs[0];
+            var done = (await client.Workflow().Enqueue(A(3)).SubmitAsync(Ct)).Jobs[0];
+            await SucceedAsync(done.Value);
+            var batch1 = (await client.Workflow().StartBatch(b => b.EnqueueMany(new[] { A(4), A(5) })).SubmitAsync(Ct)).Batches[0];
+            var batch2 = (await client.Workflow().StartBatch(b => b.Enqueue(A(6))).SubmitAsync(Ct)).Batches[0];
+
+            var wf = client.Workflow();
+            wf.After(live1).ContinueWith(A(7));
+            wf.After(live2).ContinueWith(A(8));
+            wf.After(done).ContinueWith(A(9));
+            wf.After(batch1).ContinueWith(A(10));
+            wf.After(batch2).ContinueWith(A(11));
+            await wf.SubmitAsync(Ct);
+
+            // Resolver T1 + T2 + readiness/age probes
+            await prepared.CountCompletionsAsync(100, Ct);
+            await prepared.ResolveAsync(100, 1000, TimeSpan.FromSeconds(30), Ct);
+            _ = await prepared.HasReadyCompletionsAsync(Ct);
+            _ = await prepared.OldestCompletionAgeAsync(Ct);
+
+            // CancelMembers (includes SET LOCAL lock_timeout + CancelCaptureSql batch)
+            Assert.Equal(BatchCancelResult.CancellationRequested, await prepared.CancelBatchAsync(batch1.Value, Ct));
+            var cancelRes = await prepared.CancelMembersAsync(100, 1000, 10, TimeSpan.FromSeconds(30), Ct);
+            Assert.True(cancelRes.Portions >= 1);
+
+            // Recurring tick
+            var recId = $"prep-rec-{round}";
+            await Db.ExecAsync("""
+                INSERT INTO {schema}.recurring_jobs
+                    (id, type, args, cron, time_zone, misfire, catch_up_window, overlap, next_fire_at, wake_at, created_at, updated_at)
+                VALUES (@id, 'client.test', '{"Order":1}', '* * * * *', 'UTC', 0, interval '1 hour', 0, now() - interval '1 minute', now() - interval '1 minute', now(), now())
+                """, ("id", recId));
+            var tick = await prepared.TickRecurringAsync(50, 100, TimeSpan.FromMinutes(1), Ct);
+            Assert.True(tick.Fired >= 1);
+        }
+    }
+}

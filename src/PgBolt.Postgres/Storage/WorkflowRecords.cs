@@ -12,7 +12,11 @@ internal readonly record struct WorkflowParent(Guid Id, bool IsBatch);
 /// <summary>
 /// Graph for one SubmitAsync call, comprising batches, job groups (EnqueueBatch with graph arrays), and external parents in ID order.
 /// </summary>
-internal sealed record WorkflowPlan(IReadOnlyList<WorkflowBatchRow> Batches, IReadOnlyList<EnqueueBatch> Jobs, IReadOnlyList<WorkflowParent> External)
+internal sealed record WorkflowPlan(
+    IReadOnlyList<WorkflowBatchRow> Batches,
+    IReadOnlyList<EnqueueBatch> Jobs,
+    IReadOnlyList<WorkflowParent> External,
+    TimeSpan? Timeout = null)
 {
     /// <summary>The first graph row for retry detection (§6.1) is the first batch, or the first job if there are no batches.</summary>
     public Guid FirstNodeId => Batches.Count > 0 ? Batches[0].Id : Jobs[0].Ids[0];

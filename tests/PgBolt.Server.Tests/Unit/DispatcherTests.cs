@@ -867,10 +867,10 @@ public sealed class DispatcherTests : IAsyncDisposable
     /// <summary>Стратегия, всегда заканчивающая план (нарушает контракт ISharedPoolDistribution).</summary>
     private sealed class DecliningDistribution : ISharedPoolDistribution
     {
-        public void BeginPlan(int queueCount, Func<int, bool> candidate) { }
+        public void BeginPlan(ReadOnlySpan<bool> candidate) { }
 
-        public (int Queue, int N)? Next(int queueCount, Func<int, bool> candidate, Func<int, int> available,
-                                        Func<int, int> freeReserved, int freeShared) => null;
+        public (int Queue, int N)? Next(ReadOnlySpan<bool> candidate, ReadOnlySpan<int> available,
+                                        ReadOnlySpan<int> freeReserved, int freeShared) => null;
 
         public void OnTaken(int queue, bool fromReserved) { }
     }

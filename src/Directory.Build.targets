@@ -1,0 +1,9 @@
+<Project>
+  <PropertyGroup Condition="'$(IsAotCompatible)' == 'true'">
+    <!-- Append 'aot' only after each project sets IsAotCompatible so non-AOT packages like PgBolt.Dashboard omit it. -->
+    <PackageTags>$(PackageTags);aot</PackageTags>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(IsPackable)' != 'false'">
+    <EnablePackageValidation>true</EnablePackageValidation>
+  </PropertyGroup>
+</Project>

@@ -197,4 +197,21 @@ public sealed class JobRegistryTests
         Assert.NotNull(e);
         Assert.IsType(expected, e);
     }
+
+    [Fact]
+    public void TryAdd_after_TryGet_invalidates_frozen_snapshot()
+    {
+        var (_, registry, builder) = Create();
+        builder.AddExecutor<RegistryArgs, RegistryJob>(Descriptor, RegistryJson.Default.RegistryArgs);
+
+        Assert.True(registry.TryGet("registry.job", out _));
+        Assert.False(registry.TryGet("registry.throwing", out _));
+
+        builder.AddExecutor<ThrowingArgs, ThrowingRegistryJob>(
+            new JobDescriptor("registry.throwing", "reg", 4, 1, null), RegistryJson.Default.ThrowingArgs);
+
+        Assert.True(registry.TryGet("registry.throwing", out var added));
+        Assert.Equal("registry.throwing", added.Descriptor.Name);
+        Assert.True(registry.TryGet("registry.job", out _));
+    }
 }

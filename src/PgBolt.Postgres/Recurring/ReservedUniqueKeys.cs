@@ -7,10 +7,15 @@ internal static class ReservedUniqueKeys
 
     public static string Recurring(string id) => "pgbolt:recurring:" + id;
 
+    public static void EnsureUserKey(string? key)
+    {
+        if (key is not null && key.StartsWith(Prefix, StringComparison.Ordinal))
+            throw new ArgumentException($"Unique key '{key}' uses the reserved prefix '{Prefix}'.");
+    }
+
     public static void EnsureUserKeys(string?[] keys)
     {
         foreach (var key in keys)
-            if (key is not null && key.StartsWith(Prefix, StringComparison.Ordinal))
-                throw new ArgumentException($"Unique key '{key}' uses the reserved prefix '{Prefix}'.");
+            EnsureUserKey(key);
     }
 }

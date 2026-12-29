@@ -8,14 +8,26 @@
     <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
     <RepoRoot>$(MSBuildThisFileDirectory)</RepoRoot>
     <Deterministic>true</Deterministic>
+    <ContinuousIntegrationBuild Condition="'$(CI)' == 'true'">true</ContinuousIntegrationBuild>
+    <NuGetAudit>true</NuGetAudit>
+    <NuGetAuditMode>all</NuGetAuditMode>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <Authors>nightNo1r</Authors>
+    <RepositoryType>git</RepositoryType>
     <RepositoryUrl>https://github.com/NightNo1r/pgBolt</RepositoryUrl>
     <PackageProjectUrl>$(RepositoryUrl)</PackageProjectUrl>
+    <PackageIcon>icon.png</PackageIcon>
+    <PackageTags>postgresql;background-jobs;job-queue;scheduler;dotnet</PackageTags>
+    <PackageReleaseNotes>See https://github.com/NightNo1r/pgBolt/blob/main/CHANGELOG.md</PackageReleaseNotes>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
   </PropertyGroup>
   <ItemGroup>
     <None Include="$(RepoRoot)LICENSE" Pack="true" PackagePath="/" Visible="false" />
     <None Include="$(RepoRoot)docs/nuget.md" Pack="true" PackagePath="README.md" Visible="false" />
+    <None Include="$(RepoRoot)assets/pgbolt-icon.png" Pack="true" PackagePath="icon.png" Visible="false" />
   </ItemGroup>
 </Project>

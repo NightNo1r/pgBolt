@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
+using System.Text;
 using Npgsql;
+using PgBolt.Postgres.Storage;
 using PgBolt.Testing;
 
 namespace PgBolt.Postgres.Tests;
@@ -124,6 +126,27 @@ public abstract class DequeueTests(PostgresFixture pg, ConnectionMode mode) : St
         Assert.Equal("daily", job.RecurringId);
         Assert.Equal(at, job.ScheduledAtUtc);
         Assert.Equal(DateTimeKind.Utc, job.ScheduledAtUtc!.Value.Kind);
+    }
+
+    [Fact]
+    public async Task Leased_job_exposes_exact_utf8_bytes_and_lazy_string_equality()
+    {
+        var raw = """{"msg": "привет мир 🌍"}""";
+        var id = Guid.CreateVersion7();
+        await Store.EnqueueSingleAsync(
+            id, "test.job", "q", 0, 3, null, null, TimeSpan.Zero, Encoding.UTF8.GetBytes(raw), null, null, null, Ct);
+
+        var job = await LeaseOneAsync();
+
+        Assert.Equal(Encoding.UTF8.GetBytes(raw), job.ArgsUtf8.ToArray());
+        Assert.Equal(raw, job.ArgsJson);
+
+        var fromString = new LeasedJob(job.Id, job.LeaseId, job.Type, raw, job.Attempt, job.MaxAttempts,
+            job.RetryDelaysSeconds, job.ParentId, job.BatchId, job.TraceParent, job.RecurringId,
+            job.ScheduledAtUtc, job.Continuation, job.WaitSeconds);
+        Assert.Equal(fromString, job);
+        Assert.Equal(fromString.GetHashCode(), job.GetHashCode());
+        Assert.Equal(Encoding.UTF8.GetBytes(raw), fromString.ArgsUtf8.ToArray());
     }
 }
 

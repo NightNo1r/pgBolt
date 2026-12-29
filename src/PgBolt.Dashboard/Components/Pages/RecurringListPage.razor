@@ -1,8 +1,18 @@
-<h1>Recurring</h1>
+@using Microsoft.AspNetCore.WebUtilities
+@{
+    var lang = Context.Language;
+    var baseUrl = Search is null ? "recurring" : QueryHelpers.AddQueryString("recurring", "q", Search);
+}
+<h1>@DashboardText.NavRecurring(lang)</h1>
+<form class="pgbolt-filter" method="get" action="recurring" hx-push-url="true">
+    <input name="q" value="@Search" placeholder="@DashboardText.FilterByNamePlaceholder(lang)">
+    <button>@DashboardText.Apply(lang)</button>
+    <a href="recurring">@DashboardText.Refresh(lang)</a>
+</form>
 <div class="pgbolt-table-wrap">
     <table>
         <thead>
-            <tr><th>Id</th><th>Type</th><th>Cron</th><th>Time zone</th><th>Owner</th><th>Next run</th><th>Last run</th><th>Error</th>@if (Context.CanAct) { <th>Actions</th> }</tr>
+            <tr><th>Id</th><th>@DashboardText.TypeHeader(lang)</th><th>Cron</th><th>@DashboardText.TimeZoneHeader(lang)</th><th>@DashboardText.OwnerHeader(lang)</th><th>@DashboardText.NextRunHeader(lang)</th><th>@DashboardText.LastRunHeader(lang)</th><th>@DashboardText.ErrorHeader(lang)</th>@if (Context.CanAct) { <th>@DashboardText.ActionsHeader(lang)</th> }</tr>
         </thead>
         <tbody>
             @foreach (var r in Page.Rows)
@@ -14,14 +24,15 @@
 </div>
 @if (Page.Rows.Count == 0)
 {
-    <p class="muted">No schedules</p>
+    <p class="muted">@DashboardText.NoRecurring(lang)</p>
 }
-<Pager Next="@Page.Next" ScannedTo="Page.ScannedTo" BaseUrl="recurring" />
+<Pager Next="@Page.Next" ScannedTo="Page.ScannedTo" BaseUrl="@baseUrl" Context="Context" />
 
 @code {
     /// <summary>Number of columns when actions are enabled. The placeholder for a deleted row spans them all.</summary>
     internal const int ActColumns = 9;
 
     [Parameter] public Page<RecurringRow> Page { get; set; } = null!;
+    [Parameter] public string? Search { get; set; }
     [Parameter] public DashboardContext Context { get; set; } = null!;
 }

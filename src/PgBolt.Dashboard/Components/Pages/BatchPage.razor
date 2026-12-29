@@ -1,40 +1,43 @@
+@{
+    var lang = Context.Language;
+}
 <article class="pgbolt-card">
-    <h1>Batch @Batch.Id <StateBadge State="Batch.State" /></h1><BatchActions Batch="Batch" Context="Context" />
+    <h1>Batch @Batch.Id <StateBadge Batch="Batch.State" Language="Context.Language" /></h1><BatchActions Batch="Batch" Context="Context" />
     <dl class="pgbolt-props">
-        <dt>Progress</dt><dd>@Batch.Succeeded / @Batch.Total</dd>
+        <dt>@DashboardText.ProgressHeader(lang)</dt><dd>@Batch.Succeeded / @Batch.Total</dd>
         <dt>Failed</dt><dd>@Batch.Failed</dd>
         <dt>Cancelled</dt><dd>@Batch.Cancelled</dd>
-        <dt>Created</dt><dd><Time Utc="Batch.CreatedAt.UtcDateTime" /></dd>
-        <dt>Finished</dt><dd><Time Utc="Batch.FinishedAt?.UtcDateTime" /></dd>
+        <dt>@DashboardText.CreatedMale(lang)</dt><dd><Time Utc="Batch.CreatedAt.UtcDateTime" /></dd>
+        <dt>@DashboardText.FinishedMale(lang)</dt><dd><Time Utc="Batch.FinishedAt?.UtcDateTime" /></dd>
         @if (Batch.CancellationRequested)
         {
-            <dt>Cancellation</dt><dd>requested</dd>
+            <dt>@DashboardText.CancelLabel(lang)</dt><dd>@DashboardText.RequestedLabel(lang)</dd>
         }
         @if (Batch.OuterBatchId is { } outer)
         {
-            <dt>Outer batch</dt><dd><a href="batches/@outer">@outer</a></dd>
+            <dt>@DashboardText.OuterBatch(lang)</dt><dd><a href="batches/@outer">@outer</a></dd>
         }
         @if (Batch.ParentId is { } parent)
         {
-            <dt>Parent</dt><dd><a href="jobs/@parent">@parent</a></dd>
+            <dt>@DashboardText.ParentLabel(lang)</dt><dd><a href="jobs/@parent">@parent</a></dd>
         }
         else if (Batch.ParentBatchId is { } parentBatch)
         {
-            <dt>Parent</dt><dd><a href="batches/@parentBatch">@parentBatch</a></dd>
+            <dt>@DashboardText.ParentLabel(lang)</dt><dd><a href="batches/@parentBatch">@parentBatch</a></dd>
         }
         @if (Batch.Condition is { } condition)
         {
-            <dt>Condition</dt><dd>@condition</dd>
+            <dt>@DashboardText.ConditionLabel(lang)</dt><dd>@condition</dd>
         }
     </dl>
-    <h2>Jobs</h2>
-    <ul hx-get="batches/@Batch.Id/jobs" hx-trigger="load" hx-target="this" hx-swap="innerHTML"><li class="muted">Loading…</li></ul>
-    <h2>Nested batches</h2>
-    <ul hx-get="batches/@Batch.Id/nested" hx-trigger="load" hx-target="this" hx-swap="innerHTML"><li class="muted">Loading…</li></ul>
-    <h2>Continuations</h2>
-    <ul hx-get="batches/@Batch.Id/continuations" hx-trigger="load" hx-target="this" hx-swap="innerHTML"><li class="muted">Loading…</li></ul>
-    <h2>Batch continuations</h2>
-    <ul hx-get="batches/@Batch.Id/batch-continuations" hx-trigger="load" hx-target="this" hx-swap="innerHTML"><li class="muted">Loading…</li></ul>
+    <h2>@DashboardText.NavJobs(lang)</h2>
+    <ul hx-get="batches/@Batch.Id/jobs" hx-trigger="load" hx-target="this" hx-swap="innerHTML"><li class="muted">@DashboardText.Loading(lang)</li></ul>
+    <h2>@DashboardText.NestedBatches(lang)</h2>
+    <ul hx-get="batches/@Batch.Id/nested" hx-trigger="load" hx-target="this" hx-swap="innerHTML"><li class="muted">@DashboardText.Loading(lang)</li></ul>
+    <h2>@DashboardText.ContinuationsHeader(lang)</h2>
+    <ul hx-get="batches/@Batch.Id/continuations" hx-trigger="load" hx-target="this" hx-swap="innerHTML"><li class="muted">@DashboardText.Loading(lang)</li></ul>
+    <h2>@DashboardText.BatchContinuationsHeader(lang)</h2>
+    <ul hx-get="batches/@Batch.Id/batch-continuations" hx-trigger="load" hx-target="this" hx-swap="innerHTML"><li class="muted">@DashboardText.Loading(lang)</li></ul>
 </article>
 
 @code {

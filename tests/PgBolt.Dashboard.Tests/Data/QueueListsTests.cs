@@ -240,6 +240,47 @@ public abstract class QueueListsTests(PostgresFixture pg, ConnectionMode mode) :
         Assert.Equal(await Db.ScalarAsync<Guid>("SELECT lease_owner FROM {schema}.queue WHERE job_id = @id", ("id", leased.Id)),
             processing.ServerId);
     }
+
+    [Fact]
+    public async Task Processing_and_queue_search_bound_and_filter_on_queue_table()
+    {
+        var statements = new List<string>();
+        Store.OnStatement = (sql, _, _) =>
+        {
+            statements.Add(sql);
+            return Task.CompletedTask;
+        };
+
+        await Store.ListJobsAsync(JobState.Processing, null, null, null, Ct, q: "order:");
+        await Store.ListJobsAsync(JobState.Scheduled, null, null, null, Ct, q: "order:");
+
+        Assert.Contains("ORDER BY q.leased_at, q.job_id LIMIT @limit", statements[0], StringComparison.Ordinal);
+        Assert.Contains("q.unique_key LIKE @q_prefix", statements[0], StringComparison.Ordinal);
+        Assert.DoesNotContain("j.unique_key LIKE @q_prefix", statements[0], StringComparison.Ordinal);
+        Assert.Contains("q.unique_key LIKE @q_prefix", statements[1], StringComparison.Ordinal);
+        Assert.DoesNotContain("j.unique_key LIKE @q_prefix", statements[1], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Unfiltered_bulk_ids_query_queue_only()
+    {
+        var scheduled = await SeedOneAsync("scheduled", T.AddHours(1));
+        var awaiting = await SeedOneAsync("awaiting");
+        var enqueued = await SeedOneAsync("enqueued", queue: "qbulk");
+
+        var statements = new List<string>();
+        Store.OnStatement = (sql, _, _) =>
+        {
+            statements.Add(sql);
+            return Task.CompletedTask;
+        };
+
+        Assert.Equal([scheduled], await Store.ListJobIdsForBulkAsync(JobState.Scheduled, null, null, null, null, null, 10, Ct));
+        Assert.Equal([awaiting], await Store.ListJobIdsForBulkAsync(JobState.Awaiting, null, null, null, null, null, 10, Ct));
+        Assert.Equal([enqueued], await Store.ListJobIdsForBulkAsync(JobState.Enqueued, "qbulk", null, null, null, null, 10, Ct));
+
+        Assert.All(statements, s => Assert.DoesNotContain(".jobs", s, StringComparison.Ordinal));
+    }
 }
 
 public sealed class QueueListsTests_Direct(PostgresFixture pg) : QueueListsTests(pg, ConnectionMode.Direct);

@@ -24,6 +24,19 @@ public sealed class PgBoltDiagnosticsTests
         Assert.Equal("pgbolt.cluster.queue.limit", PgBoltDiagnostics.Instruments.ClusterQueueLimit);
         Assert.Equal("pgbolt.cluster.table.dead_tuples", PgBoltDiagnostics.Instruments.ClusterTableDeadTuples);
         Assert.Equal("pgbolt.cluster.table.size", PgBoltDiagnostics.Instruments.ClusterTableSize);
+        Assert.Equal("pgbolt.storage.retries", PgBoltDiagnostics.Instruments.StorageRetries);
+        Assert.Equal("pgbolt.client.errors", PgBoltDiagnostics.Instruments.ClientErrors);
+        Assert.Equal("pgbolt.client.enqueue.duration", PgBoltDiagnostics.Instruments.ClientEnqueueDuration);
+        Assert.Equal("pgbolt.job.ignored_cancellations", PgBoltDiagnostics.Instruments.JobIgnoredCancellations);
+        Assert.Equal("pgbolt.resolver.lag", PgBoltDiagnostics.Instruments.ResolverLag);
+        Assert.Equal("pgbolt.recurring.events", PgBoltDiagnostics.Instruments.RecurringEvents);
+        Assert.Equal("pgbolt.lease.heartbeat_lost", PgBoltDiagnostics.Instruments.LeaseHeartbeatLost);
+        Assert.Equal("pgbolt.partitions.horizon_days", PgBoltDiagnostics.Instruments.PartitionsHorizonDays);
+        Assert.Equal("pgbolt.partitions.today_missing", PgBoltDiagnostics.Instruments.PartitionsTodayMissing);
+        Assert.Equal("pgbolt.retention.attached_partitions", PgBoltDiagnostics.Instruments.RetentionAttachedPartitions);
+        Assert.Equal("pgbolt.retention.attached_event_partitions", PgBoltDiagnostics.Instruments.RetentionAttachedEventPartitions);
+        Assert.Equal("pgbolt.retention.pinned_partitions", PgBoltDiagnostics.Instruments.RetentionPinnedPartitions);
+        Assert.Equal("pgbolt.completion_sink.pending", PgBoltDiagnostics.Instruments.CompletionSinkPending);
 
         Assert.Equal(
             [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600, 1800, 3600],

@@ -20,6 +20,9 @@ public sealed class PgBoltProcessingOptions
     /// <summary>Delay between sweeper passes (±20%).</summary>
     public TimeSpan SweeperInterval { get; set; } = TimeSpan.FromSeconds(15);
 
+    /// <summary>Retry delay applied when the sweeper returns an expired job to the queue (zero retries immediately).</summary>
+    public TimeSpan SweeperRetryDelay { get; set; } = TimeSpan.Zero;
+
     /// <summary>Delay between attempts by this pod to claim storage maintenance work from maintenance_tasks (±20%).</summary>
     public TimeSpan MaintenancePollInterval { get; set; } = TimeSpan.FromMinutes(1);
 
@@ -46,6 +49,12 @@ public sealed class PgBoltProcessingOptions
 
     /// <summary>Delay between scheduler ticks (±20%). Occurrences can be delayed by roughly this interval.</summary>
     public TimeSpan SchedulerInterval { get; set; } = TimeSpan.FromSeconds(1);
+
+    /// <summary>
+    /// Maximum number of consecutive full recurring-scheduler batches executed in a single loop tick before yielding.
+    /// Limits bursts when processing <c>MisfirePolicy.CatchUp</c> backlogs.
+    /// </summary>
+    public int SchedulerMaxBatchesPerTick { get; set; } = 5;
 
     /// <summary>
     /// MisfirePolicy.Skip discards occurrences older than this threshold (Part 4 §5.3). Null uses max(1 minute, 5 × SchedulerInterval). An explicit
@@ -89,12 +98,16 @@ public sealed class PgBoltProcessingOptions
     {
         Check(PromoterInterval, nameof(PromoterInterval));
         Check(SweeperInterval, nameof(SweeperInterval));
+        if (SweeperRetryDelay < TimeSpan.Zero || SweeperRetryDelay > PgBoltServerOptions.MaxInterval)
+            throw new InvalidOperationException($"PgBolt processing: {nameof(SweeperRetryDelay)} must be >= 0 and <= {PgBoltServerOptions.MaxInterval}.");
         Check(MaintenancePollInterval, nameof(MaintenancePollInterval));
         Check(PartitionsInterval, nameof(PartitionsInterval));
         Check(ServersCleanupInterval, nameof(ServersCleanupInterval));
         Check(RetentionInterval, nameof(RetentionInterval));
         Check(DeadServerTimeout, nameof(DeadServerTimeout));
         Check(SchedulerInterval, nameof(SchedulerInterval));
+        if (SchedulerMaxBatchesPerTick < 1)
+            throw new InvalidOperationException($"PgBolt processing: {nameof(SchedulerMaxBatchesPerTick)} must be >= 1.");
         Check(RecurringSyncInterval, nameof(RecurringSyncInterval));
         Check(ResolverInterval, nameof(ResolverInterval));
         Check(StatsFlushInterval, nameof(StatsFlushInterval));

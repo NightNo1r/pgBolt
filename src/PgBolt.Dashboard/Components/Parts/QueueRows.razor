@@ -1,4 +1,7 @@
 @using System.Globalization
+@{
+    var lang = Context.Language;
+}
 @foreach (var line in Queues)
 {
     var q = line.Stats;
@@ -15,39 +18,64 @@
             @if (s?.EffectiveMaxConcurrency is { } limit)
             {
                 @($"{line.Leased ?? 0} / {limit}")
-                @if (s.Paused)
-                {
-                    <span class="pgbolt-state">Paused</span>
-                }
             }
             else
             {
                 @("—")
             }
-            @Origin(s?.OverrideConcurrencySet ?? false, s?.EffectiveMaxConcurrency is not null, s?.OverrideConcurrencyUpdatedBy,
+            @if (s?.Paused == true)
+            {
+                <span class="pgbolt-state">@DashboardText.PauseTitle(lang)</span>
+            }
+            @Origin(lang, s?.OverrideConcurrencySet ?? false, s?.EffectiveMaxConcurrency is not null, s?.OverrideConcurrencyUpdatedBy,
                 s?.OverrideConcurrencyUpdatedAt)
         </td>
         <td>
             @(s?.EffectiveWeight?.ToString(CultureInfo.InvariantCulture) ?? "—")
-            @Origin(s?.OverrideWeightSet ?? false, s?.EffectiveWeight is not null, s?.OverrideWeightUpdatedBy, s?.OverrideWeightUpdatedAt)
+            @Origin(lang, s?.OverrideWeightSet ?? false, s?.EffectiveWeight is not null, s?.OverrideWeightUpdatedBy, s?.OverrideWeightUpdatedAt)
         </td>
-        @if (Context.CanAct)
+        <td>
+            @(s?.ClusterMaxJobsPerSecond is { } rate ? string.Create(CultureInfo.InvariantCulture, $"{rate:0.##}/s") : "—")
+        </td>
+        <td>@FormatLag(q.OldestReadySeconds)</td>
+        @if (Context.CanManageQueues)
         {
-            <td><QueueSettingsActions Queue="@q.Name" /></td>
+            <td><QueueSettingsActions Queue="@q.Name" Paused="@(s?.ExplicitlyPaused ?? false)" Context="Context" /></td>
         }
     </tr>
 }
 @if (Queues.Count == 0)
 {
-    <tr><td colspan="@(Context.CanAct ? 10 : 9)" class="muted">No queues</td></tr>
+    <tr><td colspan="@(Context.CanManageQueues ? 12 : 11)" class="muted">@DashboardText.NoQueues(lang)</td></tr>
 }
 
 @code {
     [Parameter] public IReadOnlyList<QueueLine> Queues { get; set; } = [];
     [Parameter] public DashboardContext Context { get; set; } = null!;
 
-    /// <summary>Shows the override author and time or the configured default. Leaves the cell empty when neither applies.</summary>
-    private static RenderFragment Origin(bool overridden, bool hasValue, string? by, DateTimeOffset? at) => overridden
-        ? @<span class="muted">overridden by @by, <Time Utc="at?.UtcDateTime" /></span>
-        : hasValue ? @<span class="muted">configured default</span> : _ => { };
+    private static string FormatLag(double? seconds)
+    {
+        if (seconds is not { } s || double.IsNaN(s) || double.IsInfinity(s))
+        {
+            return "—";
+        }
+        if (s < 1)
+        {
+            return string.Create(CultureInfo.InvariantCulture, $"{s:0.##}s");
+        }
+        if (s < 60)
+        {
+            return string.Create(CultureInfo.InvariantCulture, $"{s:0.#}s");
+        }
+        if (s < 3600)
+        {
+            return string.Create(CultureInfo.InvariantCulture, $"{Math.Floor(s / 60):0}m {Math.Floor(s % 60):0}s");
+        }
+        var totalMinutes = (long)Math.Floor(s / 60);
+        return string.Create(CultureInfo.InvariantCulture, $"{totalMinutes / 60}h {totalMinutes % 60}m");
+    }
+
+    private static RenderFragment Origin(DashboardLanguage lang, bool overridden, bool hasValue, string? by, DateTimeOffset? at) => overridden
+        ? @<span class="muted">@DashboardText.OverriddenPrefix(lang)@by, <Time Utc="at?.UtcDateTime" /></span>
+        : hasValue ? @<span class="muted">@DashboardText.FromCode(lang)</span> : _ => { };
 }

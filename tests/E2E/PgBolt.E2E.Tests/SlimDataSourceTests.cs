@@ -1,5 +1,7 @@
+using System.Text;
 using Npgsql;
 using PgBolt.Postgres;
+using PgBolt.Postgres.Recurring;
 using PgBolt.Postgres.Schema;
 using PgBolt.Postgres.Storage;
 using PgBolt.Testing;
@@ -115,6 +117,110 @@ public abstract class SlimDataSourceTests(PostgresFixture pg, ConnectionMode mod
 
         Assert.True(Assert.Single(r.Pinned).Compacted);
         Assert.Equal(2L, await _db.ScalarAsync<long>($"SELECT count(*) FROM {{schema}}.jobs_{suffix}"));
+    }
+
+    [Fact]
+    public async Task Recurring_workflows_settings_stats_progress_and_audit_work_on_slim_data_source()
+    {
+        await new MigrationRunner(_slim, _db.Schema).MigrateAsync(Ct);
+        Assert.False((await new PartitionManager(_slim, _db.Schema, 80, TimeSpan.FromSeconds(2)).EnsureAsync(1, Ct)).TimedOut);
+        var store = new PgBoltStore(_slim, _db.Schema, usePreparedStatements: false);
+
+        await store.PublishJobTypesAsync([new JobTypeRecord("slim.job", """{"type":"object"}""", "slim", 3, 1, [1, 2])], "slim", Ct);
+
+        // Recurring: exercises NpgsqlInterval, int?[], DateTime?[], Guid?[] on slim DataSource.
+        var recDef = new RecurringDefinition(
+            Id: "slim.rec",
+            Type: "slim.job",
+            ArgsJson: """{"a":1}""",
+            Cron: "0 3 * * *",
+            TimeZone: "UTC",
+            Misfire: MisfirePolicy.FireOnce,
+            CatchUpWindow: TimeSpan.FromHours(1),
+            Overlap: OverlapPolicy.Allow,
+            Queue: "slim",
+            Priority: 1,
+            MaxAttempts: 3,
+            RetryDelaysSeconds: [5, 10]);
+        Assert.Equal(RecurringUpsertResult.Inserted, await store.UpsertRecurringAsync(recDef, Ct));
+
+        var recInfo = await store.GetRecurringAsync("slim.rec", Ct);
+        Assert.NotNull(recInfo);
+        Assert.Equal(TimeSpan.FromHours(1), recInfo.CatchUpWindow);
+        Assert.Equal([TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(10)], recInfo.RetryDelays);
+
+        var recTrigger = await store.GetRecurringForTriggerAsync("slim.rec", Ct);
+        Assert.NotNull(recTrigger);
+        Assert.NotNull(recTrigger.RetryDelaysSeconds);
+        Assert.Equal([5, 10], recTrigger.RetryDelaysSeconds);
+
+        await _db.ExecAsync("UPDATE {schema}.recurring_jobs SET next_fire_at = '2026-01-01 03:00:00+00', wake_at = now() WHERE id = 'slim.rec'");
+        var tick = await store.TickRecurringAsync(100, 10, TimeSpan.FromMinutes(1), Ct);
+        Assert.Equal(1, tick.Fired);
+
+        // Workflows + streaming open batches.
+        var batchId = await store.CreateOpenBatchAsync(TimeSpan.FromMinutes(5), parentBatchId: null, Ct);
+        Guid[] memberIds = [Guid.CreateVersion7(), Guid.CreateVersion7()];
+        var added = await store.AddManyToBatchAsync(
+            batchId,
+            "slim.job",
+            "slim",
+            priority: 0,
+            maxAttempts: 3,
+            retryDelaysSeconds: [1, 2],
+            traceParent: null,
+            traceState: null,
+            baggage: null,
+            headersUtf8: [Encoding.UTF8.GetBytes("""{"h":"1"}"""), null],
+            delay: TimeSpan.Zero,
+            memberIds,
+            [Encoding.UTF8.GetBytes("""{"m":1}"""), Encoding.UTF8.GetBytes("""{"m":2}""")],
+            [null, null],
+            transaction: null,
+            Ct);
+        Assert.Equal(2, added.Rows.Count);
+        Assert.True(await store.SealBatchAsync(batchId, Ct));
+        Assert.Equal(2, (await store.ListBatchJobsAsync(batchId, limit: 10, afterId: null, Ct)).Count);
+        Assert.NotNull(await store.GetBatchAsync(batchId, Ct));
+
+        // QueueSettings: pause, resume, cluster rate limit, active settings.
+        await store.SetQueuePausedAsync("slim", paused: true, Ct);
+        await store.SetClusterRateLimitAsync("slim", 12.5, Ct);
+        var active = await store.GetActiveQueueSettingsAsync(Ct);
+        var slimSetting = Assert.Single(active, s => s.Queue == "slim");
+        Assert.True(slimSetting.Paused);
+        Assert.Equal(0, slimSetting.Limit);
+        Assert.Equal(12.5, slimSetting.ClusterMaxJobsPerSecond);
+
+        await store.SetQueuePausedAsync("slim", paused: false, Ct);
+        await store.SetClusterRateLimitAsync("slim", null, Ct);
+
+        // Progress + checkpoint.
+        var targetJobId = memberIds[0];
+        Assert.True(await store.UpdateProgressAsync(targetJobId, 75, "three quarters", Ct));
+        Assert.True(await store.SaveCheckpointAsync(targetJobId, Encoding.UTF8.GetBytes("""{"step":3}"""), Ct));
+        var jobInfo = await store.GetJobAsync(targetJobId, Ct);
+        Assert.NotNull(jobInfo);
+        Assert.Equal(75, jobInfo.Progress);
+        Assert.Equal("three quarters", jobInfo.ProgressMessage);
+
+        // Stats: outcome flush, queue snapshot, read queue stats, read table stats.
+        var bucket = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        await store.FlushOutcomeStatsAsync([new OutcomeStatsRow(bucket, Server, "slim", 1, 0, 0)], Ct);
+        await store.SnapshotQueueStatsAsync(Ct);
+        var queueStats = await store.ReadQueueStatsAsync(Ct);
+        Assert.Contains(queueStats.Rows, row => row.Queue == "slim");
+        var tableStats = await store.ReadTableStatsAsync(Ct);
+        Assert.NotEmpty(tableStats);
+
+        // AuditLog.
+        var auditId = await store.WriteAuditLogAsync("slim-actor", "queue.pause", "queue", "slim", details: "slim test", ct: Ct);
+        Assert.True(auditId > 0);
+        var audits = await store.ListAuditLogsAsync(limit: 10, actor: "slim-actor", targetType: "queue", targetId: "slim", ct: Ct);
+        var audit = Assert.Single(audits);
+        Assert.Equal(auditId, audit.Id);
+        Assert.Equal("queue.pause", audit.Action);
+        Assert.Equal("slim test", audit.Details);
     }
 }
 

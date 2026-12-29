@@ -25,17 +25,18 @@ public abstract class PartitionTests(PostgresFixture pg, ConnectionMode mode) : 
     public async Task Creates_partitions_for_today_and_ahead_idempotently()
     {
         var first = await Manager().EnsureAsync(3, Ct);
-        Assert.Equal(new PartitionEnsureResult(8, false, true), first);
-        Assert.Equal(4L, await PartitionCountAsync("jobs"));
-        Assert.Equal(4L, await PartitionCountAsync("job_events"));
-        Assert.Equal(new PartitionEnsureResult(0, false, true), await Manager().EnsureAsync(3, Ct));
+        // Fresh install includes yesterday (today-1) + today + 3 days ahead = 5 days * 2 tables.
+        Assert.Equal(new PartitionEnsureResult(10, false, true, HorizonDays: 3), first);
+        Assert.Equal(5L, await PartitionCountAsync("jobs"));
+        Assert.Equal(5L, await PartitionCountAsync("job_events"));
+        Assert.Equal(new PartitionEnsureResult(0, false, true, HorizonDays: 3), await Manager().EnsureAsync(3, Ct));
     }
 
     [Fact]
     public async Task Parallel_calls_are_safe()
     {
         await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => Manager().EnsureAsync(2, Ct)));
-        Assert.Equal(3L, await PartitionCountAsync("jobs"));
+        Assert.Equal(4L, await PartitionCountAsync("jobs"));
     }
 
     [Fact]
@@ -73,7 +74,7 @@ public abstract class PartitionTests(PostgresFixture pg, ConnectionMode mode) : 
 
         var result = await Manager().EnsureAsync(4, Ct).WaitAsync(TimeSpan.FromSeconds(5), Ct);
         Assert.False(result.TimedOut);
-        Assert.Equal(5L, await PartitionCountAsync("jobs"));
+        Assert.Equal(6L, await PartitionCountAsync("jobs"));
 
         // Вставка в jobs, как у enqueue (§5.1), при всё ещё открытом читателе: в сегодняшнюю и в только что присоединённую партицию.
         var today = await TodayAsync();

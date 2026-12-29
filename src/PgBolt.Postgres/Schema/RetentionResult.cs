@@ -8,6 +8,7 @@ namespace PgBolt.Postgres.Schema;
 /// <param name="Deferred">Partitions and tables deferred to a future run.</param>
 /// <param name="AttachedJobsPartitions">Number of attached jobs partitions after the run (§5.3, Partition Count).</param>
 /// <param name="DeletedBatches">Number of batches rows older than JobsRetention that were deleted (Part 5 §7.1).</param>
+/// <param name="AttachedEventPartitions">Number of attached job_events partitions after the run.</param>
 public sealed record RetentionResult(
     IReadOnlyList<DateOnly> DroppedJobsPartitions,
     IReadOnlyList<DateOnly> DroppedEventsPartitions,
@@ -15,7 +16,8 @@ public sealed record RetentionResult(
     IReadOnlyList<PinnedPartition> Pinned,
     IReadOnlyList<DeferredPartition> Deferred,
     int AttachedJobsPartitions,
-    int DeletedBatches = 0);
+    int DeletedBatches = 0,
+    int AttachedEventPartitions = 0);
 
 /// <param name="Day">UTC date of the pinned partition.</param>
 /// <param name="OverdueDays">Days since the partition became eligible, or 0 if first eligible today.</param>

@@ -1,8 +1,11 @@
-<h1>Servers</h1>
+@{
+    var lang = Context?.Language ?? DashboardLanguage.English;
+}
+<h1>@DashboardText.NavServers(lang)</h1>
 <div class="pgbolt-table-wrap">
     <table>
         <thead>
-            <tr><th>Name</th><th>Host</th><th>Queues</th><th>Capacity</th><th>Started</th><th>Heartbeat</th><th>Succeeded (last hour)</th><th>Failed (last hour)</th><th>Retried (last hour)</th></tr>
+            <tr><th>@DashboardText.NameHeader(lang)</th><th>@DashboardText.HostHeader(lang)</th><th>@DashboardText.QueuesHeader(lang)</th><th>@DashboardText.CapacityHeader(lang)</th><th>@DashboardText.StartedAtHeader(lang)</th><th>Heartbeat</th><th>@DashboardText.SucceededHour(lang)</th><th>@DashboardText.FailedHour(lang)</th><th>@DashboardText.RetriedHour(lang)</th></tr>
         </thead>
         <tbody>
             @foreach (var s in Data.Servers)
@@ -13,20 +16,24 @@
                     <td>@string.Join(", ", s.Queues)</td>
                     <td>@s.Capacity</td>
                     <td><Time Utc="s.StartedAt" /></td>
-                    <td><Time Utc="s.HeartbeatAt" />@if (s.Stale) { <span class="failed"> unresponsive</span> }</td>
+                    <td><Time Utc="s.HeartbeatAt" />@if (s.Stale) { <span class="failed"> @DashboardText.ServerNotResponding(lang)</span> }</td>
                     <td>@s.Succeeded</td>
                     <td>@s.Failed</td>
                     <td>@s.Retried</td>
                 </tr>
             }
+            @if (Data.Servers.Count == 0)
+            {
+                <tr><td colspan="9" class="muted">@DashboardText.NoServers(lang)</td></tr>
+            }
         </tbody>
     </table>
 </div>
-<h2>Maintenance tasks</h2>
+<h2>@DashboardText.MaintenanceTasksHeader(lang)</h2>
 <div class="pgbolt-table-wrap">
     <table>
         <thead>
-            <tr><th>Task</th><th>Last run</th><th>Finished</th><th>Next run</th><th>State</th><th>Error</th></tr>
+            <tr><th>@DashboardText.TaskHeader(lang)</th><th>@DashboardText.LastRunHeader(lang)</th><th>@DashboardText.FinishedHeader(lang)</th><th>@DashboardText.NextRunHeader(lang)</th><th>@DashboardText.StateHeader(lang)</th><th>@DashboardText.ErrorHeader(lang)</th></tr>
         </thead>
         <tbody>
             @foreach (var t in Data.Tasks)
@@ -36,9 +43,13 @@
                     <td><Time Utc="t.LastRunAt" /></td>
                     <td><Time Utc="t.LastFinishedAt" /></td>
                     <td><Time Utc="t.NextRunAt" /></td>
-                    <td>@(t.Running ? "running" : "")</td>
-                    <td>@if (t.LastError is { } error) { <pre>@error</pre> }</td>
+                    <td>@(t.Running ? DashboardText.RunningLower(lang) : "")</td>
+                    <td>@if (t.LastError is { } error) { @if (Context?.HideExceptionStackTraces == true) { <span class="muted">@DashboardText.Redacted(lang)</span> } else { <pre>@(Context is not null ? JobCard.FormatException("maintenance." + t.Name, error, Context) : error)</pre> } }</td>
                 </tr>
+            }
+            @if (Data.Tasks.Count == 0)
+            {
+                <tr><td colspan="6" class="muted">@DashboardText.NoMaintenanceTasks(lang)</td></tr>
             }
         </tbody>
     </table>
@@ -46,4 +57,5 @@
 
 @code {
     [Parameter] public ServersData Data { get; set; } = null!;
+    [Parameter] public DashboardContext? Context { get; set; }
 }

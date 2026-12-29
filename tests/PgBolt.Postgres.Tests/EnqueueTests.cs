@@ -1,3 +1,4 @@
+using System.Text;
 using PgBolt.Postgres.Storage;
 using PgBolt.Testing;
 
@@ -166,7 +167,89 @@ public abstract class EnqueueTests(PostgresFixture pg, ConnectionMode mode) : St
     public async Task Scheduled_at_requires_recurring_ids() =>
         await Assert.ThrowsAsync<ArgumentException>(() =>
             Store.EnqueueAsync(Batch(Guid.CreateVersion7()) with { ScheduledAtUtc = [DateTime.UtcNow] }, null, Ct));
+
+    [Fact]
+    public async Task EnqueueSingle_round_trips_utf8_payload_and_respects_delay_runAt_and_unique_key()
+    {
+        var payload = Encoding.UTF8.GetBytes("""{"text":"привет 🚀","n":42}""");
+        var id = Guid.CreateVersion7();
+        var created = await Store.EnqueueSingleAsync(
+            id, "test.job", "q", 3, 5, [2, 10], "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            TimeSpan.Zero, payload, null, "single-key", null, Ct);
+        Assert.Equal(new EnqueueRowResult(id, true), created);
+
+        // Same id is idempotent (Created = true).
+        var repeatId = await Store.EnqueueSingleAsync(
+            id, "test.job", "q", 3, 5, null, null, TimeSpan.Zero, payload, null, "single-key", null, Ct);
+        Assert.Equal(new EnqueueRowResult(id, true), repeatId);
+
+        // Different id with same unique key returns existing id (Created = false).
+        var dup = await Store.EnqueueSingleAsync(
+            Guid.CreateVersion7(), "test.job", "q", 3, 5, null, null, TimeSpan.Zero, payload, null, "single-key", null, Ct);
+        Assert.Equal(new EnqueueRowResult(id, false), dup);
+
+        // Delay creates non-ready row relative to DB now().
+        var delayedId = Guid.CreateVersion7();
+        Assert.True((await Store.EnqueueSingleAsync(
+            delayedId, "test.job", "q", 0, 3, null, null, TimeSpan.FromHours(1), payload, null, null, null, Ct)).Created);
+        Assert.True(await Db.ScalarAsync<bool>(
+            "SELECT NOT ready AND abs(extract(epoch FROM run_at - (now() + interval '1 hour'))) < 5 FROM {schema}.queue WHERE job_id = @id",
+            ("id", delayedId)));
+
+        // Explicit runAtUtc is stored verbatim.
+        var at = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        var scheduledId = Guid.CreateVersion7();
+        Assert.True((await Store.EnqueueSingleAsync(
+            scheduledId, "test.job", "q", 0, 3, null, null, TimeSpan.Zero, payload, at, null, null, Ct)).Created);
+        Assert.Equal(at, await Db.ScalarAsync<DateTime>("SELECT run_at FROM {schema}.queue WHERE job_id = @id", ("id", scheduledId)));
+
+        var leased = await LeaseOneAsync();
+        Assert.Equal(id, leased.Id);
+        Assert.Equal("""{"n": 42, "text": "привет 🚀"}""", Encoding.UTF8.GetString(leased.ArgsUtf8.Span));
+        Assert.Equal("""{"n": 42, "text": "привет 🚀"}""", leased.ArgsJson);
+    }
+
+    [Fact]
+    public async Task EnqueueSingle_participates_in_user_transaction()
+    {
+        var payload = Encoding.UTF8.GetBytes("""{"tx":true}""");
+        var rolledBack = Guid.CreateVersion7();
+        await using (var conn = await Db.DataSource.OpenConnectionAsync(Ct))
+        await using (var tx = await conn.BeginTransactionAsync(Ct))
+        {
+            var r = await Store.EnqueueSingleAsync(rolledBack, "test.job", "q", 0, 3, null, null, TimeSpan.Zero, payload, null, null, tx, Ct);
+            Assert.Equal(new EnqueueRowResult(rolledBack, true), r);
+            Assert.False(await InQueueAsync(rolledBack));
+            await tx.RollbackAsync(Ct);
+        }
+        Assert.False(await InQueueAsync(rolledBack));
+
+        var committed = Guid.CreateVersion7();
+        await using (var conn = await Db.DataSource.OpenConnectionAsync(Ct))
+        await using (var tx = await conn.BeginTransactionAsync(Ct))
+        {
+            await Store.EnqueueSingleAsync(committed, "test.job", "q", 0, 3, null, null, TimeSpan.Zero, payload, null, null, tx, Ct);
+            await tx.CommitAsync(Ct);
+        }
+        Assert.True(await InQueueAsync(committed));
+    }
 }
 
-public sealed class EnqueueTests_Direct(PostgresFixture pg) : EnqueueTests(pg, ConnectionMode.Direct);
+public sealed class EnqueueTests_Direct(PostgresFixture pg) : EnqueueTests(pg, ConnectionMode.Direct)
+{
+    [Fact]
+    public async Task EnqueueSingle_and_dequeue_work_with_prepared_statements()
+    {
+        await using var ds = PgBoltDataSourceFactory.Create(Db.ConnectionString, usePreparedStatements: true);
+        var prepared = new PgBoltStore(ds, Db.Schema, usePreparedStatements: true, retryOnConflict: true);
+        var payload = Encoding.UTF8.GetBytes("""{"prep":"да ✅"}""");
+
+        var id = Guid.CreateVersion7();
+        var r = await prepared.EnqueueSingleAsync(id, "test.job", "q", 0, 3, null, null, TimeSpan.Zero, payload, null, null, null, Ct);
+        Assert.Equal(new EnqueueRowResult(id, true), r);
+
+        var leased = Assert.Single(await prepared.DequeueAsync("q", 1, ServerA, Lease, Ct));
+        Assert.Equal("""{"prep": "да ✅"}""", Encoding.UTF8.GetString(leased.ArgsUtf8.Span));
+    }
+}
 public sealed class EnqueueTests_Bouncer(PostgresFixture pg) : EnqueueTests(pg, ConnectionMode.Bouncer);

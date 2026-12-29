@@ -1,11 +1,14 @@
-<h1>Overview</h1>
+@{
+    var lang = Context.Language;
+}
+<h1>@DashboardText.NavOverview(lang)</h1>
 <section hx-get="overview/hour" hx-trigger="every @((long)Context.RefreshInterval.TotalMilliseconds)ms, pgbolt:refresh" hx-swap="innerHTML" hx-target="this" data-pgbolt-poll>
-    <HourPanel Data="Data" />
+    <HourPanel Data="Data" Context="Context" />
 </section>
 <section hx-get="overview/day" hx-trigger="load, every 60000ms, pgbolt:refresh" hx-swap="innerHTML" hx-target="this" data-pgbolt-poll>
-    <p class="muted">Loading…</p>
+    <p class="muted">@DashboardText.Loading(lang)</p>
 </section>
-<p class="muted">Statistics are approximate. They count outcomes acknowledged by workers. Jobs that failed when their lease expired appear in the Failed list only.</p>
+<p class="muted">@DashboardText.ApproximateStatsNote(lang)</p>
 
 @code {
     [Parameter] public OverviewData Data { get; set; } = null!;

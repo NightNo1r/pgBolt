@@ -6,6 +6,7 @@ namespace PgBolt.Postgres.Client;
 /// </summary>
 public interface ICompletionSignal
 {
+    /// <summary>Wakes subscribed resolvers after completion signals are committed.</summary>
     void Signal();
 
     /// <summary>Signal invokes the callback synchronously. Keep it lightweight and nonblocking.</summary>

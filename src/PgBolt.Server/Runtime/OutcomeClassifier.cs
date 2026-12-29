@@ -11,30 +11,35 @@ internal static class OutcomeClassifier
 {
     private const int MaxTextBytes = 8192;
 
-    public static JobOutcome Classify(Execution execution, CancelReason reason, Exception? error, RetryDecider retry, TimeSpan? timeout)
+    public static JobOutcome Classify(Execution execution, CancelReason reason, Exception? error, RetryDecider retry, TimeSpan? timeout,
+        IJobArgsRedactor? redactor = null)
     {
         if (error is null)
-            return new JobOutcome.Ack();
+            return JobOutcome.Ack.Instance;
 
         if (reason == CancelReason.CancelRequested)
-            return new JobOutcome.ConfirmCancel(Truncate(error.Message));
+            return new JobOutcome.ConfirmCancel(RedactAndTruncate(redactor, execution.Job.Type, execution.CancelReasonMessage ?? error.Message));
         if (reason == CancelReason.Shutdown && error is OperationCanceledException)
-            return new JobOutcome.Release(Ran: true);
+            return JobOutcome.Release.RanTrue;
         if (error is JobAbortedException or JobArgumentsException)
-            return new JobOutcome.Fail(JobEventKind.Failed, Truncate(error.Message), Truncate(error.ToString()));
+            return new JobOutcome.Fail(JobEventKind.Failed,
+                RedactAndTruncate(redactor, execution.Job.Type, error.Message),
+                RedactAndTruncate(redactor, execution.Job.Type, error.ToString()));
 
         var message = reason switch
         {
+            CancelReason.Timeout when execution.CancelReasonMessage is { } msg => msg,
             CancelReason.Timeout when timeout is { } t =>
                 string.Create(CultureInfo.InvariantCulture, $"timeout after {t.TotalSeconds:0.###} s"),
             CancelReason.HeartbeatLost => "cancelled: lease renewal not confirmed",
             _ => error.Message,
         };
-        return RetryOrFail(execution, error, retry, message, JobEventKind.Retry, JobEventKind.Failed);
+        return RetryOrFail(execution, error, retry, message, JobEventKind.Retry, JobEventKind.Failed, redactor);
     }
 
-    public static JobOutcome NoExecutor(Execution execution, JobExecutorNotFoundException error, RetryDecider retry) =>
-        RetryOrFail(execution, error, retry, error.Message, JobEventKind.NoExecutor, JobEventKind.NoExecutor);
+    public static JobOutcome NoExecutor(Execution execution, JobExecutorNotFoundException error, RetryDecider retry,
+        IJobArgsRedactor? redactor = null) =>
+        RetryOrFail(execution, error, retry, error.Message, JobEventKind.NoExecutor, JobEventKind.NoExecutor, redactor);
 
     /// <summary>
     /// Truncates to 8 KiB (8192 UTF-8 bytes) at a code point boundary, preserving surrogate pairs. Replaces unpaired
@@ -91,13 +96,39 @@ internal static class OutcomeClassifier
         return builder is null ? text : builder.Append(text, copied, text.Length - copied).ToString();
     }
 
+    internal static string RedactSafe(IJobArgsRedactor redactor, string jobType, string text)
+    {
+        try
+        {
+            return redactor.RedactException(jobType, text) ?? string.Empty;
+        }
+        catch
+        {
+            return "[redaction failed]";
+        }
+    }
+
+    private static string RedactAndTruncate(IJobArgsRedactor? redactor, string jobType, string? text)
+    {
+        if (text is null)
+        {
+            return string.Empty;
+        }
+        if (redactor is not null)
+        {
+            text = RedactSafe(redactor, jobType, text);
+        }
+        return Truncate(text);
+    }
+
     private static JobOutcome RetryOrFail(Execution execution, Exception error, RetryDecider retry, string message,
-        JobEventKind retryKind, JobEventKind failKind)
+        JobEventKind retryKind, JobEventKind failKind, IJobArgsRedactor? redactor)
     {
         var job = execution.Job;
-        var text = Truncate(message);
-        var details = Truncate(error.ToString());
-        return job.Attempt < job.MaxAttempts && retry.GetDelay(job.Attempt, job.RetryDelaysSeconds, error) is { } delay
+        var text = RedactAndTruncate(redactor, job.Type, message);
+        var details = RedactAndTruncate(redactor, job.Type, error.ToString());
+        var context = new JobRetryContext(job.Type, execution.Queue, job.Attempt, job.MaxAttempts, error);
+        return job.Attempt < job.MaxAttempts && retry.GetDelay(context, job.RetryDelaysSeconds) is { } delay
             ? new JobOutcome.Retry(delay, retryKind, text, details)
             : new JobOutcome.Fail(failKind, text, details);
     }

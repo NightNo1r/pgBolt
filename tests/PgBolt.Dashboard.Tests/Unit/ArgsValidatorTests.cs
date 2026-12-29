@@ -59,4 +59,17 @@ public sealed class ArgsValidatorTests
 
     [Fact]
     public void Nested_field_has_dotted_path() => Assert.Equal("Ship.City", ErrorPath(a => a["Ship"]!.AsObject().Remove("City")));
+
+    [Fact]
+    public void Russian_language_localizes_validation_errors()
+    {
+        var args = Valid();
+        args.Remove("Name");
+        args["Count"] = "x";
+
+        var errors = ArgsValidator.Validate(Fields, JsonSerializer.SerializeToElement(args), DashboardLanguage.Russian);
+
+        Assert.Contains(errors, e => e.Path == "Name" && e.Message == "обязательное поле");
+        Assert.Contains(errors, e => e.Path == "Count" && e.Message == "ожидается целое число");
+    }
 }

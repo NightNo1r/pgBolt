@@ -47,7 +47,13 @@ public sealed class PostgresFixture : IAsyncLifetime
         _network = new NetworkBuilder().Build();
         await _network.CreateAsync();
 
-        _postgres = new PostgreSqlBuilder("postgres:17-alpine")
+        var pgImage = Environment.GetEnvironmentVariable("PGBOLT_TEST_PG_IMAGE");
+        if (string.IsNullOrWhiteSpace(pgImage))
+        {
+            pgImage = "postgres:17-alpine";
+        }
+
+        _postgres = new PostgreSqlBuilder(pgImage)
             .WithDatabase(Database)
             .WithUsername(User)
             .WithPassword(Password)

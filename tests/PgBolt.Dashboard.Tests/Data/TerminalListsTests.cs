@@ -193,6 +193,43 @@ public abstract class TerminalListsTests(PostgresFixture pg, ConnectionMode mode
         Assert.Null(page.Next);
         Assert.Null(page.ScannedTo);
     }
+
+    [Fact]
+    public async Task Date_bounds_push_into_key_cte_and_filter_exact_results()
+    {
+        var t0 = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero).AddMinutes(1);
+        var t1 = t0.AddHours(2);
+        var oldSucceeded = (await SeedJobsAsync(1, "dash.job", "default", 2, "none"))[0];
+        var newSucceeded = (await SeedJobsAsync(1, "dash.job", "default", 2, "none"))[0];
+        await Db.ExecAsync("UPDATE {schema}.jobs SET created_at = @old WHERE id = @id", ("old", t0), ("id", oldSucceeded));
+        await Db.ExecAsync("UPDATE {schema}.jobs SET created_at = @now WHERE id = @id", ("now", t1), ("id", newSucceeded));
+
+        var oldFailed = (await SeedJobsAsync(1, "dash.job", "default", 3, "none"))[0];
+        var newFailed = (await SeedJobsAsync(1, "dash.job", "default", 3, "none"))[0];
+        await Db.ExecAsync("UPDATE {schema}.jobs SET finished_at = @old WHERE id = @id", ("old", t0), ("id", oldFailed));
+        await Db.ExecAsync("UPDATE {schema}.jobs SET finished_at = @now WHERE id = @id", ("now", t1), ("id", newFailed));
+        await Db.ExecAsync("INSERT INTO {schema}.job_events (job_id, at, kind) SELECT id, finished_at, 2 FROM {schema}.jobs WHERE id = ANY(@ids)",
+            ("ids", new[] { oldFailed, newFailed }));
+
+        var statements = new List<string>();
+        Store.OnStatement = (sql, _, _) =>
+        {
+            statements.Add(sql);
+            return Task.CompletedTask;
+        };
+
+        var from = t1.AddHours(-1);
+        var to = t1.AddHours(1);
+        var succeededPage = await Store.ListJobsAsync(JobState.Succeeded, null, null, null, Ct, from: from, to: to);
+        var failedPage = await Store.ListJobsAsync(JobState.Failed, null, null, null, Ct, from: from, to: to);
+
+        Assert.Equal([newSucceeded], succeededPage.Rows.Select(r => r.Id));
+        Assert.Equal([newFailed], failedPage.Rows.Select(r => r.Id));
+        Assert.Contains("@from_id::uuid IS NULL OR j.id >= @from_id", statements[0], StringComparison.Ordinal);
+        Assert.Contains("@to_id::uuid IS NULL OR j.id <= @to_id", statements[0], StringComparison.Ordinal);
+        Assert.Contains("@from::timestamptz IS NULL OR e.at >= @from", statements[1], StringComparison.Ordinal);
+        Assert.Contains("@to::timestamptz IS NULL OR e.at <= @to", statements[1], StringComparison.Ordinal);
+    }
 }
 
 public sealed class TerminalListsTests_Direct(PostgresFixture pg) : TerminalListsTests(pg, ConnectionMode.Direct);

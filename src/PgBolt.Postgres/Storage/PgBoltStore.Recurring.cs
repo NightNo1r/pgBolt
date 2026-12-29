@@ -38,20 +38,26 @@ public sealed partial class PgBoltStore
         """;
 
     private const string PauseRecurringTemplate = """
-        UPDATE {schema}.recurring_jobs SET paused = true WHERE id = @id
+        UPDATE {schema}.recurring_jobs
+        SET paused = true, paused_at = now(), paused_by = @actor, updated_at = now()
+        WHERE id = @id
         """;
 
     private const string ResumeRecurringTemplate = """
         UPDATE {schema}.recurring_jobs
-        SET paused = false, wake_at = CASE WHEN wake_at IS NULL THEN NULL ELSE LEAST(wake_at, now()) END
+        SET paused = false, paused_at = NULL, paused_by = NULL, updated_at = now(),
+            wake_at = CASE WHEN wake_at IS NULL THEN NULL ELSE LEAST(wake_at, now()) END
         WHERE id = @id
         """;
 
-    private const string GetRecurringTemplate = """
-        SELECT id, type, args, cron, time_zone, misfire, catch_up_window, overlap, queue, priority, max_attempts, retry_delays,
-               owner, paused, next_fire_at, last_fire_at, last_job_id, last_error, created_at, updated_at
-        FROM {schema}.recurring_jobs WHERE id = @id
+    private const string RecurringSelectColumns = """
+        id, type, args, cron, time_zone, misfire, catch_up_window, overlap, queue, priority, max_attempts, retry_delays,
+        owner, paused, next_fire_at, last_fire_at, last_job_id, last_error, created_at, updated_at, paused_at, paused_by
         """;
+
+    private const string GetRecurringTemplate = "SELECT " + RecurringSelectColumns + "\nFROM {schema}.recurring_jobs WHERE id = @id";
+
+    private const string ListRecurringTemplate = "SELECT " + RecurringSelectColumns + "\nFROM {schema}.recurring_jobs ORDER BY id";
 
     private const string GetRecurringForTriggerTemplate = """
         SELECT r.type, r.args,
@@ -72,6 +78,7 @@ public sealed partial class PgBoltStore
     private string PauseRecurringSql => field ??= Render(PauseRecurringTemplate);
     private string ResumeRecurringSql => field ??= Render(ResumeRecurringTemplate);
     private string GetRecurringSql => field ??= Render(GetRecurringTemplate);
+    private string ListRecurringSql => field ??= Render(ListRecurringTemplate);
     private string GetRecurringForTriggerSql => field ??= Render(GetRecurringForTriggerTemplate);
 
     /// <summary>
@@ -98,7 +105,8 @@ public sealed partial class PgBoltStore
                 var cursor = schedule.After(Later(current.DbNow, current.LastFireAt));
                 if (!current.Exists)
                 {
-                    await using var insert = new NpgsqlBatch(conn, tx) { BatchCommands = { InsertRecurringCommand(d, owner: null, cursor) } };
+                    await using var insert = CreateBatch(conn, tx);
+                    insert.BatchCommands.Add(InsertRecurringCommand(d, owner: null, cursor));
                     if (await insert.ExecuteScalarAsync(c) is null)
                     {
                         await tx.RollbackAsync(c);
@@ -109,8 +117,11 @@ public sealed partial class PgBoltStore
                 }
 
                 var recalc = current.Cron != d.Cron || current.TimeZone != d.TimeZone;
-                await using (var update = new NpgsqlBatch(conn, tx) { BatchCommands = { UpdateRecurringCommand(d, owner: null, recalc, cursor) } })
+                await using (var update = CreateBatch(conn, tx))
+                {
+                    update.BatchCommands.Add(UpdateRecurringCommand(d, owner: null, recalc, cursor));
                     await update.ExecuteNonQueryAsync(c);
+                }
                 await tx.CommitAsync(c);
                 return RecurringUpsertResult.Updated;
             }
@@ -126,31 +137,50 @@ public sealed partial class PgBoltStore
             return r.IsDBNull(1) ? RecurringRemoveResult.NotFound : RecurringRemoveResult.OwnedByCodeFirst;
         }, ct);
 
-    internal async Task<bool> PauseRecurringAsync(string id, CancellationToken ct) =>
-        await NonQueryAsync(PauseRecurringSql, ps => P.Add(ps, "id", id), ct) == 1;
+    internal Task<bool> PauseRecurringAsync(string id, CancellationToken ct) =>
+        PauseRecurringAsync(id, actor: null, ct);
+
+    internal async Task<bool> PauseRecurringAsync(string id, string? actor, CancellationToken ct) =>
+        await NonQueryAsync(PauseRecurringSql, ps =>
+        {
+            P.Add(ps, "id", id);
+            P.AddNullable(ps, "actor", TextSanitizer.SanitizeAndTruncate(actor, 512), NpgsqlDbType.Text);
+        }, ct) == 1;
 
     /// <summary>Sets wake_at = LEAST(wake_at, now()) except when NULL (§4.2). LEAST ignores NULL and would reactivate a row without a
     /// cursor.</summary>
-    internal async Task<bool> ResumeRecurringAsync(string id, CancellationToken ct) =>
-        await NonQueryAsync(ResumeRecurringSql, ps => P.Add(ps, "id", id), ct) == 1;
+    internal Task<bool> ResumeRecurringAsync(string id, CancellationToken ct) =>
+        ResumeRecurringAsync(id, actor: null, ct);
+
+    internal async Task<bool> ResumeRecurringAsync(string id, string? actor, CancellationToken ct)
+    {
+        _ = actor; // Logged/audited on resume transition if caller supplies it; DB clears paused_at/paused_by.
+        return await NonQueryAsync(ResumeRecurringSql, ps => P.Add(ps, "id", id), ct) == 1;
+    }
 
     internal Task<RecurringJobInfo?> GetRecurringAsync(string id, CancellationToken ct) =>
         QueryAsync<RecurringJobInfo?>(GetRecurringSql, ps => P.Add(ps, "id", id), async (r, c) =>
-        {
-            if (!await r.ReadAsync(c))
-                return null;
-            var rowId = r.GetString(0);
-            using var args = JsonDocument.Parse(r.GetString(2));
-            return new RecurringJobInfo(
-                rowId, r.GetString(1), args.RootElement.Clone(), r.GetString(3), r.GetString(4),
-                (MisfirePolicy)r.GetInt16(5), ReadCatchUpWindow(rowId, r.GetFieldValue<NpgsqlInterval>(6)), (OverlapPolicy)r.GetInt16(7),
-                r.GetNullable<string>(8), r.GetNullableValue<short>(9), r.GetNullableValue<int>(10),
-                ReadRetryDelays(rowId, r.GetNullable<int?[]>(11))?.Select(s => TimeSpan.FromSeconds(s)).ToArray(),
-                r.GetNullable<string>(12), r.GetBoolean(13),
-                r.GetNullableValue<DateTimeOffset>(14), r.GetNullableValue<DateTimeOffset>(15),
-                r.GetNullableValue<Guid>(16) is { } job ? new JobId(job) : null, r.GetNullable<string>(17),
-                r.GetFieldValue<DateTimeOffset>(18), r.GetFieldValue<DateTimeOffset>(19));
-        }, ct);
+            await r.ReadAsync(c) ? ReadRecurringJobInfo(r) : null, ct);
+
+    internal Task<IReadOnlyList<RecurringJobInfo>> ListRecurringAsync(CancellationToken ct) =>
+        QueryAsync(ListRecurringSql, static _ => { },
+            static (r, c) => r.ReadListAsync(ReadRecurringJobInfo, c), ct);
+
+    private static RecurringJobInfo ReadRecurringJobInfo(NpgsqlDataReader r)
+    {
+        var rowId = r.GetString(0);
+        using var args = JsonDocument.Parse(r.GetString(2));
+        return new RecurringJobInfo(
+            rowId, r.GetString(1), args.RootElement.Clone(), r.GetString(3), r.GetString(4),
+            (MisfirePolicy)r.GetInt16(5), ReadCatchUpWindow(rowId, r.GetFieldValue<NpgsqlInterval>(6)), (OverlapPolicy)r.GetInt16(7),
+            r.GetNullable<string>(8), r.GetNullableValue<short>(9), r.GetNullableValue<int>(10),
+            ReadRetryDelays(rowId, r.GetNullable<int?[]>(11))?.Select(s => TimeSpan.FromSeconds(s)).ToArray(),
+            r.GetNullable<string>(12), r.GetBoolean(13),
+            r.GetNullableValue<DateTimeOffset>(14), r.GetNullableValue<DateTimeOffset>(15),
+            r.GetNullableValue<Guid>(16) is { } job ? new JobId(job) : null, r.GetNullable<string>(17),
+            r.GetFieldValue<DateTimeOffset>(18), r.GetFieldValue<DateTimeOffset>(19),
+            r.GetNullableValue<DateTimeOffset>(20), r.GetNullable<string>(21));
+    }
 
     /// <summary>
     /// Trigger skips catch_up_window, cron, and time zone because it uses none of them (§4.2). It needs retry_delays to enqueue, so an unreadable
@@ -229,10 +259,9 @@ public sealed partial class PgBoltStore
 
     private async Task<LockedRecurring> LockRecurringAsync(NpgsqlConnection conn, NpgsqlTransaction tx, string id, CancellationToken ct)
     {
-        await using var batch = new NpgsqlBatch(conn, tx)
-        {
-            BatchCommands = { new NpgsqlBatchCommand("SELECT now()"), new NpgsqlBatchCommand(LockRecurringSql) },
-        };
+        await using var batch = CreateBatch(conn, tx);
+        batch.BatchCommands.Add(new NpgsqlBatchCommand("SELECT now()"));
+        batch.BatchCommands.Add(new NpgsqlBatchCommand(LockRecurringSql));
         P.Add(batch.BatchCommands[1].Parameters, "id", id);
         await using var r = await batch.ExecuteReaderAsync(ct);
         await r.ReadAsync(ct);

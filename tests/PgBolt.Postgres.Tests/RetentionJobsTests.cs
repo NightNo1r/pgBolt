@@ -28,7 +28,7 @@ public abstract class RetentionJobsTests(PostgresFixture pg, ConnectionMode mode
         Assert.True(await AttachedAsync(J(Today)));
         Assert.Empty(r.Pinned);
         Assert.Empty(r.Deferred);
-        Assert.Equal(4, r.AttachedJobsPartitions);
+        Assert.Equal(5, r.AttachedJobsPartitions); // вчера + сегодня + 2 + Ago(3)
     }
 
     [Fact]
@@ -116,7 +116,8 @@ public abstract class RetentionJobsTests(PostgresFixture pg, ConnectionMode mode
             await TerminalPartitionAsync(Ago(d), events: true);
         await using (var holder = await HoldAsync("jobs", "ACCESS SHARE"))
         {
-            var r = await Runner(o => { o.JobsRetention = Days3; o.EventsRetention = Days3; }, new HookRecorder().Tuning(k: 2)).ApplyAsync(Ct);
+            var r = await Runner(o => { o.JobsRetention = Days3; o.EventsRetention = Days3; },
+                new HookRecorder().Tuning(k: 2) with { UseConcurrentDetach = false }).ApplyAsync(Ct);
 
             Assert.Equal(new[] { Ago(12), Ago(11) }, r.Deferred.Select(d => d.Day));
             Assert.All(r.Deferred, d =>

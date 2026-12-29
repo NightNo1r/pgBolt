@@ -7,62 +7,91 @@ using PgBolt.Dashboard.Views;
 
 namespace PgBolt.Dashboard.Endpoints;
 
-/// <summary>Overview (polled hourly chart and separate daily fragment), queues, servers and job types (§6.1, §9).</summary>
+/// <summary>Overview (hourly polling and daily fragment), queues, servers, and job types (§6.1, §9).</summary>
 internal static class OverviewEndpoints
 {
     public static void Map(RouteGroupBuilder g)
     {
         DashboardRoutes.Get(g, "/", async (HttpContext http, DashboardStore store) =>
-            await DashboardView.PageAsync<OverviewPage>(http, "Overview", new Dictionary<string, object?>
+        {
+            var context = DashboardContext.Of(http);
+            return await DashboardView.PageAsync<OverviewPage>(http, DashboardText.NavOverview(context.Language), new Dictionary<string, object?>
             {
                 [nameof(OverviewPage.Data)] = await store.GetOverviewAsync(http.RequestAborted),
-                [nameof(OverviewPage.Context)] = DashboardContext.Of(http),
-            }));
+                [nameof(OverviewPage.Context)] = context,
+            });
+        }, policyMask: DashboardCapabilities.None);
         DashboardRoutes.Get(g, "/overview/hour", async (HttpContext http, DashboardStore store) =>
-            await DashboardView.PageAsync<HourPanel>(http, "Overview", new Dictionary<string, object?>
+        {
+            var context = DashboardContext.Of(http);
+            return await DashboardView.PageAsync<HourPanel>(http, DashboardText.NavOverview(context.Language), new Dictionary<string, object?>
             {
                 [nameof(HourPanel.Data)] = await store.GetOverviewAsync(http.RequestAborted),
-            }, partial: true));
+                [nameof(HourPanel.Context)] = context,
+            }, partial: true);
+        }, policyMask: DashboardCapabilities.None);
         DashboardRoutes.Get(g, "/overview/day", async (HttpContext http, DashboardStore store) =>
-            await DashboardView.PageAsync<DayPanel>(http, "Overview", new Dictionary<string, object?>
+        {
+            var context = DashboardContext.Of(http);
+            return await DashboardView.PageAsync<DayPanel>(http, DashboardText.NavOverview(context.Language), new Dictionary<string, object?>
             {
                 [nameof(DayPanel.Points)] = await store.GetThroughputDayAsync(http.RequestAborted),
-            }, partial: true));
+                [nameof(DayPanel.Context)] = context,
+            }, partial: true);
+        }, policyMask: DashboardCapabilities.None);
         DashboardRoutes.Get(g, "/queues", async (HttpContext http, DashboardStore store, IQueueSettingsManager settings) =>
-            await DashboardView.PageAsync<QueuesPage>(http, "Queues", new Dictionary<string, object?>
+        {
+            var context = DashboardContext.Of(http);
+            return await DashboardView.PageAsync<QueuesPage>(http, DashboardText.NavQueues(context.Language), new Dictionary<string, object?>
             {
                 [nameof(QueuesPage.Queues)] = await QueueLinesAsync(store, settings, null, http.RequestAborted),
-                [nameof(QueuesPage.Context)] = DashboardContext.Of(http),
-            }));
+                [nameof(QueuesPage.Context)] = context,
+            });
+        }, policyMask: DashboardCapabilities.QueueSettings);
         DashboardRoutes.Get(g, "/queues/rows", async (HttpContext http, DashboardStore store, IQueueSettingsManager settings) =>
-            await DashboardView.PageAsync<QueueRows>(http, "Queues", new Dictionary<string, object?>
+        {
+            var context = DashboardContext.Of(http);
+            return await DashboardView.PageAsync<QueueRows>(http, DashboardText.NavQueues(context.Language), new Dictionary<string, object?>
             {
                 [nameof(QueueRows.Queues)] = await QueueLinesAsync(store, settings, null, http.RequestAborted),
-                [nameof(QueueRows.Context)] = DashboardContext.Of(http),
-            }, partial: true));
+                [nameof(QueueRows.Context)] = context,
+            }, partial: true);
+        }, policyMask: DashboardCapabilities.QueueSettings);
         DashboardRoutes.Get(g, "/servers", async (HttpContext http, DashboardStore store) =>
-            await DashboardView.PageAsync<ServersPage>(http, "Servers", new Dictionary<string, object?>
+        {
+            var context = DashboardContext.Of(http);
+            return await DashboardView.PageAsync<ServersPage>(http, DashboardText.NavServers(context.Language), new Dictionary<string, object?>
             {
                 [nameof(ServersPage.Data)] = await store.GetServersAsync(http.RequestAborted),
-            }));
-        DashboardRoutes.Get(g, "/types", async (HttpContext http, DashboardStore store) =>
-            await DashboardView.PageAsync<JobTypesPage>(http, "Job types", new Dictionary<string, object?>
+                [nameof(ServersPage.Context)] = context,
+            });
+        }, policyMask: DashboardCapabilities.None);
+        DashboardRoutes.Get(g, "/types", async (string? q, HttpContext http, DashboardStore store) =>
+        {
+            var context = DashboardContext.Of(http);
+            q = string.IsNullOrWhiteSpace(q) ? null : q.Trim();
+            var types = await store.ListJobTypesAsync(http.RequestAborted);
+            if (q is not null)
             {
-                [nameof(JobTypesPage.Types)] = await store.ListJobTypesAsync(http.RequestAborted),
-                [nameof(JobTypesPage.Context)] = DashboardContext.Of(http),
-            }));
+                types = [.. types.Where(t => t.Name.Contains(q, StringComparison.OrdinalIgnoreCase)
+                    || t.DefaultQueue.Contains(q, StringComparison.OrdinalIgnoreCase))];
+            }
+            return await DashboardView.PageAsync<JobTypesPage>(http, DashboardText.NavTypes(context.Language), new Dictionary<string, object?>
+            {
+                [nameof(JobTypesPage.Types)] = types,
+                [nameof(JobTypesPage.Search)] = q,
+                [nameof(JobTypesPage.Context)] = context,
+            });
+        }, policyMask: DashboardCapabilities.Enqueue);
     }
 
     /// <summary>
-    /// Combines queue snapshots and settings, using the manager cache when enabled. Counts live leases only for queues
-    /// with settings. A queue name selects one row by ordinal comparison and returns none if the queue has left the list.
+    /// Builds queue table rows combining stats snapshots, effective settings, and live leased job counts for queues with settings.
     /// </summary>
     internal static async Task<IReadOnlyList<QueueLine>> QueueLinesAsync(DashboardStore store, IQueueSettingsManager settings,
         string? queue, CancellationToken ct)
     {
-        var stats = await store.ListQueuesAsync(ct);
-        if (queue is not null)
-            stats = [.. stats.Where(s => s.Name == queue)];
+        var stats = await store.ListQueuesAsync(ct, queue);
         if (stats.Count == 0)
             return [];
         var byQueue = queue is null

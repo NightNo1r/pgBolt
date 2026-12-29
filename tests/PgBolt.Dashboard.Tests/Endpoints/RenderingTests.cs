@@ -225,6 +225,7 @@ public sealed partial class RenderingTests(PostgresFixture pg)
                     {
                         case "404": throw new DashboardNotFoundException("job");
                         case "400": throw new DashboardBadRequestException("bad cursor");
+                        case "400data": throw new InvalidDataException("bad form");
                         case "503": throw new PostgresException("canceling statement due to statement timeout", "ERROR", "ERROR", "57014");
                         default: throw new InvalidOperationException("secret detail");
                     }
@@ -232,7 +233,7 @@ public sealed partial class RenderingTests(PostgresFixture pg)
                 return g;
             });
 
-        foreach (var (kind, status) in new[] { ("404", 404), ("400", 400), ("503", 503), ("500", 500) })
+        foreach (var (kind, status) in new[] { ("404", 404), ("400", 400), ("400data", 400), ("503", 503), ("500", 500) })
         {
             using var page = await host.GetAsync("/pgbolt/boom/" + kind);
             using var fragment = await host.GetAsync("/pgbolt/boom/" + kind, htmx: true);

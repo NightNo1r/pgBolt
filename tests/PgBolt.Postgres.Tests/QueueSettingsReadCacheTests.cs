@@ -152,4 +152,29 @@ public sealed class QueueSettingsReadCacheTests
         Assert.Equal("x", (await kept)[0].Queue);
         Assert.Equal(1, loader.Count);
     }
+
+    [Fact]
+    public async Task GetQueueAsync_uses_frozen_snapshot_lookup()
+    {
+        var cache = new QueueSettingsReadCache(Ttl, _time);
+        var calls = 0;
+        Task<IReadOnlyList<QueueSettings>> Load(CancellationToken _)
+        {
+            calls++;
+            return Task.FromResult<IReadOnlyList<QueueSettings>>(
+            [
+                new QueueSettings("alpha", 1, null, null, false, null, null, null, false, null, null, null),
+                new QueueSettings("beta", 2, null, null, false, null, null, null, false, null, null, null),
+            ]);
+        }
+
+        Assert.Equal(1, (await cache.GetQueueAsync("alpha", Load, Ct))!.DefaultMaxConcurrency);
+        Assert.Equal(2, (await cache.GetQueueAsync("beta", Load, Ct))!.DefaultMaxConcurrency);
+        Assert.Null(await cache.GetQueueAsync("missing", Load, Ct));
+        Assert.Equal(1, calls);
+
+        cache.Invalidate();
+        Assert.Equal(1, (await cache.GetQueueAsync("alpha", Load, Ct))!.DefaultMaxConcurrency);
+        Assert.Equal(2, calls);
+    }
 }

@@ -8,6 +8,13 @@ namespace PgBolt.Postgres.Recurring;
 /// </summary>
 internal sealed class CronSchedule
 {
+    private const int MaxCacheEntries = 512;
+    private static readonly Lock CacheLock = new();
+    private static readonly Dictionary<(string Cron, string TimeZoneId), LinkedListNode<CacheEntry>> Cache = new();
+    private static readonly LinkedList<CacheEntry> LruOrder = new();
+
+    private readonly record struct CacheEntry((string Cron, string TimeZoneId) Key, CronSchedule Value);
+
     private readonly CronExpression _expression;
 
     private CronSchedule(CronExpression expression, TimeZoneInfo zone)
@@ -25,20 +32,70 @@ internal sealed class CronSchedule
     public static CronSchedule Parse(string cron, string timeZoneId)
     {
         ArgumentNullException.ThrowIfNull(cron);
-        return new CronSchedule(CronExpression.Parse(cron.Trim(), FormatOf(cron)), TimeZoneInfo.FindSystemTimeZoneById(timeZoneId));
+        var key = (cron, timeZoneId);
+        lock (CacheLock)
+        {
+            if (Cache.TryGetValue(key, out var existing))
+            {
+                LruOrder.Remove(existing);
+                LruOrder.AddFirst(existing);
+                return existing.Value.Value;
+            }
+        }
+
+        var parsed = new CronSchedule(CronExpression.Parse(cron.Trim(), FormatOf(cron)), TimeZoneInfo.FindSystemTimeZoneById(timeZoneId));
+        lock (CacheLock)
+        {
+            if (Cache.TryGetValue(key, out var existing))
+            {
+                LruOrder.Remove(existing);
+                LruOrder.AddFirst(existing);
+                return existing.Value.Value;
+            }
+
+            if (Cache.Count >= MaxCacheEntries && LruOrder.Last is { } oldest)
+            {
+                LruOrder.RemoveLast();
+                Cache.Remove(oldest.Value.Key);
+            }
+
+            var node = LruOrder.AddFirst(new CacheEntry(key, parsed));
+            Cache[key] = node;
+        }
+
+        return parsed;
     }
 
     public static CronFormat FormatOf(string cron)
     {
-        var trimmed = cron.Trim();
-        if (trimmed.StartsWith('@'))
+        var span = cron.AsSpan().Trim();
+        if (span.StartsWith('@'))
             return CronFormat.Standard;
-        return trimmed.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length switch
+        return CountFields(span) switch
         {
             5 => CronFormat.Standard,
             6 => CronFormat.IncludeSeconds,
             var n => throw new FormatException($"Cron expression '{cron}' has {n} fields; expected 5, 6 or a @macro."),
         };
+    }
+
+    private static int CountFields(ReadOnlySpan<char> span)
+    {
+        var count = 0;
+        var inField = false;
+        foreach (var ch in span)
+        {
+            if (char.IsWhiteSpace(ch))
+            {
+                inField = false;
+            }
+            else if (!inField)
+            {
+                inField = true;
+                count++;
+            }
+        }
+        return count;
     }
 
     /// <summary>IANA time zone ID used in storage (§4.2).</summary>

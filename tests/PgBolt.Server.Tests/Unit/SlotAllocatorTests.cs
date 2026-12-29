@@ -298,10 +298,10 @@ public sealed class SlotAllocatorTests
     /// <summary>Подменная стратегия, заканчивающая план сразу (нарушает контракт при готовой очереди со свободным слотом).</summary>
     private sealed class Declining : ISharedPoolDistribution
     {
-        public void BeginPlan(int queueCount, Func<int, bool> candidate) { }
+        public void BeginPlan(ReadOnlySpan<bool> candidate) { }
 
-        public (int Queue, int N)? Next(int queueCount, Func<int, bool> candidate, Func<int, int> available,
-                                        Func<int, int> freeReserved, int freeShared) => null;
+        public (int Queue, int N)? Next(ReadOnlySpan<bool> candidate, ReadOnlySpan<int> available,
+                                        ReadOnlySpan<int> freeReserved, int freeShared) => null;
 
         public void OnTaken(int queue, bool fromReserved) { }
     }
@@ -309,18 +309,18 @@ public sealed class SlotAllocatorTests
     /// <summary>Подменная стратегия: обратный порядок объявления (проверка, что план берётся из стратегии).</summary>
     private sealed class ReverseOrder : ISharedPoolDistribution
     {
-        public void BeginPlan(int queueCount, Func<int, bool> candidate) { }
+        public void BeginPlan(ReadOnlySpan<bool> candidate) { }
 
         public void OnTaken(int queue, bool fromReserved) { }
 
-        public (int Queue, int N)? Next(int queueCount, Func<int, bool> candidate, Func<int, int> available,
-                                        Func<int, int> freeReserved, int freeShared)
+        public (int Queue, int N)? Next(ReadOnlySpan<bool> candidate, ReadOnlySpan<int> available,
+                                        ReadOnlySpan<int> freeReserved, int freeShared)
         {
-            for (var i = queueCount - 1; i >= 0; i--)
+            for (var i = candidate.Length - 1; i >= 0; i--)
             {
-                if (!candidate(i))
+                if (!candidate[i])
                     continue;
-                var n = available(i);
+                var n = available[i];
                 if (n >= 1)
                     return (i, n);
             }
@@ -335,14 +335,26 @@ public sealed class SlotAllocatorTests
 
         public List<string> Calls { get; } = [];
 
-        public void BeginPlan(int queueCount, Func<int, bool> candidate) =>
-            Calls.Add($"begin:{string.Join(',', Enumerable.Range(0, queueCount).Select(i => candidate(i) ? 1 : 0))}");
-
-        public (int Queue, int N)? Next(int queueCount, Func<int, bool> candidate, Func<int, int> available,
-                                        Func<int, int> freeReserved, int freeShared)
+        public void BeginPlan(ReadOnlySpan<bool> candidate)
         {
-            Calls.Add($"next:reserved={string.Join(',', Enumerable.Range(0, queueCount).Select(freeReserved))};shared={freeShared}");
-            return _inner.Next(queueCount, candidate, available, freeReserved, freeShared);
+            var items = new string[candidate.Length];
+            for (var i = 0; i < candidate.Length; i++)
+            {
+                items[i] = candidate[i] ? "1" : "0";
+            }
+            Calls.Add($"begin:{string.Join(',', items)}");
+        }
+
+        public (int Queue, int N)? Next(ReadOnlySpan<bool> candidate, ReadOnlySpan<int> available,
+                                        ReadOnlySpan<int> freeReserved, int freeShared)
+        {
+            var items = new int[freeReserved.Length];
+            for (var i = 0; i < freeReserved.Length; i++)
+            {
+                items[i] = freeReserved[i];
+            }
+            Calls.Add($"next:reserved={string.Join(',', items)};shared={freeShared}");
+            return _inner.Next(candidate, available, freeReserved, freeShared);
         }
 
         public void OnTaken(int queue, bool fromReserved) => Calls.Add($"taken:{queue}:{fromReserved}");

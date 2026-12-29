@@ -13,15 +13,38 @@ namespace PgBolt.Generators
 
         public int Count => _items?.Length ?? 0;
 
+        public T this[int index] => (_items ?? Array.Empty<T>())[index];
+
+        public int BinarySearch(T value, IComparer<T> comparer)
+        {
+            if (_items is null || _items.Length == 0)
+            {
+                return -1;
+            }
+            return Array.BinarySearch(_items, value, comparer);
+        }
+
         public bool Equals(EquatableArray<T> other)
         {
-            var a = _items ?? Array.Empty<T>();
-            var b = other._items ?? Array.Empty<T>();
-            if (a.Length != b.Length)
+            if (ReferenceEquals(_items, other._items))
+            {
+                return true;
+            }
+            var a = _items;
+            var b = other._items;
+            var lengthA = a?.Length ?? 0;
+            var lengthB = b?.Length ?? 0;
+            if (lengthA != lengthB)
+            {
                 return false;
-            for (var i = 0; i < a.Length; i++)
-                if (!a[i].Equals(b[i]))
+            }
+            for (var i = 0; i < lengthA; i++)
+            {
+                if (!a![i].Equals(b![i]))
+                {
                     return false;
+                }
+            }
             return true;
         }
 
@@ -29,17 +52,52 @@ namespace PgBolt.Generators
 
         public override int GetHashCode()
         {
+            if (_items is null || _items.Length == 0)
+            {
+                return 0;
+            }
             unchecked
             {
                 var hash = 17;
-                foreach (var item in _items ?? Array.Empty<T>())
-                    hash = hash * 31 + item.GetHashCode();
+                var items = _items;
+                for (var i = 0; i < items.Length; i++)
+                {
+                    hash = hash * 31 + (items[i]?.GetHashCode() ?? 0);
+                }
                 return hash;
             }
         }
 
-        public IEnumerator<T> GetEnumerator() => ((IEnumerable<T>)(_items ?? Array.Empty<T>())).GetEnumerator();
+        public Enumerator GetEnumerator() => new(_items);
 
-        IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+        IEnumerator<T> IEnumerable<T>.GetEnumerator() =>
+            ((IEnumerable<T>)(_items ?? Array.Empty<T>())).GetEnumerator();
+
+        IEnumerator IEnumerable.GetEnumerator() => ((IEnumerable<T>)this).GetEnumerator();
+
+        internal struct Enumerator
+        {
+            private readonly T[] _items;
+            private int _index;
+
+            internal Enumerator(T[]? items)
+            {
+                _items = items ?? Array.Empty<T>();
+                _index = -1;
+            }
+
+            public T Current => _items[_index];
+
+            public bool MoveNext()
+            {
+                var next = _index + 1;
+                if (next < _items.Length)
+                {
+                    _index = next;
+                    return true;
+                }
+                return false;
+            }
+        }
     }
 }

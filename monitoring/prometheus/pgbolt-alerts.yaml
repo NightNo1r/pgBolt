@@ -1,0 +1,138 @@
+groups:
+  - name: pgbolt.alerts
+    rules:
+      - alert: PgBoltTodayPartitionMissing
+        expr: max(pgbolt_partitions_today_missing) > 0
+        for: 1m
+        labels:
+          severity: critical
+          component: pgbolt
+        annotations:
+          summary: "Today's PgBolt UTC partition is missing"
+          description: "At least one PgBolt server reports missing partitions for today (UTC). New enqueues will fail until partitions exist."
+          runbook_url: "https://github.com/NightNo1r/pgBolt/blob/main/docs/runbooks.md#pgbolttodaypartitionmissing"
+
+      - alert: PgBoltLowPartitionHorizon
+        expr: min(pgbolt_partitions_horizon_days) < 2
+        for: 15m
+        labels:
+          severity: warning
+          component: pgbolt
+        annotations:
+          summary: "PgBolt partition horizon is below 2 days"
+          description: "Prepared future partition horizon is {{ $value }} day(s). Verify the maintenance loop can acquire partition locks."
+          runbook_url: "https://github.com/NightNo1r/pgBolt/blob/main/docs/runbooks.md#pgboltlowpartitionhorizon"
+
+      - alert: PgBoltHeartbeatLossSpike
+        expr: sum(pgbolt_lease_heartbeat_lost) > 0 or sum(rate(pgbolt_job_outcome_dropped_total{pgbolt_drop_reason="lease_lost"}[5m])) > 0
+        for: 2m
+        labels:
+          severity: critical
+          component: pgbolt
+        annotations:
+          summary: "PgBolt worker heartbeat lost or leases dropped"
+          description: "Workers are failing lease renewal or dropping outcomes due to lease loss. Duplicate execution risk is elevated."
+          runbook_url: "https://github.com/NightNo1r/pgBolt/blob/main/docs/runbooks.md#pgboltheartbeatlossspike"
+
+      - alert: PgBoltCompletionSinkBacklog
+        expr: sum(pgbolt_completion_sink_pending) > 500
+        for: 5m
+        labels:
+          severity: warning
+          component: pgbolt
+        annotations:
+          summary: "PgBolt completion sink backlog is elevated"
+          description: "{{ $value }} completed job outcomes are buffered awaiting delivery to PostgreSQL."
+          runbook_url: "https://github.com/NightNo1r/pgBolt/blob/main/docs/runbooks.md#pgboltcompletionsinkbacklog"
+
+      - alert: PgBoltResolverLagHigh
+        expr: max(pgbolt_resolver_lag_seconds) > 60
+        for: 5m
+        labels:
+          severity: warning
+          component: pgbolt
+        annotations:
+          summary: "PgBolt workflow resolver lag is high"
+          description: "The oldest unprocessed workflow completion signal is {{ $value }}s old; continuations and batch transitions are delayed."
+          runbook_url: "https://github.com/NightNo1r/pgBolt/blob/main/docs/runbooks.md#pgboltresolverlaghigh"
+
+      - alert: PgBoltQueueOldestReadyAgeHigh
+        expr: max by (pgbolt_queue) (pgbolt_cluster_queue_oldest_ready_age_seconds) > 300
+        for: 5m
+        labels:
+          severity: warning
+          component: pgbolt
+        annotations:
+          summary: "PgBolt queue {{ $labels.pgbolt_queue }} has stale ready jobs"
+          description: "The oldest ready job in queue {{ $labels.pgbolt_queue }} has waited {{ $value }}s without a lease."
+          runbook_url: "https://github.com/NightNo1r/pgBolt/blob/main/docs/runbooks.md#pgboltqueueoldestreadyagehigh"
+
+      - alert: PgBoltJobFailureRateHigh
+        expr: |
+          sum by (pgbolt_queue) (rate(pgbolt_job_duration_seconds_count{pgbolt_job_outcome="failed"}[10m]))
+          /
+          clamp_min(sum by (pgbolt_queue) (rate(pgbolt_job_duration_seconds_count[10m])), 0.001)
+          > 0.05
+          and
+          sum by (pgbolt_queue) (rate(pgbolt_job_duration_seconds_count[10m])) > 0.1
+        for: 10m
+        labels:
+          severity: warning
+          component: pgbolt
+        annotations:
+          summary: "High terminal failure rate on queue {{ $labels.pgbolt_queue }}"
+          description: "Over 5% of finished jobs on queue {{ $labels.pgbolt_queue }} ended in failed state over the last 10m."
+          runbook_url: "https://github.com/NightNo1r/pgBolt/blob/main/docs/runbooks.md#pgboltjobfailureratehigh"
+
+      - alert: PgBoltStorageErrorRateHigh
+        expr: sum by (pgbolt_storage_operation) (rate(pgbolt_storage_errors_total[5m])) > 0.5
+        for: 5m
+        labels:
+          severity: critical
+          component: pgbolt
+        annotations:
+          summary: "Elevated PgBolt storage errors on {{ $labels.pgbolt_storage_operation }}"
+          description: "PgBolt is encountering {{ $value }}/s storage errors in operation {{ $labels.pgbolt_storage_operation }}."
+          runbook_url: "https://github.com/NightNo1r/pgBolt/blob/main/docs/runbooks.md#pgboltstorageerrorratehigh"
+
+      - alert: PgBoltIgnoredCancellations
+        expr: sum by (pgbolt_server_name) (pgbolt_job_ignored_cancellations) > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: pgbolt
+        annotations:
+          summary: "PgBolt server {{ $labels.pgbolt_server_name }} has jobs ignoring cancellation"
+          description: "{{ $value }} running job(s) have ignored cancellation tokens and continue holding worker slots."
+          runbook_url: "https://github.com/NightNo1r/pgBolt/blob/main/docs/runbooks.md#pgboltignoredcancellations"
+
+      - alert: PgBoltQueueTableBloat
+        expr: |
+          max(pgbolt_cluster_table_dead_tuples{pgbolt_table="queue"}) > 1000000
+          or
+          delta(max(pgbolt_cluster_table_size_bytes{pgbolt_table="queue"})[1h:]) > 524288000
+        for: 10m
+        labels:
+          severity: warning
+          component: pgbolt
+        annotations:
+          summary: "PgBolt queue table bloat detected"
+          description: "The pgbolt.queue table shows excessive dead tuples or grew by more than 500 MB in the last hour. Check autovacuum and long-running transactions holding xmin."
+          runbook_url: "https://github.com/NightNo1r/pgBolt/blob/main/docs/runbooks.md#pgboltqueuetablebloat"
+
+      - alert: PgBoltConnectionPoolExhausted
+        expr: |
+          sum by (service_instance_id, pool_name) (db_client_connections_usage{state="used"})
+          /
+          clamp_min(sum by (service_instance_id, pool_name) (db_client_connections_usage), 1)
+          > 0.9
+          and
+          sum by (service_instance_id, pool_name) (db_client_connections_usage{state="used"}) >= 5
+        for: 3m
+        labels:
+          severity: critical
+          component: pgbolt
+        annotations:
+          summary: "Npgsql connection pool saturation on {{ $labels.service_instance_id }}"
+          description: "Over 90% of pooled connections are actively used on pool {{ $labels.pool_name }}. Dequeue, heartbeat, and enqueue calls may time out."
+          runbook_url: "https://github.com/NightNo1r/pgBolt/blob/main/docs/runbooks.md#pgboltconnectionpoolexhausted"

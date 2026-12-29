@@ -98,10 +98,13 @@ public abstract class PartitionCatalogTests(PostgresFixture pg, ConnectionMode m
 
         Assert.Equal(today, listing.Today);
         var t = today.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+        var y = today.AddDays(-1).ToString("yyyyMMdd", CultureInfo.InvariantCulture);
         Assert.Equal(
             new[]
             {
+                new NameKind($"job_events_{y}", CatalogKind.EventsPartition),
                 new NameKind($"job_events_{t}", CatalogKind.EventsPartition), new NameKind($"job_events_{d}", CatalogKind.EventsPartition),
+                new NameKind($"jobs_{y}", CatalogKind.JobsPartition),
                 new NameKind($"jobs_{t}", CatalogKind.JobsPartition), new NameKind($"jobs_{d}", CatalogKind.DetachedJobs),
                 new NameKind($"jobs_{d}_r777", CatalogKind.CompactionRemnant),
             },

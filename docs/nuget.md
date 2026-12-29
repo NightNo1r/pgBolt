@@ -1,15 +1,31 @@
 # PgBolt
 
-PgBolt runs .NET background jobs on PostgreSQL. Use it to enqueue work in the same database transaction as application data, schedule recurring jobs, and run job chains or batches.
+PgBolt runs .NET 10 background jobs on PostgreSQL. Enqueue work in the same database transaction as application data, schedule recurring cron jobs, and run job continuations or nested batches.
 
-| Package | Use |
-| --- | --- |
-| PgBolt.Abstractions | Typed contracts, source generator and analyzers |
-| PgBolt.Postgres | Job client, storage and migrations |
-| PgBolt.Server | Hosted workers and queue scheduling |
-| PgBolt.Dashboard | ASP.NET Core dashboard |
-| PgBolt.OpenTelemetry | OpenTelemetry integration |
+| Package | AOT-compatible | Purpose |
+| --- | --- | --- |
+| `PgBolt.Abstractions` | Yes | Typed contracts, client API, source generator, and Roslyn analyzers |
+| `PgBolt.Postgres` | Yes | PostgreSQL client, storage, workflows, scheduler, and schema migrations |
+| `PgBolt.Server` | Yes | Hosted workers, queue scheduling, lease renewal, and maintenance loops |
+| `PgBolt.Dashboard` | No | Embeddable ASP.NET Core dashboard (Razor components + htmx) |
+| `PgBolt.OpenTelemetry` | Yes | OpenTelemetry trace source, meter, histogram views, and cardinality options |
+| `PgBolt.Testing.Fakes` | Yes | In-memory fakes and synchronous test harness for unit testing without PostgreSQL |
 
-Applications target .NET 10. Workers deliver jobs at least once, so handlers should tolerate retries. The first release supports new database schemas.
+The `PgBolt.Cli` .NET tool (`pgbolt` command) supports offline schema migration inspection and execution alongside `PgBoltMigrations.GetScript(schema)`.
 
-[Integration guide and working example](https://github.com/NightNo1r/pgBolt#quickstart) · [Russian guide](https://github.com/NightNo1r/pgBolt/blob/main/README.ru.md#quickstart) · [Operational limits](https://github.com/NightNo1r/pgBolt#operations)
+## Quick start
+
+```sh
+dotnet add package PgBolt.Abstractions
+dotnet add package PgBolt.Server
+```
+
+Use the same version across all PgBolt packages. Workers deliver jobs at least once, so handlers should be idempotent.
+
+## Documentation
+
+- [Integration guide and working example](https://github.com/NightNo1r/pgBolt#quickstart) ([Russian](https://github.com/NightNo1r/pgBolt/blob/main/README.ru.md#quickstart))
+- [Production guide](https://github.com/NightNo1r/pgBolt/blob/main/docs/production-guide.md)
+- [Observability guide](https://github.com/NightNo1r/pgBolt/blob/main/docs/observability.md)
+- [SRE runbooks](https://github.com/NightNo1r/pgBolt/blob/main/docs/runbooks.md)
+- [Changelog](https://github.com/NightNo1r/pgBolt/blob/main/CHANGELOG.md)

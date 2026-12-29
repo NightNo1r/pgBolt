@@ -458,6 +458,7 @@ public sealed class CompletionSinkTests : IDisposable
         sink.Complete(b, new JobOutcome.Ack());
 
         await Eventually.True(() => _table.Count == 0, "batch is acked");
+        await sink.StopAsync(Ct);
         Assert.Equal(new[] { a.Lease, b.Lease }, (LeaseRef[])Assert.Single(_store.CallsOf("Ack")).Detail!);
         Assert.Contains(_logs.At(LogLevel.Warning), e => e.Message.Contains("affected 1 of 2"));
     }
@@ -618,8 +619,8 @@ public sealed class CompletionSinkTests : IDisposable
         await Eventually.True(() => _store.CallsOf("Ack").Any(), "ack batch is sent");
         Assert.Empty(freed);                                   // statement ещё не вернулся
         ackGate.SetResult([.. acks.Select(e => e.Job.Id)]);
-        await Eventually.True(() => freed.Count == 3, "each record of the batch frees its lease");
-        Assert.Equal(["a", "a", "b"], freed.Order(StringComparer.Ordinal));
+        await Eventually.True(() => freed.Count == 2, "each distinct queue in the batch frees its lease once");
+        Assert.Equal(["a", "b"], freed.Order(StringComparer.Ordinal));
 
         sink.Complete(Running("retry"), new JobOutcome.Retry(TimeSpan.FromSeconds(1), JobEventKind.Retry, "m", "x"));
         sink.Complete(Running("fail"), new JobOutcome.Fail(JobEventKind.Failed, "m", "x"));
@@ -628,7 +629,7 @@ public sealed class CompletionSinkTests : IDisposable
         sink.Complete(lost, new JobOutcome.Fail(JobEventKind.Failed, "m", "x"));
         await sink.StopAsync(Ct);
 
-        Assert.Equal(["a", "a", "b", "cancel", "fail", "lost", "release", "retry"], freed.Order(StringComparer.Ordinal));
+        Assert.Equal(["a", "b", "cancel", "fail", "lost", "release", "retry"], freed.Order(StringComparer.Ordinal));
     }
 
     [Fact]
@@ -682,9 +683,9 @@ public sealed class CompletionSinkTests : IDisposable
 
         await Eventually.True(() => _table.Count == 0, "both records leave the table");
         await sink.StopAsync(Ct);
-        Assert.Equal(2, calls);
-        Assert.Single(_store.CallsOf("Ack"));                 // сбой колбэка — не сбой отправки
-        Assert.Equal(2, _logs.At(LogLevel.Error).Count(e => e.Exception is InvalidOperationException));
+        Assert.Equal(1, calls);
+        Assert.Single(_store.CallsOf("Ack"));                 // callback failure is not a send failure
+        Assert.Equal(1, _logs.At(LogLevel.Error).Count(e => e.Exception is InvalidOperationException));
     }
 
     // ---- метрики потерянных исходов и ошибок хранилища ------------------------------------
@@ -924,7 +925,7 @@ public sealed class CompletionSinkTests : IDisposable
 
         Assert.Equal(0, Errors(StorageOperations.Ack));
         Assert.Single(_store.CallsOf("Ack"));
-        Assert.Equal(2, freed.Count);
+        Assert.Single(freed);
         Assert.Equal(1, Dropped(DropReasons.LeaseLost));
     }
 
@@ -982,5 +983,27 @@ public sealed class CompletionSinkTests : IDisposable
         Assert.Contains(_logs.Entries, e => e.EventId.Name == "OutcomeSendBudgetExceeded");
         Assert.DoesNotContain(_logs.Entries, e => e.EventId.Name == "OutcomeNotSentStopCancelled");
         hung.SetResult(FailOutcome.Failed);
+    }
+
+    [Fact]
+    public async Task Full_ack_counts_single_and_mixed_queues()
+    {
+        _options.AckBatchSize = 2;
+        var sink = Sink();
+
+        // Single-queue full ack fast path
+        sink.Complete(Running("a"), new JobOutcome.Ack());
+        sink.Complete(Running("a"), new JobOutcome.Ack());
+        await Eventually.True(() => _table.Count == 0, "single-queue batch acked");
+
+        // Mixed-queue full ack path
+        sink.Complete(Running("a"), new JobOutcome.Ack());
+        sink.Complete(Running("b"), new JobOutcome.Ack());
+        await sink.StopAsync(Ct);
+
+        var rows = _stats.Take();
+        Assert.Equal(
+            [new OutcomeStatsRow(Bucket(), _serverId, "a", 3, 0, 0), new OutcomeStatsRow(Bucket(), _serverId, "b", 1, 0, 0)],
+            rows);
     }
 }

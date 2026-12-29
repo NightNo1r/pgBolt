@@ -1,40 +1,40 @@
-@* Форма «Поставить» (§8). #enqueue-result оборачивает форму: ответ POST заменяет его содержимое (итог + форма заново), поэтому
-   форма всегда одна; #enqueue-body — поля args или textarea JSON (кнопка «JSON» заменяет только его). *@
 @using Microsoft.AspNetCore.Http
 @using PgBolt.Dashboard.Forms
 @switch (Part)
 {
-    case "result":
+    case EnqueuePart.Result:
         @Result
         break;
-    case "body":
+    case EnqueuePart.Body:
         @Body
         break;
     default:
-        <h1>Enqueue @Type.Name</h1>
+        <h1>@DashboardText.TitleEnqueue(Lang, Type.Name)</h1>
         <nav class="pgbolt-tabs">
             @if (Fields is null)
             {
-                <span class="muted" title="The argument schema uses features outside the supported subset">Form</span>
+                <span class="muted" title="@DashboardText.SchemaUnsupportedTitle(Lang)">@DashboardText.FormTab(Lang)</span>
             }
             else
             {
-                <a href="types/enqueue?name=@N" aria-current="@(Json is null ? "page" : null)">Form</a>
+                <a href="types/enqueue?name=@EscapedName" aria-current="@(Json is null ? "page" : null)">@DashboardText.FormTab(Lang)</a>
             }
-            <a href="types/enqueue?name=@N&mode=json" aria-current="@(Json is null ? null : "page")">JSON</a>
+            <a href="types/enqueue?name=@EscapedName&mode=json" aria-current="@(Json is null ? null : "page")">JSON</a>
         </nav>
-        @if (Context.CanAct)
+        @if (Context.CanEnqueue)
         {
             <div id="enqueue-result">@Result</div>
         }
         else
         {
-            <p class="muted">Actions are unavailable in read-only mode or without ActionsPolicy permission</p>
+            <p class="muted">@DashboardText.EnqueueDisabled(Lang)</p>
         }
         break;
 }
 
 @code {
+    private string? _escapedName;
+
     [Parameter] public JobTypeRow Type { get; set; } = null!;
 
     /// <summary>Null when the schema falls outside the supported subset and requires JSON input.</summary>
@@ -51,12 +51,14 @@
     [Parameter] public string? Message { get; set; }
     [Parameter] public Guid? JobId { get; set; }
 
-    /// <summary>"page" renders the full page, "result" the contents of #enqueue-result, and "body" the contents of #enqueue-body.</summary>
-    [Parameter] public string Part { get; set; } = "page";
+    /// <summary>Rendered section: full page, #enqueue-result contents, or #enqueue-body contents.</summary>
+    [Parameter] public EnqueuePart Part { get; set; } = EnqueuePart.Page;
 
     [Parameter] public DashboardContext Context { get; set; } = null!;
 
-    private string N => Uri.EscapeDataString(Type.Name);
+    private string EscapedName => _escapedName ??= Uri.EscapeDataString(Type.Name);
+
+    private DashboardLanguage Lang => Context.Language;
 
     private string Value(string key, string fallback = "") => Values is null ? fallback : Values[key].ToString();
 
@@ -64,9 +66,12 @@
 
     /// <summary>Renders errors for a form field. Options and argument fields (SchemaFields) share this markup.</summary>
     internal static RenderFragment FieldErrors(IReadOnlyList<FieldError> errors, string key) => @<text>
-        @foreach (var e in errors.Where(e => e.Path == key))
+        @foreach (var e in errors)
         {
-            <span class="pgbolt-field-error">@e.Message</span>
+            if (e.Path == key)
+            {
+                <span class="pgbolt-field-error">@e.Message</span>
+            }
         }
     </text>;
 
@@ -75,23 +80,26 @@
         {
             <EnqueueResultView Message="@Message" JobId="JobId" />
         }
-        <form hx-post="actions/types/enqueue?name=@N" hx-target="#enqueue-result" hx-swap="innerHTML">
+        <form hx-post="actions/types/enqueue?name=@EscapedName" hx-target="#enqueue-result" hx-swap="innerHTML">
             <div id="enqueue-body">@Body</div>
             <fieldset>
-                <legend>Options</legend>
-                <label><span>Queue</span> <input type="text" name="queue" value="@Value("queue", Type.DefaultQueue)"> @FieldErrors("queue")</label>
-                <label><span>Priority</span> <input type="number" step="1" name="priority" value="@Value("priority")" placeholder="@Type.DefaultPriority"> @FieldErrors("priority")</label>
-                <label><span>Delay (seconds)</span> <input type="number" step="1" min="0" name="delay" value="@Value("delay")"> @FieldErrors("delay")</label>
-                <label><span>Run at</span> <input type="text" name="runAt" value="@Value("runAt")" placeholder="2026-10-05T12:00:00Z"> @FieldErrors("runAt")</label>
+                <legend>@DashboardText.OptionsLegend(Lang)</legend>
+                <label><span>@DashboardText.Queue(Lang)</span> <input type="text" name="queue" value="@Value("queue", Type.DefaultQueue)"> @FieldErrors("queue")</label>
+                <label><span>@DashboardText.PriorityHeader(Lang)</span> <input type="number" step="1" name="priority" value="@Value("priority")" placeholder="@Type.DefaultPriority"> @FieldErrors("priority")</label>
+                <label><span>@DashboardText.DelayLabel(Lang)</span> <input type="number" step="1" min="0" name="delay" value="@Value("delay")"> @FieldErrors("delay")</label>
+                <label><span>@DashboardText.RunAtLabel(Lang)</span> <input type="text" name="runAt" value="@Value("runAt")" placeholder="2026-10-05T12:00:00Z"> @FieldErrors("runAt")</label>
                 <label><span>unique_key</span> <input type="text" name="uniqueKey" value="@Value("uniqueKey")"> @FieldErrors("uniqueKey")</label>
-                <label><span>Max attempts</span> <input type="number" step="1" min="1" name="maxAttempts" value="@Value("maxAttempts")" placeholder="@Type.DefaultMaxAttempts"> @FieldErrors("maxAttempts")</label>
+                <label><span>@DashboardText.UniqueConflictLabel(Lang)</span> <select name="uniqueConflict"><option value="Skip" selected="@(Value("uniqueConflict", "Skip") == "Skip")">Skip</option><option value="Replace" selected="@(Value("uniqueConflict") == "Replace")">Replace</option></select> @FieldErrors("uniqueConflict")</label>
+                <label><span>@DashboardText.UniqueCooldownLabel(Lang)</span> <input type="number" step="1" min="0" name="uniqueCooldown" value="@Value("uniqueCooldown")"> @FieldErrors("uniqueCooldown")</label>
+                <label><span>@DashboardText.HeadersOptionLabel(Lang)</span> <textarea name="headers" rows="3" placeholder="{&quot;correlationId&quot;:&quot;...&quot;}">@Value("headers")</textarea> @FieldErrors("headers")</label>
+                <label><span>@DashboardText.MaxAttemptsLabel(Lang)</span> <input type="number" step="1" min="1" name="maxAttempts" value="@Value("maxAttempts")" placeholder="@Type.DefaultMaxAttempts"> @FieldErrors("maxAttempts")</label>
                 @FieldErrors("options")
             </fieldset>
             <p>
-                <button>Enqueue</button>
+                <button>@DashboardText.EnqueueAction(Lang)</button>
                 @if (Json is null)
                 {
-                    <button type="button" hx-post="actions/types/json?name=@N" hx-include="closest form" hx-target="#enqueue-body" hx-swap="innerHTML">JSON</button>
+                    <button type="button" hx-post="actions/types/json?name=@EscapedName" hx-include="closest form" hx-target="#enqueue-body" hx-swap="innerHTML">JSON</button>
                 }
             </p>
         </form>

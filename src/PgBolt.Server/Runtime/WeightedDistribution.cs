@@ -54,8 +54,9 @@ internal sealed class WeightedDistribution : ISharedPoolDistribution
     /// could create a one-round lag and a burst of up to its weight in slots. Without F (all queues underfilled), there
     /// is no current time and pass stays unchanged.
     /// </summary>
-    public void BeginPlan(int queueCount, Func<int, bool> candidate)
+    public void BeginPlan(ReadOnlySpan<bool> candidate)
     {
+        var queueCount = candidate.Length;
         var v = double.PositiveInfinity;
         for (var q = 0; q < queueCount; q++)
         {
@@ -63,7 +64,9 @@ internal sealed class WeightedDistribution : ISharedPoolDistribution
             {
                 _short[q] = _took[q] < _n[q];
                 if (!_short[q] && !_capped[q])
+                {
                     v = Math.Min(v, Pass[q]);
+                }
             }
         }
 
@@ -74,7 +77,7 @@ internal sealed class WeightedDistribution : ISharedPoolDistribution
                 var inF = _share[q] >= 1 && !_short[q] && !_capped[q];
                 if (!inF)
                 {
-                    var floor = _took[q] < _n[q] || _capped[q] || !_wasCandidate[q] || !candidate(q) ? v : v - 1;
+                    var floor = _took[q] < _n[q] || _capped[q] || !_wasCandidate[q] || !candidate[q] ? v : v - 1;
                     Pass[q] = Math.Max(Pass[q], floor);
                 }
                 Pass[q] = Math.Min(Pass[q], v + 2) - v;
@@ -82,7 +85,9 @@ internal sealed class WeightedDistribution : ISharedPoolDistribution
         }
 
         for (var q = 0; q < queueCount; q++)
-            _wasCandidate[q] = candidate(q);
+        {
+            _wasCandidate[q] = candidate[q];
+        }
         Array.Clear(_n);
         Array.Clear(_share);
         Array.Clear(_took);
@@ -95,55 +100,88 @@ internal sealed class WeightedDistribution : ISharedPoolDistribution
     /// leftover slots can reach backlogged queues. Breaks further ties by lowest pass, then declaration order. With no
     /// winners, returns the first queue with free Reserved slots.
     /// </summary>
-    public (int Queue, int N)? Next(int queueCount, Func<int, bool> candidate, Func<int, int> available,
-                                    Func<int, int> freeReserved, int freeShared)
+    public (int Queue, int N)? Next(ReadOnlySpan<bool> candidate, ReadOnlySpan<int> available,
+                                    ReadOnlySpan<int> freeReserved, int freeShared)
     {
+        var queueCount = candidate.Length;
         var any = false;
+        var eligibleShared = 0;
+        var singleSharedQueue = -1;
         for (var q = 0; q < queueCount; q++)
         {
             _copy[q] = Pass[q];
             _drawn[q] = 0;
-            any |= candidate(q) && available(q) >= 1;
-            // Предел общих слотов очереди для розыгрыша — один раз, а не на каждый слот; -1 — не кандидатка.
-            _sharedCap[q] = candidate(q) ? available(q) - freeReserved(q) : -1;
+            if (!candidate[q])
+            {
+                _sharedCap[q] = -1;
+                continue;
+            }
+            var avail = available[q];
+            if (avail >= 1)
+            {
+                any = true;
+            }
+            // Compute each queue's shared-slot cap once rather than on every slot draw; -1 means ineligible.
+            var cap = avail - freeReserved[q];
+            _sharedCap[q] = cap;
+            if (cap > 0)
+            {
+                eligibleShared++;
+                singleSharedQueue = q;
+            }
         }
         if (!any)
-            return null;
-
-        for (var slot = 0; slot < freeShared; slot++)
         {
-            var winner = -1;
-            for (var q = 0; q < queueCount; q++)
+            return null;
+        }
+
+        if (freeShared > 0 && eligibleShared == 1)
+        {
+            _drawn[singleSharedQueue] = Math.Min(_sharedCap[singleSharedQueue], freeShared);
+        }
+        else if (freeShared > 0 && eligibleShared > 1)
+        {
+            for (var slot = 0; slot < freeShared; slot++)
             {
-                if (_drawn[q] < _sharedCap[q] && (winner < 0 || _copy[q] < _copy[winner]))
-                    winner = q;
+                var winner = -1;
+                for (var q = 0; q < queueCount; q++)
+                {
+                    if (_drawn[q] < _sharedCap[q] && (winner < 0 || _copy[q] < _copy[winner]))
+                    {
+                        winner = q;
+                    }
+                }
+                if (winner < 0)
+                {
+                    break;
+                }
+                _copy[winner] += _stride[winner];
+                _drawn[winner]++;
             }
-            if (winner < 0)
-                break;
-            _copy[winner] += _stride[winner];
-            _drawn[winner]++;
         }
 
         var p = -1;
         for (var q = 0; q < queueCount; q++)
         {
             if (_drawn[q] >= 1 && (p < 0 || (_short[q] && !_short[p]) || (_short[q] == _short[p] && Pass[q] < Pass[p])))
+            {
                 p = q;
+            }
         }
         if (p >= 0)
         {
-            var sharedCap = available(p) - freeReserved(p);
+            var sharedCap = _sharedCap[p];
             _share[p] = _drawn[p];
-            _n[p] = freeReserved(p) + _drawn[p];
+            _n[p] = freeReserved[p] + _drawn[p];
             _capped[p] = _drawn[p] == sharedCap && sharedCap < freeShared;
             return (p, _n[p]);
         }
 
         for (var q = 0; q < queueCount; q++)
         {
-            if (candidate(q) && available(q) >= 1 && freeReserved(q) >= 1)
+            if (candidate[q] && available[q] >= 1 && freeReserved[q] >= 1)
             {
-                _n[q] = freeReserved(q);
+                _n[q] = freeReserved[q];
                 return (q, _n[q]);
             }
         }

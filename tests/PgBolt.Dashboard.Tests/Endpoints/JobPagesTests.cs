@@ -419,6 +419,30 @@ public sealed partial class JobPagesTests(PostgresFixture pg)
         Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
     }
 
+    [Fact]
+    public async Task Continuation_fragments_render_OnFailed_and_OnCancelled_conditions()
+    {
+        await using var db = await TestDb.CreateAsync(pg, ConnectionMode.Direct);
+        await using var host = await DashboardHost.StartAsync(db);
+        await PublishAsync(host);
+        var wf = Client(host).Workflow();
+        var parent = wf.Enqueue("dash.job", EmptyArgs);
+        parent.ContinueWith("dash.job", EmptyArgs, ContinuationCondition.OnFailed);
+        parent.ContinueWith("dash.job", EmptyArgs, ContinuationCondition.OnCancelled);
+        var batch = wf.StartBatch(b => b.Enqueue("dash.job", EmptyArgs));
+        batch.ContinueWith("dash.job", EmptyArgs, ContinuationCondition.OnFailed);
+        batch.ContinueWith("dash.job", EmptyArgs, ContinuationCondition.OnCancelled);
+        await wf.SubmitAsync(Ct);
+
+        var jobConts = await BodyAsync(host.GetAsync($"/pgbolt/jobs/{parent.Id.Value}/continuations", htmx: true));
+        var batchConts = await BodyAsync(host.GetAsync($"/pgbolt/batches/{batch.Id.Value}/continuations", htmx: true));
+
+        Assert.Contains("OnFailed", jobConts, StringComparison.Ordinal);
+        Assert.Contains("OnCancelled", jobConts, StringComparison.Ordinal);
+        Assert.Contains("OnFailed", batchConts, StringComparison.Ordinal);
+        Assert.Contains("OnCancelled", batchConts, StringComparison.Ordinal);
+    }
+
     private static async Task<string> BodyAsync(Task<HttpResponseMessage> request)
     {
         using var response = await request;

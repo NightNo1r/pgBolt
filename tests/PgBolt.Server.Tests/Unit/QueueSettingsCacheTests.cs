@@ -209,4 +209,21 @@ public sealed class QueueSettingsCacheTests : IDisposable
 
         Assert.Empty(_errors.GetMeasurementSnapshot());
     }
+
+    [Fact]
+    public async Task Unchanged_rows_keep_the_same_snapshot_instance()
+    {
+        Returns(new("a", 2, null), new("b", null, 5));
+        await _cache.LoadAsync(Ct);
+        var first = _cache.Current;
+
+        Returns(new("b", null, 5), new("a", 2, null));
+        await _cache.LoadAsync(Ct);
+        Assert.Same(first, _cache.Current);
+
+        Returns(new("a", 3, null), new("b", null, 5));
+        await _cache.LoadAsync(Ct);
+        Assert.NotSame(first, _cache.Current);
+        Assert.Equal(3, _cache.Current.Limits["a"]);
+    }
 }

@@ -23,6 +23,17 @@ internal static class MaintenanceResults
     public const string Error = "error";
     /// <summary>The task returned an error without throwing, for example lock_timeout during partition maintenance.</summary>
     public const string Deferred = "deferred";
+    /// <summary>Today's UTC partitions are missing.</summary>
+    public const string TodayMissing = "today_missing";
+}
+
+/// <summary>Values of the <c>pgbolt.recurring.event.kind</c> tag.</summary>
+internal static class RecurringEventKinds
+{
+    public const string Misfire = "misfire";
+    public const string Error = "error";
+    public const string OverlapSkipped = "overlap_skipped";
+    public const string Exhausted = "exhausted";
 }
 
 /// <summary>Values of the <c>pgbolt.storage.operation</c> tag. Maintenance loop iteration exceptions use the loop name.</summary>
@@ -40,8 +51,9 @@ internal static class StorageOperations
 
 /// <summary>
 /// Server metrics. Guarded synchronous recording logs event 8001 on listener failure and allows the caller to continue.
-/// Observable instruments are created once. Their callbacks enumerate registered virtual servers and read only in-memory
-/// state. Only pods with at least one registered server publish cluster gauges.
+/// Observable instruments are created once. Their callbacks enumerate registered virtual servers via a lock-free
+/// copy-on-write snapshot and read only in-memory state. Only pods with at least one registered server publish cluster
+/// gauges.
 /// </summary>
 internal sealed class PgBoltMetrics
 {
@@ -49,7 +61,7 @@ internal sealed class PgBoltMetrics
     private readonly ClusterQueueStats _cluster;
     private readonly ClusterTableStats _tables;
     private readonly Lock _lock = new();
-    private readonly List<ServerSource> _servers = [];
+    private ServerSource[] _servers = [];
     private readonly Histogram<double> _jobDuration;
     private readonly Histogram<double> _jobWaitTime;
     private readonly Histogram<double> _maintenanceDuration;
@@ -57,7 +69,20 @@ internal sealed class PgBoltMetrics
     private readonly Counter<long> _storageErrors;
     private readonly Counter<long> _maintenanceRuns;
     private readonly Counter<long> _recurringFired;
+    private readonly Counter<long> _recurringEvents;
     private readonly Counter<long> _retentionDeferred;
+    private long _resolverLagBits = BitConverter.DoubleToInt64Bits(double.NaN);
+    private int _resolverLagUpdated;
+    private long _resolverLagUpdatedAt;
+    private int _todayPartitionsMissing;
+    private int _partitionsHorizonDays = -1;
+    private int _partitionsUpdated;
+    private long _partitionsUpdatedAt;
+    private int _attachedPartitions = -1;
+    private int _attachedEventPartitions = -1;
+    private int _pinnedPartitions = -1;
+    private int _retentionUpdated;
+    private long _retentionUpdatedAt;
 
     public PgBoltMetrics(PgBoltInstrumentation instrumentation, ClusterQueueStats cluster, ClusterTableStats tables)
     {
@@ -74,6 +99,7 @@ internal sealed class PgBoltMetrics
         _storageErrors = meter.CreateCounter<long>(I.StorageErrors, "{error}");
         _maintenanceRuns = meter.CreateCounter<long>(I.MaintenanceRuns, "{run}");
         _recurringFired = meter.CreateCounter<long>(I.RecurringFired, "{job}");
+        _recurringEvents = meter.CreateCounter<long>(I.RecurringEvents, "{event}");
         _retentionDeferred = meter.CreateCounter<long>(I.RetentionDeferred, "{partition}");
 
         meter.CreateObservableUpDownCounter(I.WorkerActive, () => Observe(WorkerActive), "{worker}");
@@ -83,10 +109,82 @@ internal sealed class PgBoltMetrics
         meter.CreateObservableGauge(I.ClusterQueueLimit, () => Observe(Limits), "{worker}");
         meter.CreateObservableGauge(I.ClusterTableDeadTuples, () => Observe(_ => TableMeasurements(r => r.DeadTuples)), "{tuple}");
         meter.CreateObservableGauge(I.ClusterTableSize, () => Observe(_ => TableMeasurements(r => r.SizeBytes)), "By");
+        meter.CreateObservableGauge(I.JobIgnoredCancellations, () => Observe(IgnoredCancellations), "{job}");
+        meter.CreateObservableGauge(I.LeaseHeartbeatLost, () => Observe(HeartbeatLostGauge), "1");
+        meter.CreateObservableGauge(I.CompletionSinkPending, () => Observe(CompletionSinkPendingGauge), "{job}");
+        meter.CreateObservableGauge(I.ResolverLag, ObserveResolverLag, "s");
+        meter.CreateObservableGauge(I.PartitionsTodayMissing, ObserveTodayPartitionsMissing, "1");
+        meter.CreateObservableGauge(I.PartitionsHorizonDays, ObservePartitionsHorizonDays, "d");
+        meter.CreateObservableGauge(I.RetentionAttachedPartitions, ObserveAttachedPartitions, "{partition}");
+        meter.CreateObservableGauge(I.RetentionAttachedEventPartitions, ObserveAttachedEventPartitions, "{partition}");
+        meter.CreateObservableGauge(I.RetentionPinnedPartitions, ObservePinnedPartitions, "{partition}");
     }
 
     /// <summary>Shared telemetry failure reporting for components that use both metrics and spans.</summary>
     public PgBoltInstrumentation Instrumentation => _instrumentation;
+
+    internal bool TodayPartitionsMissing =>
+        IsPartitionsFresh() && Volatile.Read(ref _todayPartitionsMissing) != 0;
+
+    internal int? PartitionsHorizonDays =>
+        IsPartitionsFresh() && Volatile.Read(ref _partitionsHorizonDays) is var d && d >= 0 ? d : null;
+
+    internal void SetResolverLag(double seconds)
+    {
+        Volatile.Write(ref _resolverLagBits, BitConverter.DoubleToInt64Bits(Math.Max(0, seconds)));
+        Volatile.Write(ref _resolverLagUpdatedAt, _cluster.Clock.Now);
+        Volatile.Write(ref _resolverLagUpdated, 1);
+    }
+
+    internal void SetPartitionsStatus(bool todayPresent, int horizonDays)
+    {
+        Volatile.Write(ref _partitionsUpdatedAt, _cluster.Clock.Now);
+        Volatile.Write(ref _partitionsHorizonDays, horizonDays);
+        Volatile.Write(ref _todayPartitionsMissing, todayPresent ? 0 : 1);
+        Volatile.Write(ref _partitionsUpdated, 1);
+    }
+
+    internal void ClearPartitionsStatusIfMissing(TimeSpan minAge)
+    {
+        if (Volatile.Read(ref _todayPartitionsMissing) != 0
+            && _cluster.Clock.Elapsed(Volatile.Read(ref _partitionsUpdatedAt)) >= minAge)
+        {
+            Volatile.Write(ref _todayPartitionsMissing, 0);
+            Volatile.Write(ref _partitionsHorizonDays, -1);
+            Volatile.Write(ref _partitionsUpdated, 0);
+        }
+    }
+
+    internal void SetRetentionPartitions(int attachedPartitions, int pinnedPartitions, int attachedEventPartitions = -1)
+    {
+        Volatile.Write(ref _attachedPartitions, attachedPartitions);
+        Volatile.Write(ref _pinnedPartitions, pinnedPartitions);
+        Volatile.Write(ref _attachedEventPartitions, attachedEventPartitions);
+        Volatile.Write(ref _retentionUpdatedAt, _cluster.Clock.Now);
+        Volatile.Write(ref _retentionUpdated, 1);
+    }
+
+    private bool IsResolverLagFresh()
+    {
+        if (Volatile.Read(ref _resolverLagUpdated) == 0)
+        {
+            return false;
+        }
+        var ttl = TimeSpan.FromTicks(Math.Max(
+            Math.Max(
+                4 * _cluster.Options.StatsSnapshotInterval.Ticks,
+                2 * _cluster.Options.ResolverInterval.Ticks),
+            2 * ProcessingMaintenance.ResolverLagCheckInterval.Ticks));
+        return _cluster.Clock.Elapsed(Volatile.Read(ref _resolverLagUpdatedAt)) <= ttl;
+    }
+
+    private bool IsPartitionsFresh() =>
+        Volatile.Read(ref _partitionsUpdated) != 0
+        && _cluster.Clock.Elapsed(Volatile.Read(ref _partitionsUpdatedAt)) <= _cluster.Options.PartitionsInterval * 2;
+
+    private bool IsRetentionFresh() =>
+        Volatile.Read(ref _retentionUpdated) != 0
+        && _cluster.Clock.Elapsed(Volatile.Read(ref _retentionUpdatedAt)) <= _cluster.Options.RetentionInterval * 2;
 
     /// <summary>Value of the <c>pgbolt.job.outcome</c> tag.</summary>
     public static string OutcomeName(JobOutcome outcome) => outcome switch
@@ -99,32 +197,89 @@ internal sealed class PgBoltMetrics
         _ => throw new ArgumentOutOfRangeException(nameof(outcome), outcome, null),
     };
 
-    public void JobDuration(string queue, string jobType, string outcome, TimeSpan duration) =>
+    public void RecurringEvent(string kind)
+    {
+        if (!_recurringEvents.Enabled)
+        {
+            return;
+        }
+        GuardedInstruments.Add(_recurringEvents, 1,
+            new TagList { { "pgbolt.recurring.event.kind", kind } }, _instrumentation);
+    }
+
+    public void JobDuration(string queue, string jobType, string outcome, TimeSpan duration)
+    {
+        if (!_jobDuration.Enabled)
+        {
+            return;
+        }
         GuardedInstruments.Record(_jobDuration, duration.TotalSeconds,
             new TagList { { Attr.Queue, queue }, { Attr.JobType, jobType }, { Attr.JobOutcome, outcome } }, _instrumentation);
+    }
 
-    public void JobWaitTime(string queue, string jobType, double seconds) =>
-        GuardedInstruments.Record(_jobWaitTime, seconds, new TagList { { Attr.Queue, queue }, { Attr.JobType, jobType } },
-            _instrumentation);
+    public void JobWaitTime(string queue, string jobType, double seconds)
+    {
+        if (!_jobWaitTime.Enabled)
+        {
+            return;
+        }
+        GuardedInstruments.Record(_jobWaitTime, seconds,
+            new TagList { { Attr.Queue, queue }, { Attr.JobType, jobType } }, _instrumentation);
+    }
 
-    public void OutcomeDropped(string queue, string reason, int count = 1) =>
-        GuardedInstruments.Add(_dropped, count, new TagList { { Attr.Queue, queue }, { Attr.DropReason, reason } }, _instrumentation);
+    public void OutcomeDropped(string queue, string reason, int count = 1)
+    {
+        if (!_dropped.Enabled)
+        {
+            return;
+        }
+        GuardedInstruments.Add(_dropped, count,
+            new TagList { { Attr.Queue, queue }, { Attr.DropReason, reason } }, _instrumentation);
+    }
 
     /// <param name="operation">A <see cref="StorageOperations"/> constant or maintenance loop name.</param>
-    public void StorageError(string operation) =>
-        GuardedInstruments.Add(_storageErrors, 1, new TagList { { Attr.StorageOperation, operation } }, _instrumentation);
+    public void StorageError(string operation)
+    {
+        if (!_storageErrors.Enabled)
+        {
+            return;
+        }
+        GuardedInstruments.Add(_storageErrors, 1,
+            new TagList { { Attr.StorageOperation, operation } }, _instrumentation);
+    }
 
     public void MaintenanceRun(string task, string result, TimeSpan duration)
     {
-        GuardedInstruments.Add(_maintenanceRuns, 1, new TagList { { Attr.MaintenanceTask, task }, { Attr.MaintenanceResult, result } }, _instrumentation);
-        GuardedInstruments.Record(_maintenanceDuration, duration.TotalSeconds, new TagList { { Attr.MaintenanceTask, task } },
-            _instrumentation);
+        if (_maintenanceRuns.Enabled)
+        {
+            GuardedInstruments.Add(_maintenanceRuns, 1,
+                new TagList { { Attr.MaintenanceTask, task }, { Attr.MaintenanceResult, result } }, _instrumentation);
+        }
+        if (_maintenanceDuration.Enabled)
+        {
+            GuardedInstruments.Record(_maintenanceDuration, duration.TotalSeconds,
+                new TagList { { Attr.MaintenanceTask, task } }, _instrumentation);
+        }
     }
 
-    public void RecurringFired(int count) => GuardedInstruments.Add(_recurringFired, count, default, _instrumentation);
+    public void RecurringFired(int count)
+    {
+        if (!_recurringFired.Enabled)
+        {
+            return;
+        }
+        GuardedInstruments.Add(_recurringFired, count, default, _instrumentation);
+    }
 
-    public void RetentionDeferred(string reason, int count) =>
-        GuardedInstruments.Add(_retentionDeferred, count, new TagList { { Attr.RetentionReason, reason } }, _instrumentation);
+    public void RetentionDeferred(string reason, int count)
+    {
+        if (!_retentionDeferred.Enabled)
+        {
+            return;
+        }
+        GuardedInstruments.Add(_retentionDeferred, count,
+            new TagList { { Attr.RetentionReason, reason } }, _instrumentation);
+    }
 
     /// <summary>
     /// Provides observable metrics for a virtual server until the returned registration's <c>Dispose</c> is called. Reads
@@ -132,11 +287,21 @@ internal sealed class PgBoltMetrics
     /// settings cache.
     /// </summary>
     public IDisposable RegisterServer(string serverName, SlotAllocator slots, int capacity, IReadOnlyList<string> queues,
-        Func<QueueSettingsSnapshot> settings)
+        Func<QueueSettingsSnapshot> settings,
+        Func<bool>? heartbeatLost = null,
+        Func<int>? ignoredCancellations = null,
+        Func<int>? completionSinkPending = null)
     {
-        var source = new ServerSource(this, serverName, slots, capacity, [.. queues], settings);
+        var source = new ServerSource(this, serverName, slots, capacity, [.. queues], settings,
+            heartbeatLost, ignoredCancellations, completionSinkPending);
         lock (_lock)
-            _servers.Add(source);
+        {
+            var current = _servers;
+            var next = new ServerSource[current.Length + 1];
+            current.CopyTo(next, 0);
+            next[current.Length] = source;
+            Volatile.Write(ref _servers, next);
+        }
         return source;
     }
 
@@ -147,9 +312,7 @@ internal sealed class PgBoltMetrics
     {
         try
         {
-            ServerSource[] servers;
-            lock (_lock)
-                servers = [.. _servers];
+            var servers = Volatile.Read(ref _servers);
             return servers.Length == 0 ? [] : collect(servers);
         }
         catch (Exception e)
@@ -215,19 +378,137 @@ internal sealed class PgBoltMetrics
     private static List<Measurement<int>> Limits(ServerSource[] servers) =>
         [.. servers[0].Settings().Limits.Select(l => new Measurement<int>(l.Value, new TagList { { Attr.Queue, l.Key } }))];
 
+    private static List<Measurement<int>> IgnoredCancellations(ServerSource[] servers)
+    {
+        var result = new List<Measurement<int>>(servers.Length);
+        foreach (var s in servers)
+        {
+            if (s.IgnoredCancellations is { } read)
+            {
+                result.Add(new(read(), new KeyValuePair<string, object?>(Attr.ServerName, s.Name)));
+            }
+        }
+        return result;
+    }
+
+    private static List<Measurement<int>> HeartbeatLostGauge(ServerSource[] servers)
+    {
+        var result = new List<Measurement<int>>(servers.Length);
+        foreach (var s in servers)
+        {
+            if (s.HeartbeatLost is { } read)
+            {
+                result.Add(new(read() ? 1 : 0, new KeyValuePair<string, object?>(Attr.ServerName, s.Name)));
+            }
+        }
+        return result;
+    }
+
+    private static List<Measurement<int>> CompletionSinkPendingGauge(ServerSource[] servers)
+    {
+        var result = new List<Measurement<int>>(servers.Length);
+        foreach (var s in servers)
+        {
+            if (s.CompletionSinkPending is { } read)
+            {
+                result.Add(new(read(), new KeyValuePair<string, object?>(Attr.ServerName, s.Name)));
+            }
+        }
+        return result;
+    }
+
+    private IEnumerable<Measurement<double>> ObserveResolverLag()
+    {
+        if (Volatile.Read(ref _servers).Length == 0 || !IsResolverLagFresh())
+        {
+            return [];
+        }
+        var value = BitConverter.Int64BitsToDouble(Volatile.Read(ref _resolverLagBits));
+        return double.IsNaN(value) ? [] : [new Measurement<double>(value)];
+    }
+
+    private IEnumerable<Measurement<int>> ObserveTodayPartitionsMissing() =>
+        Volatile.Read(ref _servers).Length == 0 || !IsPartitionsFresh() || Volatile.Read(ref _partitionsHorizonDays) < 0
+            ? []
+            : [new Measurement<int>(Volatile.Read(ref _todayPartitionsMissing))];
+
+    private IEnumerable<Measurement<int>> ObservePartitionsHorizonDays()
+    {
+        if (Volatile.Read(ref _servers).Length == 0 || !IsPartitionsFresh())
+        {
+            return [];
+        }
+        var days = Volatile.Read(ref _partitionsHorizonDays);
+        return days < 0 ? [] : [new Measurement<int>(days)];
+    }
+
+    private IEnumerable<Measurement<int>> ObserveAttachedPartitions()
+    {
+        if (Volatile.Read(ref _servers).Length == 0 || !IsRetentionFresh())
+        {
+            return [];
+        }
+        var count = Volatile.Read(ref _attachedPartitions);
+        return count < 0 ? [] : [new Measurement<int>(count)];
+    }
+
+    private IEnumerable<Measurement<int>> ObserveAttachedEventPartitions()
+    {
+        if (Volatile.Read(ref _servers).Length == 0 || !IsRetentionFresh())
+        {
+            return [];
+        }
+        var count = Volatile.Read(ref _attachedEventPartitions);
+        return count < 0 ? [] : [new Measurement<int>(count)];
+    }
+
+    private IEnumerable<Measurement<int>> ObservePinnedPartitions()
+    {
+        if (Volatile.Read(ref _servers).Length == 0 || !IsRetentionFresh())
+        {
+            return [];
+        }
+        var count = Volatile.Read(ref _pinnedPartitions);
+        return count < 0 ? [] : [new Measurement<int>(count)];
+    }
+
     private sealed class ServerSource(PgBoltMetrics owner, string name, SlotAllocator slots, int capacity, string[] queues,
-        Func<QueueSettingsSnapshot> settings) : IDisposable
+        Func<QueueSettingsSnapshot> settings,
+        Func<bool>? heartbeatLost,
+        Func<int>? ignoredCancellations,
+        Func<int>? completionSinkPending) : IDisposable
     {
         public string Name { get; } = name;
         public SlotAllocator Slots { get; } = slots;
         public int Capacity { get; } = capacity;
         public string[] Queues { get; } = queues;
         public Func<QueueSettingsSnapshot> Settings { get; } = settings;
+        public Func<bool>? HeartbeatLost { get; } = heartbeatLost;
+        public Func<int>? IgnoredCancellations { get; } = ignoredCancellations;
+        public Func<int>? CompletionSinkPending { get; } = completionSinkPending;
 
         public void Dispose()
         {
             lock (owner._lock)
-                owner._servers.Remove(this);
+            {
+                var current = owner._servers;
+                var index = Array.IndexOf(current, this);
+                if (index < 0)
+                {
+                    return;
+                }
+
+                if (current.Length == 1)
+                {
+                    Volatile.Write(ref owner._servers, []);
+                    return;
+                }
+
+                var next = new ServerSource[current.Length - 1];
+                current.AsSpan(0, index).CopyTo(next);
+                current.AsSpan(index + 1).CopyTo(next.AsSpan(index));
+                Volatile.Write(ref owner._servers, next);
+            }
         }
     }
 }

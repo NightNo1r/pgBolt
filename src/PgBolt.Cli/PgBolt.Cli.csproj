@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>PgBolt.Cli</RootNamespace>
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>pgbolt</ToolCommandName>
+    <PackageId>PgBolt.Cli</PackageId>
+    <Description>Command-line tool for PgBolt PostgreSQL migrations, DLQ, queue control, recurring jobs, and status inspection.</Description>
+    <IsAotCompatible>true</IsAotCompatible>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\PgBolt.Abstractions\PgBolt.Abstractions.csproj" />
+    <ProjectReference Include="..\PgBolt.Postgres\PgBolt.Postgres.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="PgBolt.Cli.Tests" />
+  </ItemGroup>
+</Project>

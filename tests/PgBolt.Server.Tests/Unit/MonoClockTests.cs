@@ -80,6 +80,25 @@ public sealed class MonoClockTests
     }
 
     [Fact]
+    public void Converts_at_tick_frequency_and_handles_1ghz_boundaries()
+    {
+        var tickTime = new ManualTimestamps(frequency: TimeSpan.TicksPerSecond) { Timestamp = 500 };
+        var tickClock = new MonoClock(tickTime);
+        Assert.Equal(507, tickClock.Add(500, TimeSpan.FromTicks(7)));
+        Assert.Equal(TimeSpan.FromTicks(13), tickClock.Until(513));
+        Assert.Equal(TimeSpan.FromTicks(11), tickClock.Elapsed(489));
+
+        // 1 GHz exact round-up boundary and overflow fallback in Until
+        var nsTime = new ManualTimestamps(frequency: 1_000_000_000) { Timestamp = 0 };
+        var nsClock = new MonoClock(nsTime);
+        Assert.Equal(TimeSpan.FromTicks(1), nsClock.Until(1));
+        Assert.Equal(TimeSpan.FromTicks(1), nsClock.Until(100));
+        Assert.Equal(TimeSpan.FromTicks(2), nsClock.Until(101));
+        Assert.Equal(TimeSpan.FromTicks((long)(((Int128)long.MaxValue + 99) / 100)), nsClock.Until(long.MaxValue));
+        Assert.Equal(TimeSpan.FromTicks(long.MaxValue / 100), nsClock.Elapsed(-long.MaxValue));
+    }
+
+    [Fact]
     public void Rejects_null_time_provider() => Assert.Throws<ArgumentNullException>(() => new MonoClock(null!));
 
     private sealed class ManualTimestamps(long frequency) : TimeProvider

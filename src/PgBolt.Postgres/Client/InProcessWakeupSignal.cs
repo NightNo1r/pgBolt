@@ -11,12 +11,14 @@ public sealed class InProcessWakeupSignal : IWakeupSignal
 {
     private readonly ConcurrentDictionary<string, Action[]> _subscribers = new(StringComparer.Ordinal);
 
+    /// <inheritdoc />
     public void Signal(string queue)
     {
         if (_subscribers.TryGetValue(queue, out var callbacks))
             SignalSubscribers.InvokeAll(callbacks);
     }
 
+    /// <inheritdoc />
     public IDisposable Subscribe(string queue, Action callback)
     {
         ArgumentNullException.ThrowIfNull(queue);

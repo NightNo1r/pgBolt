@@ -5,10 +5,11 @@ using PgBolt.Postgres.Storage;
 namespace PgBolt.Server.Runtime;
 
 /// <summary>
-/// Logging scope for one job attempt. Providers using <c>IExternalScopeProvider</c> expose structured fields to runtime
-/// and job logs. Text providers use <see cref="ToString"/>.
+/// Log scope for a single job attempt: structured fields are visible to runtime and job logs (providers using
+/// <c>IExternalScopeProvider</c>), while text providers see <see cref="ToString"/>.
+/// A readonly struct avoids allocation when <c>NullLogger</c> or <c>IncludeScopes = false</c> is active.
 /// </summary>
-internal sealed class JobLogScope(LeasedJob job, string queue) : IReadOnlyList<KeyValuePair<string, object?>>
+internal readonly struct JobLogScope(LeasedJob job, string queue) : IReadOnlyList<KeyValuePair<string, object?>>
 {
     public int Count => 4;
 
@@ -21,14 +22,40 @@ internal sealed class JobLogScope(LeasedJob job, string queue) : IReadOnlyList<K
         _ => throw new ArgumentOutOfRangeException(nameof(index)),
     };
 
-    public IEnumerator<KeyValuePair<string, object?>> GetEnumerator()
-    {
-        for (var i = 0; i < Count; i++)
-            yield return this[i];
-    }
+    public Enumerator GetEnumerator() => new(this);
+
+    IEnumerator<KeyValuePair<string, object?>> IEnumerable<KeyValuePair<string, object?>>.GetEnumerator() =>
+        GetEnumerator();
 
     IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
 
     public override string ToString() =>
         string.Create(CultureInfo.InvariantCulture, $"JobId:{job.Id} JobType:{job.Type} Queue:{queue} Attempt:{job.Attempt}");
+
+    internal struct Enumerator(JobLogScope scope) : IEnumerator<KeyValuePair<string, object?>>
+    {
+        private int _index = -1;
+
+        public KeyValuePair<string, object?> Current => scope[_index];
+
+        object IEnumerator.Current => Current;
+
+        public bool MoveNext()
+        {
+            var next = _index + 1;
+            if (next >= scope.Count)
+            {
+                return false;
+            }
+
+            _index = next;
+            return true;
+        }
+
+        public void Reset() => _index = -1;
+
+        public readonly void Dispose()
+        {
+        }
+    }
 }

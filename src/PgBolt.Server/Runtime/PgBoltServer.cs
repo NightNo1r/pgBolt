@@ -2,7 +2,6 @@ using System.Collections.Concurrent;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using PgBolt.Postgres.Client;
-using PgBolt.Postgres.Diagnostics;
 using PgBolt.Postgres.Jobs;
 
 namespace PgBolt.Server.Runtime;
@@ -26,16 +25,23 @@ internal sealed partial class PgBoltServer
     private readonly Dispatcher _dispatcher;
     private readonly PgBoltMetrics _metrics;
     private readonly QueueSettingsCache _settings;
-    private readonly CancellationTokenSource _shutdown = new();
-    private readonly ConcurrentDictionary<Execution, Tracked> _running = new();
-    private Task _shutdownCallbacks = Task.CompletedTask;
+    private readonly ConcurrentDictionary<Execution, byte> _running = new();
+    private readonly TaskCompletionSource _drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private ITimer? _watchdog;
+    private int _stopping;
+    private int _draining;
+    private int _dispatcherDone;
+    private int _inFlight = 1; // sentinel for Dispatcher; decremented once WaitDispatcherAsync finishes
+    private int _stopInitiated;
     private long _stopStartedAt;
+    private readonly Action<Execution, Exception> _onCancelCallbackFailed;
     private IDisposable? _metricsRegistration;
+    private IDisposable? _settingsSubscription;
 
     public PgBoltServer(ServerDefinition definition, IServerStore store, JobRegistry registry, IServiceScopeFactory scopes,
         IReadOnlyList<Type> globalFilters, IWakeupSignal wakeup, MonoClock clock, ILoggerFactory loggers, OutcomeStats stats, QueueSettingsCache settings,
-        PgBoltMetrics metrics)
+        PgBoltMetrics metrics, ICancelSignal? cancelSignal = null, IJobArgsRedactor? redactor = null,
+        IReadOnlyList<IJobFailureHandler>? failureHandlers = null)
     {
         Id = Guid.CreateVersion7();
         Name = definition.Name;
@@ -49,15 +55,16 @@ internal sealed partial class PgBoltServer
         _registration = new ServerRegistration(Id, Name, Environment.MachineName, [.. Options.Queues.Select(q => q.Name)], Options.Capacity);
 
         _slots = new SlotAllocator(Options.Workers, Options.Queues, () => settings.Current.Weights);
-        Dispatcher? dispatcher = null;   // onRecovered и onLeaseFreed будят диспетчер; keeper и sink стартуют после его создания
-        _keeper = new LeaseKeeper(_registration, store, _table, Options, clock, _logger, () => dispatcher?.Wake(), metrics);
+        Dispatcher? dispatcher = null; // onRecovered and onLeaseFreed wake dispatcher; keeper and sink start after creation
+        _keeper = new LeaseKeeper(_registration, store, _table, Options, clock, _logger, () => dispatcher?.Wake(), metrics, cancelSignal);
         _sink = new CompletionSink(Id, store, _table, Options, clock, _logger, stats, metrics,
-            q => dispatcher?.OnLeaseFreed(q), q => dispatcher?.WaitingForLease(q) == true);
+            q => dispatcher?.OnLeaseFreed(q), q => dispatcher?.WaitingForLease(q) == true, failureHandlers, redactor);
         var filters = new FilterPipeline([.. globalFilters, .. Options.FilterTypes]);
         _runner = new JobRunner(registry, scopes, filters, new RetryDecider(Options.RetryPolicy, _logger), Options, clock, loggers,
-            metrics, Name);
+            metrics, Name, redactor);
         _dispatcher = dispatcher = new Dispatcher(Options, _slots, new DequeueFetchStrategy(store, Id, Options.LeaseDuration, () => settings.Current), _keeper, _sink,
             wakeup, clock, _logger, StartExecution, metrics);
+        _onCancelCallbackFailed = (_, e) => Log.CancellationCallbackFailed(_logger, e, Name);
     }
 
     public Guid Id { get; }
@@ -68,7 +75,44 @@ internal sealed partial class PgBoltServer
     /// For tests, executions with a recorded cancellation time. These drive warnings about canceled executions that have
     /// not finished.
     /// </summary>
-    internal int CancelledExecutions => _running.Values.Count(t => Volatile.Read(ref t.CancelledAt) != 0);
+    internal int CancelledExecutions
+    {
+        get
+        {
+            var count = 0;
+            foreach (var (execution, _) in _running)
+            {
+                if (execution.CancelledAt != 0)
+                {
+                    count++;
+                }
+            }
+            return count;
+        }
+    }
+
+    internal bool HeartbeatLost => _keeper.HeartbeatLost;
+
+    internal bool IsDispatcherFaulted => _dispatcher.Completion.IsFaulted;
+
+    internal int PendingOutcomes => _sink.PendingCount;
+
+    internal int IgnoredCancellationsCount
+    {
+        get
+        {
+            var count = 0;
+            foreach (var (execution, _) in _running)
+            {
+                var cancelledAt = execution.CancelledAt;
+                if (cancelledAt != 0 && _clock.Elapsed(cancelledAt) >= Options.HeartbeatInterval)
+                {
+                    count++;
+                }
+            }
+            return count;
+        }
+    }
 
     internal SlotAllocator Slots => _slots;
 
@@ -87,7 +131,11 @@ internal sealed partial class PgBoltServer
     /// <summary>Starts the LeaseKeeper, sink, dispatcher and watchdog after all servers in the process have registered.</summary>
     public void Start()
     {
-        _metricsRegistration = _metrics.RegisterServer(Name, _slots, Options.Capacity, _registration.Queues, () => _settings.Current);
+        _metricsRegistration = _metrics.RegisterServer(Name, _slots, Options.Capacity, _registration.Queues, () => _settings.Current,
+            heartbeatLost: () => _keeper.HeartbeatLost,
+            ignoredCancellations: () => IgnoredCancellationsCount,
+            completionSinkPending: () => _sink.PendingCount);
+        _settingsSubscription = _settings.OnChanged(() => _dispatcher.OnQueueSettingsChanged());
         _keeper.Start();
         _sink.Start();
         _dispatcher.Start();
@@ -97,40 +145,98 @@ internal sealed partial class PgBoltServer
     }
 
     /// <summary>
-    /// Prevents new dequeues and cancels the shutdown token. Cancellation callbacks run on the thread pool so job code
-    /// cannot run synchronously during shutdown and delay other servers.
+    /// Stops dequeuing new jobs while allowing running executions to finish within
+    /// <see cref="PgBoltServerOptions.DrainBeforeCancel"/> before sending <see cref="CancelReason.Shutdown"/>.
     /// </summary>
-    public void BeginStop()
+    public void BeginDrain()
     {
-        if (Interlocked.CompareExchange(ref _stopStartedAt, _clock.Now, 0) != 0)
+        if (!TryStartStop())
+        {
             return;
+        }
+        Interlocked.Exchange(ref _draining, 1);
         _dispatcher.SignalStop();
-        _shutdownCallbacks = _shutdown.CancelAsync();
     }
 
     /// <summary>
-    /// Waits for in-flight dequeue, then for executions until ShutdownTimeout from BeginStop. Abandons executions that
-    /// miss the deadline.
+    /// Prevents new dequeues and cancels running executions directly without a shared shutdown CTS. The full barrier on
+    /// <c>_stopping</c> pairs with <see cref="StartExecution"/> so no execution can miss cancellation.
+    /// </summary>
+    public void BeginStop()
+    {
+        TryStartStop();
+        Interlocked.Exchange(ref _draining, 0);
+        Interlocked.Exchange(ref _stopping, 1);
+        _dispatcher.SignalStop();
+        foreach (var (execution, _) in _running)
+        {
+            execution.Cancel(CancelReason.Shutdown);
+        }
+    }
+
+    private bool TryStartStop()
+    {
+        if (Interlocked.CompareExchange(ref _stopInitiated, 1, 0) != 0)
+        {
+            return false;
+        }
+        Volatile.Write(ref _stopStartedAt, _clock.Now);
+        return true;
+    }
+
+    /// <summary>
+    /// Waits for in-flight dequeue, optional drain window, then executions until ShutdownTimeout from BeginStop.
+    /// Abandons executions that miss the deadline.
     /// </summary>
     public async Task WaitExecutionsAsync(CancellationToken ct)
     {
         try
         {
             await WaitDispatcherAsync(ct);
-            await ObserveShutdownCallbacksAsync(ct);
-            var deadline = _clock.Add(Volatile.Read(ref _stopStartedAt), Options.ShutdownTimeout);
-            var running = _running.Values.Select(t => t.Task).ToArray();
-            await Task.WhenAll(running).WaitAsync(_clock.Until(deadline), _clock.Time, ct);
+            if (Interlocked.Exchange(ref _dispatcherDone, 1) == 0 && Interlocked.Decrement(ref _inFlight) == 0)
+            {
+                _drained.TrySetResult();
+            }
+            if (Volatile.Read(ref _inFlight) == 0)
+            {
+                return;
+            }
+            var startedAt = Volatile.Read(ref _stopStartedAt);
+            if (Volatile.Read(ref _draining) != 0 && Options.DrainBeforeCancel > TimeSpan.Zero)
+            {
+                var drainDeadline = _clock.Add(startedAt, Options.DrainBeforeCancel);
+                try
+                {
+                    await _drained.Task.WaitAsync(_clock.Until(drainDeadline), _clock.Time, ct);
+                    return;
+                }
+                catch (TimeoutException)
+                {
+                    // Drain window elapsed: cancel remaining jobs and wait the rest of ShutdownTimeout.
+                    BeginStop();
+                }
+            }
+            var deadline = _clock.Add(startedAt, Options.ShutdownTimeout);
+            await _drained.Task.WaitAsync(_clock.Until(deadline), _clock.Time, ct);
         }
         catch (TimeoutException)
         {
-            // Не остановившиеся выполнения бросаются; исход, сданный позже, отбрасывается sink'ом.
-            foreach (var execution in _running.Keys)
+            // Executions that did not stop are abandoned; any outcome submitted later is discarded by the sink.
+            foreach (var (execution, _) in _running)
+            {
+                execution.DisposeCancelSubscription();
                 if (_keeper.Unregister(execution, DropReasons.Abandoned))
+                {
                     Log.JobAbandoned(_logger, Name, execution.Job.Id, Options.ShutdownTimeout);
+                }
+            }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
+            if (Volatile.Read(ref _stopping) == 0)
+            {
+                BeginStop();
+            }
             Log.ExecutionsWaitCancelled(_logger, Name);
         }
     }
@@ -145,6 +251,10 @@ internal sealed partial class PgBoltServer
     {
         try
         {
+            if (Volatile.Read(ref _stopping) == 0)
+            {
+                BeginStop();
+            }
             await _sink.StopAsync(ct);
             await _keeper.StopAsync();
             _watchdog?.Dispose();
@@ -165,6 +275,7 @@ internal sealed partial class PgBoltServer
         }
         finally
         {
+            _settingsSubscription?.Dispose();
             _metricsRegistration?.Dispose();
         }
     }
@@ -182,18 +293,6 @@ internal sealed partial class PgBoltServer
         catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
         {
             Log.DispatcherFailed(_logger, e, Name);
-        }
-    }
-
-    private async Task ObserveShutdownCallbacksAsync(CancellationToken ct)
-    {
-        try
-        {
-            await _shutdownCallbacks.WaitAsync(ct);
-        }
-        catch (Exception e) when (e is not OperationCanceledException)
-        {
-            Log.CancellationCallbackFailed(_logger, e, Name);
         }
     }
 
@@ -215,17 +314,37 @@ internal sealed partial class PgBoltServer
 
     private void StartExecution(Execution execution)
     {
-        var tracked = new Tracked();
-        tracked.Registration = execution.Token.Register(static s =>
+        execution.AttachClock(_clock);
+        execution.AttachCancelErrorCallback(_onCancelCallbackFailed);
+        _running[execution] = 0;
+        Interlocked.Increment(ref _inFlight);
+        if (Volatile.Read(ref _stopping) != 0)
         {
-            var (t, clock) = ((Tracked, MonoClock))s!;
-            Interlocked.CompareExchange(ref t.CancelledAt, clock.Now, 0);
-        }, (tracked, _clock));
-        var run = new Task<Task>(() => RunExecutionAsync(execution, tracked));
-        tracked.Task = run.Unwrap();
-        ExecutionStarted?.Invoke(tracked.Task);   // до записи в _running: бросивший хук не оставит там выполнение, которое не запустится
-        _running[execution] = tracked;
-        run.Start(TaskScheduler.Default);   // последним: startExecution бросает только до запуска выполнения
+            execution.Cancel(CancelReason.Shutdown);
+        }
+
+        try
+        {
+            if (ExecutionStarted is { } onStarted)
+            {
+                var run = new Task<Task>(() => RunExecutionAsync(execution));
+                var task = run.Unwrap();
+                onStarted(task);
+                run.Start(TaskScheduler.Default); // last: startExecution only throws before starting execution
+                return;
+            }
+
+            ThreadPool.UnsafeQueueUserWorkItem(new ExecutionWorkItem(this, execution), preferLocal: false);
+        }
+        catch
+        {
+            _running.TryRemove(execution, out _);
+            if (Interlocked.Decrement(ref _inFlight) == 0)
+            {
+                _drained.TrySetResult();
+            }
+            throw;
+        }
     }
 
     /// <summary>
@@ -235,14 +354,15 @@ internal sealed partial class PgBoltServer
     /// once on success or failure. On success it returns the slot before submitting the outcome so the dispatcher can use
     /// it immediately.
     /// </summary>
-    private async Task RunExecutionAsync(Execution execution, Tracked tracked)
+    private async Task RunExecutionAsync(Execution execution)
     {
         try
         {
             JobOutcome outcome;
             try
             {
-                outcome = await _runner.RunAsync(execution, _shutdown.Token);
+                var shutdownToken = Volatile.Read(ref _stopping) != 0 ? new CancellationToken(canceled: true) : CancellationToken.None;
+                outcome = await _runner.RunAsync(execution, shutdownToken);
             }
             catch (Exception e)
             {
@@ -252,6 +372,14 @@ internal sealed partial class PgBoltServer
             finally
             {
                 ReleaseSlot(execution);
+            }
+
+            if (outcome is JobOutcome.Release { Ran: false }
+                && Volatile.Read(ref _stopping) == 0
+                && Volatile.Read(ref _draining) == 0
+                && execution.FirstReason == CancelReason.None)
+            {
+                _dispatcher.OnUnknownJobReleased(execution.Queue);
             }
 
             try
@@ -265,8 +393,12 @@ internal sealed partial class PgBoltServer
         }
         finally
         {
-            await tracked.Registration.DisposeAsync();
+            execution.DisposeCancelSubscription();
             _running.TryRemove(execution, out _);
+            if (Interlocked.Decrement(ref _inFlight) == 0)
+            {
+                _drained.TrySetResult();
+            }
         }
     }
 
@@ -283,7 +415,7 @@ internal sealed partial class PgBoltServer
         }
         catch
         {
-            // Бросающий логгер-провайдер не должен сорвать завершение выполнения.
+            // A throwing logger provider must not break execution completion.
         }
     }
 
@@ -302,7 +434,7 @@ internal sealed partial class PgBoltServer
             }
             catch
             {
-                // Как в AbandonFailed: сбой лога глотается.
+                // Swallow logger failures as in AbandonFailed.
             }
         }
     }
@@ -310,9 +442,9 @@ internal sealed partial class PgBoltServer
     /// <summary>Warns once per HeartbeatInterval about canceled executions that have not finished.</summary>
     private void WarnIgnoredCancellations()
     {
-        foreach (var (execution, tracked) in _running)
+        foreach (var (execution, _) in _running)
         {
-            var cancelledAt = Volatile.Read(ref tracked.CancelledAt);
+            var cancelledAt = execution.CancelledAt;
             if (cancelledAt == 0)
                 continue;
             var elapsed = _clock.Elapsed(cancelledAt);
@@ -321,11 +453,9 @@ internal sealed partial class PgBoltServer
         }
     }
 
-    private sealed class Tracked
+    private sealed class ExecutionWorkItem(PgBoltServer server, Execution execution) : IThreadPoolWorkItem
     {
-        public Task Task = Task.CompletedTask;
-        public CancellationTokenRegistration Registration;
-        public long CancelledAt;
+        public void Execute() => _ = server.RunExecutionAsync(execution);
     }
 
     private static partial class Log

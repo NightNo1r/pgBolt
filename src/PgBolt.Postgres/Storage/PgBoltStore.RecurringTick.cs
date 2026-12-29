@@ -1,5 +1,7 @@
+using System.Diagnostics;
 using Npgsql;
 using NpgsqlTypes;
+using PgBolt.Postgres.Diagnostics;
 using PgBolt.Postgres.Recurring;
 
 namespace PgBolt.Postgres.Storage;
@@ -103,14 +105,23 @@ public sealed partial class PgBoltStore
     /// </summary>
     internal Func<CancellationToken, Task>? TickBeforeCommit { get; set; }
 
+    private static readonly TimeSpan TimeZoneRetryDelay = TimeSpan.FromSeconds(1);
+
     internal Task<RecurringTickResult> TickRecurringAsync(int batchSize, int maxFires, TimeSpan misfireThreshold, CancellationToken ct)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(batchSize);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxFires);
         return RunAsync(async c =>
         {
+            using var activity = PgBoltTelemetry.Source.HasListeners()
+                ? PgBoltTelemetry.Source.StartActivity("recurring tick", ActivityKind.Producer)
+                : null;
+            activity?.SetTag(PgBoltTelemetry.Attr.MessagingSystem, PgBoltTelemetry.System);
+            activity?.SetTag(PgBoltTelemetry.Attr.MessagingOperationType, "send");
+
             await using var conn = await _dataSource.OpenConnectionAsync(c);
             await using var tx = await conn.BeginTransactionAsync(c);
+            await ApplyTransactionTimeoutsAsync(conn, tx, c);
 
             var (rows, dbNow) = await ClaimRecurringAsync(conn, tx, batchSize, c);
             if (rows.Count == 0)
@@ -136,9 +147,22 @@ public sealed partial class PgBoltStore
                     input = new PlanInput(CronSchedule.Parse(row.Cron, row.TimeZone), row.Misfire, row.CatchUpWindow, row.Overlap, row.NextFireAt);
                     plan = RecurringPlanner.Plan(input, dbNow, misfireThreshold);
                 }
+                catch (TimeZoneNotFoundException e)
+                {
+                    var raw = $"{e.GetType().Name}: {e.Message}";
+                    var redacted = ArgsRedactor?.RedactException(claimed.Type, raw) ?? raw;
+                    var error = TextSanitizer.SanitizeAndTruncate(redacted)!;
+                    errors.Add(new RecurringRowError(claimed.Id, error));
+                    // Avoid poisoning wake_at for 60s on a pod missing TZ data so healthy pods can claim it quickly.
+                    updates.Add(new CursorUpdate(claimed.Id, claimed.NextFireAt,
+                        claimed.NextFireAt is null ? null : dbNow + TimeZoneRetryDelay, null, null, error));
+                    continue;
+                }
                 catch (Exception e) when (e is not OperationCanceledException)
                 {
-                    var error = $"{e.GetType().Name}: {e.Message}";
+                    var raw = $"{e.GetType().Name}: {e.Message}";
+                    var redacted = ArgsRedactor?.RedactException(claimed.Type, raw) ?? raw;
+                    var error = TextSanitizer.SanitizeAndTruncate(redacted)!;
                     errors.Add(new RecurringRowError(claimed.Id, error));
                     updates.Add(new CursorUpdate(claimed.Id, claimed.NextFireAt,
                         claimed.NextFireAt is null ? null : dbNow + RecurringPlanner.RowErrorDelay, null, null, error));
@@ -150,7 +174,10 @@ public sealed partial class PgBoltStore
                     break;
                 }
                 budget -= plan.Fires.Count;
-                planned.Add(new PlannedRow(row, input, plan, plan.Fires.Select(_ => Guid.CreateVersion7()).ToArray()));
+                var jobIds = new Guid[plan.Fires.Count];
+                for (var i = 0; i < jobIds.Length; i++)
+                    jobIds[i] = Guid.CreateVersion7();
+                planned.Add(new PlannedRow(row, input, plan, jobIds));
             }
 
             // 3. Enqueue: одна команда на группу (type, queue, priority, max_attempts, retry_delays), все — одним NpgsqlBatch.
@@ -213,8 +240,9 @@ public sealed partial class PgBoltStore
     {
         var rows = new List<ClaimedRow>();
         DateTime dbNow = default;
-        await using var cmd = new NpgsqlCommand(TickClaimSql, conn, tx);
+        await using var cmd = CreateCommand(TickClaimSql, conn, tx);
         P.Add(cmd.Parameters, "n", batchSize);
+        await PrepareAsync(cmd, ct);
         await using var r = await cmd.ExecuteReaderAsync(ct);
         while (await r.ReadAsync(ct))
         {
@@ -227,6 +255,8 @@ public sealed partial class PgBoltStore
         return (rows, dbNow);
     }
 
+    private readonly record struct FireGroupKey(string Type, string Queue, short Priority, int MaxAttempts, RetryDelaysKey Retry);
+
     /// <summary>
     /// Maps ID to created. Fresh IDs mean !created indicates a unique_key conflict with a live previous run, without a conflict lookup.
     /// </summary>
@@ -234,28 +264,64 @@ public sealed partial class PgBoltStore
         CancellationToken ct)
     {
         var created = new Dictionary<Guid, bool>();
-        var groups = planned
-            .Where(p => p.JobIds.Length > 0)
-            .GroupBy(p => (p.Row.Type, p.Row.Queue, p.Row.Priority, p.Row.MaxAttempts,
-                Retry: p.Row.RetryDelaysSeconds is { } d ? string.Join(',', d) : "-"))
-            .ToList();
-        if (groups.Count == 0)
+        Dictionary<FireGroupKey, (int[]? RetryDelays, int Count, List<PlannedRow> Rows)>? groups = null;
+        for (var i = 0; i < planned.Count; i++)
+        {
+            var p = planned[i];
+            if (p.JobIds.Length == 0)
+                continue;
+            groups ??= new Dictionary<FireGroupKey, (int[]?, int, List<PlannedRow>)>();
+            var key = new FireGroupKey(p.Row.Type, p.Row.Queue, p.Row.Priority, p.Row.MaxAttempts, new RetryDelaysKey(p.Row.RetryDelaysSeconds));
+            if (groups.TryGetValue(key, out var entry))
+            {
+                entry.Rows.Add(p);
+                groups[key] = (entry.RetryDelays, entry.Count + p.JobIds.Length, entry.Rows);
+            }
+            else
+            {
+                groups[key] = (p.Row.RetryDelaysSeconds, p.JobIds.Length, [p]);
+            }
+        }
+        if (groups is null)
             return created;
 
-        await using var batch = new NpgsqlBatch(conn, tx);
-        foreach (var g in groups)
+        await using var batch = CreateBatch(conn, tx);
+        foreach (var (key, entry) in groups)
         {
-            var fires = g.SelectMany(p => p.Plan.Fires.Select((at, i) => (p.Row, At: at, Id: p.JobIds[i]))).ToList();
-            batch.BatchCommands.Add(CreateEnqueueCommand(new EnqueueBatch(g.Key.Type, g.Key.Queue, g.Key.Priority, g.Key.MaxAttempts,
-                g.First().Row.RetryDelaysSeconds, TraceParent: null, TimeSpan.Zero,
-                fires.Select(f => f.Id).ToArray(), fires.Select(f => f.Row.ArgsJson).ToArray(), new DateTime?[fires.Count],
-                fires.Select(f => f.Row.Overlap == OverlapPolicy.Skip ? ReservedUniqueKeys.Recurring(f.Row.Id) : null).ToArray())
+            var total = entry.Count;
+            var ids = new Guid[total];
+            var args = new string[total];
+            var runAt = new DateTime?[total];
+            var uniqueKeys = new string?[total];
+            var recurringIds = new string[total];
+            var scheduledAt = new DateTime?[total];
+            var pos = 0;
+            for (var rIdx = 0; rIdx < entry.Rows.Count; rIdx++)
             {
-                RecurringIds = fires.Select(f => f.Row.Id).ToArray(),
-                ScheduledAtUtc = fires.Select(f => (DateTime?)f.At).ToArray(),
+                var p = entry.Rows[rIdx];
+                var row = p.Row;
+                var uniqueKey = row.Overlap == OverlapPolicy.Skip ? ReservedUniqueKeys.Recurring(row.Id) : null;
+                for (var fIdx = 0; fIdx < p.JobIds.Length; fIdx++)
+                {
+                    ids[pos] = p.JobIds[fIdx];
+                    args[pos] = row.ArgsJson;
+                    uniqueKeys[pos] = uniqueKey;
+                    recurringIds[pos] = row.Id;
+                    scheduledAt[pos] = p.Plan.Fires[fIdx];
+                    pos++;
+                }
+            }
+
+            batch.BatchCommands.Add(CreateEnqueueCommand(new EnqueueBatch(key.Type, key.Queue, key.Priority, key.MaxAttempts,
+                entry.RetryDelays, TraceParent: null, TimeSpan.Zero, ids, args, runAt, uniqueKeys)
+            {
+                RecurringIds = recurringIds,
+                ScheduledAtUtc = scheduledAt,
             }));
         }
 
+        if (_prepare)
+            await batch.PrepareAsync(ct);
         await using var r = await batch.ExecuteReaderAsync(ct);
         do
         {
@@ -268,14 +334,33 @@ public sealed partial class PgBoltStore
 
     private async Task UpdateCursorsAsync(NpgsqlConnection conn, NpgsqlTransaction tx, List<CursorUpdate> updates, CancellationToken ct)
     {
-        await using var cmd = new NpgsqlCommand(TickUpdateSql, conn, tx);
+        var count = updates.Count;
+        var ids = new string[count];
+        var next = new DateTime?[count];
+        var wake = new DateTime?[count];
+        var fired = new DateTime?[count];
+        var jobIds = new Guid?[count];
+        var errors = new string?[count];
+        for (var i = 0; i < count; i++)
+        {
+            var u = updates[i];
+            ids[i] = u.Id;
+            next[i] = u.Next;
+            wake[i] = u.Wake;
+            fired[i] = u.FiredAt;
+            jobIds[i] = u.JobId;
+            errors[i] = u.Error;
+        }
+
+        await using var cmd = CreateCommand(TickUpdateSql, conn, tx);
         var ps = cmd.Parameters;
-        P.Add(ps, "ids", updates.Select(u => u.Id).ToArray());
-        P.Add(ps, "next", updates.Select(u => u.Next).ToArray(), NpgsqlDbType.Array | NpgsqlDbType.TimestampTz);
-        P.Add(ps, "wake", updates.Select(u => u.Wake).ToArray(), NpgsqlDbType.Array | NpgsqlDbType.TimestampTz);
-        P.Add(ps, "fired", updates.Select(u => u.FiredAt).ToArray(), NpgsqlDbType.Array | NpgsqlDbType.TimestampTz);
-        P.Add(ps, "job_ids", updates.Select(u => u.JobId).ToArray(), NpgsqlDbType.Array | NpgsqlDbType.Uuid);
-        P.Add(ps, "errors", updates.Select(u => u.Error).ToArray(), NpgsqlDbType.Array | NpgsqlDbType.Text);
+        P.Add(ps, "ids", ids);
+        P.Add(ps, "next", next, NpgsqlDbType.Array | NpgsqlDbType.TimestampTz);
+        P.Add(ps, "wake", wake, NpgsqlDbType.Array | NpgsqlDbType.TimestampTz);
+        P.Add(ps, "fired", fired, NpgsqlDbType.Array | NpgsqlDbType.TimestampTz);
+        P.Add(ps, "job_ids", jobIds, NpgsqlDbType.Array | NpgsqlDbType.Uuid);
+        P.Add(ps, "errors", errors, NpgsqlDbType.Array | NpgsqlDbType.Text);
+        await PrepareAsync(cmd, ct);
         await cmd.ExecuteNonQueryAsync(ct);
     }
 }

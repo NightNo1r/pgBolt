@@ -23,6 +23,7 @@ public enum OverlapPolicy
     Allow = 1,
 }
 
+/// <summary>Configuration options for creating or updating a recurring job schedule.</summary>
 public sealed record RecurringJobOptions
 {
     /// <summary>Cron time zone, stored as an IANA ID. Null selects UTC.</summary>
@@ -40,17 +41,24 @@ public sealed record RecurringJobOptions
     /// </remarks>
     public TimeZoneInfo? TimeZone { get; init; }
 
+    /// <summary>Policy for handling occurrences missed during downtime or pause.</summary>
     public MisfirePolicy Misfire { get; init; } = MisfirePolicy.FireOnce;
 
     /// <summary>CatchUp runs missed occurrences within this window. The window must be positive and at most 366 days.</summary>
     public TimeSpan CatchUpWindow { get; init; } = TimeSpan.FromDays(1);
 
+    /// <summary>Policy for handling occurrences arriving while a previous run is still active.</summary>
     public OverlapPolicy Overlap { get; init; } = OverlapPolicy.Skip;
 
     /// <summary>When null, uses the job_types default at the time of firing. The same applies to the following properties.</summary>
     public string? Queue { get; init; }
 
+    /// <summary>Optional priority override for fired jobs.</summary>
     public short? Priority { get; init; }
+
+    /// <summary>Optional maximum attempts override for fired jobs.</summary>
     public int? MaxAttempts { get; init; }
+
+    /// <summary>Optional retry backoff delays override for fired jobs.</summary>
     public IReadOnlyList<TimeSpan>? RetryDelays { get; init; }
 }

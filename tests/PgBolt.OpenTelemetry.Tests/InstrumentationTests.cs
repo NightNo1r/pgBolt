@@ -36,6 +36,7 @@ public class InstrumentationTests
         {
             [PgBoltDiagnostics.Instruments.JobDuration] = PgBoltDiagnostics.HistogramBuckets.Job,
             [PgBoltDiagnostics.Instruments.JobWaitTime] = PgBoltDiagnostics.HistogramBuckets.Job,
+            [PgBoltDiagnostics.Instruments.ClientEnqueueDuration] = PgBoltDiagnostics.HistogramBuckets.Job,
             [PgBoltDiagnostics.Instruments.MaintenanceDuration] = PgBoltDiagnostics.HistogramBuckets.Maintenance,
         };
         foreach (var name in expected.Keys)
@@ -53,6 +54,89 @@ public class InstrumentationTests
                     actual.Add(bucket.ExplicitBound);
             Assert.Equal(boundaries, actual);
         }
+    }
+
+    [Fact]
+    public void Extensions_throw_on_null_builder()
+    {
+        TracerProviderBuilder tracer = null!;
+        MeterProviderBuilder meter = null!;
+
+        Assert.Throws<ArgumentNullException>(() => tracer.AddPgBoltInstrumentation());
+        Assert.Throws<ArgumentNullException>(() => meter.AddPgBoltInstrumentation());
+        Assert.Throws<ArgumentNullException>(() => meter.AddPgBoltInstrumentation(_ => { }));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    public void Meter_extension_rejects_non_positive_cardinality_limit(int invalidLimit)
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            Sdk.CreateMeterProviderBuilder().AddPgBoltInstrumentation(o => o.CardinalityLimit = invalidLimit));
+    }
+
+    [Fact]
+    public void Meter_extension_applies_cardinality_limit_without_duplicating_histograms()
+    {
+        var exported = new List<Metric>();
+        using var provider = Sdk.CreateMeterProviderBuilder()
+            .AddPgBoltInstrumentation(o => o.CardinalityLimit = 2)
+            .AddInMemoryExporter(exported)
+            .Build();
+        using var meter = new Meter(PgBoltDiagnostics.MeterName);
+        var counter = meter.CreateCounter<long>(PgBoltDiagnostics.Instruments.JobEnqueued);
+        var histogram = meter.CreateHistogram<double>(PgBoltDiagnostics.Instruments.JobDuration);
+        var enqueueHistogram = meter.CreateHistogram<double>(PgBoltDiagnostics.Instruments.ClientEnqueueDuration);
+
+        for (var i = 0; i < 5; i++)
+        {
+            var tag = new KeyValuePair<string, object?>("queue", $"q{i}");
+            counter.Add(1, tag);
+            histogram.Record(0.5, tag);
+            enqueueHistogram.Record(0.5, tag);
+        }
+
+        provider.ForceFlush();
+
+        var counterMetric = Assert.Single(exported, m => m.Name == PgBoltDiagnostics.Instruments.JobEnqueued);
+        var counterPoints = ToList(counterMetric);
+        Assert.Equal(2, counterPoints.Count(p => !IsOverflow(p)));
+        Assert.Contains(counterPoints, IsOverflow);
+
+        foreach (var histogramName in new[]
+        {
+            PgBoltDiagnostics.Instruments.JobDuration,
+            PgBoltDiagnostics.Instruments.ClientEnqueueDuration,
+        })
+        {
+            var histogramMetric = Assert.Single(exported, m => m.Name == histogramName);
+            var histogramPoints = ToList(histogramMetric);
+            Assert.Equal(2, histogramPoints.Count(p => !IsOverflow(p)));
+            Assert.Contains(histogramPoints, IsOverflow);
+            var actualBounds = new List<double>();
+            foreach (var bucket in histogramPoints[0].GetHistogramBuckets())
+            {
+                if (!double.IsPositiveInfinity(bucket.ExplicitBound))
+                {
+                    actualBounds.Add(bucket.ExplicitBound);
+                }
+            }
+            Assert.Equal(PgBoltDiagnostics.HistogramBuckets.Job, actualBounds);
+        }
+    }
+
+    private static bool IsOverflow(MetricPoint point)
+    {
+        foreach (var tag in point.Tags)
+        {
+            if (tag.Key == "otel.metric.overflow" && tag.Value is true)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static List<MetricPoint> ToList(Metric metric)

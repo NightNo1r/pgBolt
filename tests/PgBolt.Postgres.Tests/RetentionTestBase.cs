@@ -36,12 +36,12 @@ public abstract class RetentionTestBase(PostgresFixture pg, ConnectionMode mode)
     {
         var lo = UuidV7.LowerBound(day);
         var hi = UuidV7.LowerBound(day.AddDays(1));
-        if (jobs)
+        if (jobs && !await Db.ScalarAsync<bool>("SELECT to_regclass(@t) IS NOT NULL", ("t", $"{Db.Schema}.{J(day)}")))
             await Db.ExecAsync($$"""
                 CREATE TABLE {schema}.{{J(day)}} (LIKE {schema}.jobs INCLUDING DEFAULTS INCLUDING CONSTRAINTS) WITH (fillfactor = 80);
                 ALTER TABLE {schema}.jobs ATTACH PARTITION {schema}.{{J(day)}} FOR VALUES FROM ('{{lo}}') TO ('{{hi}}');
                 """);
-        if (events)
+        if (events && !await Db.ScalarAsync<bool>("SELECT to_regclass(@t) IS NOT NULL", ("t", $"{Db.Schema}.{E(day)}")))
             await Db.ExecAsync($$"""
                 CREATE TABLE {schema}.{{E(day)}} (LIKE {schema}.job_events INCLUDING DEFAULTS INCLUDING CONSTRAINTS);
                 ALTER TABLE {schema}.job_events ATTACH PARTITION {schema}.{{E(day)}}

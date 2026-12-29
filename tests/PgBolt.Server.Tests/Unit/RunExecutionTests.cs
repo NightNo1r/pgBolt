@@ -313,4 +313,100 @@ public sealed class RunExecutionTests : IAsyncDisposable
         Assert.NotNull(error);
         Assert.Equal(0, ServerSourceMeasurements());
     }
+
+    [Fact]
+    public async Task Execution_starting_during_stop_receives_shutdown_cancellation_and_drains()
+    {
+        await StartAsync(s => s.ShutdownTimeout = TimeSpan.FromSeconds(5));
+        _probe.Run = async ct => await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+        var started = await RunOneAsync(Probe.Name);
+        await Eventually.True(() => Volatile.Read(ref _probe.Started) == 1, "the job runs");
+
+        var stop = _service!.StopAsync(Ct);
+        await started.WaitAsync(TimeSpan.FromSeconds(5), Ct);
+        await stop.WaitAsync(TimeSpan.FromSeconds(5), Ct);
+
+        Assert.True(started.IsCompletedSuccessfully);
+        Assert.Equal(0, Server.Slots.InUse(Queue));
+        _time.Advance(Server.Options.AckFlushInterval);
+        await Eventually.True(() => _store.CallsOf("Release").Any(), "the job is released on shutdown");
+    }
+
+    [Fact]
+    public async Task Queued_execution_observed_after_begin_stop_releases_as_not_ran()
+    {
+        await StartAsync(s => s.ShutdownTimeout = TimeSpan.FromSeconds(5));
+        _probe.Run = _ => Task.CompletedTask;
+        var execution = Leased.Job(type: Probe.Name);
+
+        var run = Server.GetType()
+            .GetMethod("RunExecutionAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        var inFlight = Server.GetType()
+            .GetField("_inFlight", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        var table = (ExecutionTable)Server.GetType()
+            .GetField("_table", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .GetValue(Server)!;
+        var exec = new Execution(execution, Queue, _time.GetTimestamp(), ExecutionState.Running);
+        exec.FromReserved = Server.Slots.Take(Queue);
+        table.Add(exec);
+        inFlight.SetValue(Server, (int)inFlight.GetValue(Server)! + 1);
+
+        Server.BeginStop();
+        await (Task)run.Invoke(Server, [exec])!;
+
+        Assert.Equal(0, Volatile.Read(ref _probe.Started));
+        _time.Advance(Server.Options.AckFlushInterval);
+        await Eventually.True(() => _store.CallsOf("Release").Any(), "the job is released without running");
+        Assert.Equal((object?)false, Assert.Single(_store.CallsOf("Release")).Detail);
+    }
+
+    [Fact]
+    public async Task Execution_finishing_before_dispatcher_exits_does_not_complete_drain_early()
+    {
+        var secondStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSecond = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var count = 0;
+
+        _services.AddPgBoltServer("a", s =>
+        {
+            s.Workers = 2;
+            s.ShutdownTimeout = TimeSpan.FromSeconds(5);
+            s.Queue(Queue, q => q.ClusterMaxConcurrency = 5);
+        });
+        _store.OnGetActiveQueueSettings = _ => Task.FromResult<IReadOnlyList<ActiveQueueSetting>>([new(Queue, 5, null)]);
+        _store.OnDequeueLimited = (_, _, _) =>
+        {
+            if (Interlocked.Increment(ref _polls) == 1)
+            {
+                return Task.FromResult(new LimitedDequeueResult([Leased.Job(type: Probe.Name), Leased.Job(type: Probe.Name)], false));
+            }
+            return Task.FromResult(new LimitedDequeueResult([], false));
+        };
+        _probe.Run = async _ =>
+        {
+            if (Interlocked.Increment(ref count) == 1)
+            {
+                firstFinished.TrySetResult();
+                return;
+            }
+            secondStarted.TrySetResult();
+            await releaseSecond.Task;
+        };
+
+        _provider = _services.BuildServiceProvider();
+        _service = new PgBoltProcessingService(_provider, _ => Task.CompletedTask);
+        await _service.StartAsync(Ct);
+
+        await firstFinished.Task.WaitAsync(TimeSpan.FromSeconds(5), Ct);
+        await secondStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), Ct);
+
+        Server.BeginStop();
+        var wait = Server.WaitExecutionsAsync(Ct);
+        Assert.False(wait.IsCompleted);
+
+        releaseSecond.SetResult();
+        await wait.WaitAsync(TimeSpan.FromSeconds(5), Ct);
+        Assert.Equal(0, Server.Slots.InUse(Queue));
+    }
 }

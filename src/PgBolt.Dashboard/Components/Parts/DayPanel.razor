@@ -1,6 +1,10 @@
-<h2>Last 24 hours</h2>
-<ThroughputChart Points="Points" />
+@{
+    var lang = Context?.Language ?? DashboardLanguage.English;
+}
+<h2>@DashboardText.Last24Hours(lang)</h2>
+<ThroughputChart Points="Points" Context="Context" />
 
 @code {
     [Parameter] public IReadOnlyList<ThroughputPoint> Points { get; set; } = [];
+    [Parameter] public DashboardContext? Context { get; set; }
 }

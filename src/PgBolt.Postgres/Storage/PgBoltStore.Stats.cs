@@ -81,50 +81,72 @@ public sealed partial class PgBoltStore
         var (succeeded, failed, retried) = (new int[n], new int[n], new int[n]);
         for (var i = 0; i < n; i++)
             (buckets[i], servers[i], queues[i], succeeded[i], failed[i], retried[i]) = rows[i];
-        return NonQueryAsync(FlushOutcomeStatsSql, ps =>
-        {
-            P.Add(ps, "buckets", buckets, NpgsqlDbType.Array | NpgsqlDbType.TimestampTz);
-            P.Add(ps, "servers", servers, NpgsqlDbType.Array | NpgsqlDbType.Uuid);
-            P.Add(ps, "queues", queues, NpgsqlDbType.Array | NpgsqlDbType.Text);
-            P.Add(ps, "succeeded", succeeded, NpgsqlDbType.Array | NpgsqlDbType.Integer);
-            P.Add(ps, "failed", failed, NpgsqlDbType.Array | NpgsqlDbType.Integer);
-            P.Add(ps, "retried", retried, NpgsqlDbType.Array | NpgsqlDbType.Integer);
-        }, ct);
+        return NonQueryAsync(
+            FlushOutcomeStatsSql,
+            (Buckets: buckets, Servers: servers, Queues: queues, Succeeded: succeeded, Failed: failed, Retried: retried),
+            static (ps, s) =>
+            {
+                P.Add(ps, "buckets", s.Buckets, NpgsqlDbType.Array | NpgsqlDbType.TimestampTz);
+                P.Add(ps, "servers", s.Servers, NpgsqlDbType.Array | NpgsqlDbType.Uuid);
+                P.Add(ps, "queues", s.Queues, NpgsqlDbType.Array | NpgsqlDbType.Text);
+                P.Add(ps, "succeeded", s.Succeeded, NpgsqlDbType.Array | NpgsqlDbType.Integer);
+                P.Add(ps, "failed", s.Failed, NpgsqlDbType.Array | NpgsqlDbType.Integer);
+                P.Add(ps, "retried", s.Retried, NpgsqlDbType.Array | NpgsqlDbType.Integer);
+            },
+            ct);
     }
 
     /// <summary>Snapshots live states by queue into queue_stats and removes queues that have disappeared (Part 6 §4.2, step 1).</summary>
-    internal Task SnapshotQueueStatsAsync(CancellationToken ct) => NonQueryAsync(SnapshotQueueStatsSql, _ => { }, ct);
+    internal Task SnapshotQueueStatsAsync(CancellationToken ct) =>
+        NonQueryAsync(SnapshotQueueStatsSql, 0, static (_, _) => { }, ct);
 
     /// <summary>Reads queue_stats rows and the age of the last successful snapshot in one query.</summary>
     internal Task<QueueStatsSnapshot> ReadQueueStatsAsync(CancellationToken ct) =>
-        QueryAsync(ReadQueueStatsSql, _ => { }, async (r, c) =>
-        {
-            var rows = new List<QueueStatsRow>();
-            double? age = null;
-            while (await r.ReadAsync(c))
+        QueryAsync(
+            ReadQueueStatsSql,
+            0,
+            static (_, _) => { },
+            static async (r, _, c) =>
             {
-                age = r.GetNullableValue<double>(6);
-                if (!r.IsDBNull(0))
-                    rows.Add(new QueueStatsRow(r.GetString(0), r.GetInt64(1), r.GetInt64(2), r.GetInt64(3), r.GetInt64(4),
-                        r.GetNullableValue<double>(5)));
-            }
-            return new QueueStatsSnapshot(rows, age);
-        }, ct);
+                List<QueueStatsRow>? rows = null;
+                double? age = null;
+                while (await r.ReadAsync(c))
+                {
+                    age = r.GetNullableValue<double>(6);
+                    if (!r.IsDBNull(0))
+                    {
+                        rows ??= [];
+                        rows.Add(new QueueStatsRow(r.GetString(0), r.GetInt64(1), r.GetInt64(2), r.GetInt64(3), r.GetInt64(4),
+                            r.GetNullableValue<double>(5)));
+                    }
+                }
+
+                return new QueueStatsSnapshot(rows is null ? [] : rows, age);
+            },
+            ct);
 
     /// <summary>Reads dead tuple counts and sizes for queue and completions in this schema as indicators of bloat.</summary>
     internal Task<IReadOnlyList<TableStatsRow>> ReadTableStatsAsync(CancellationToken ct) =>
-        QueryAsync<IReadOnlyList<TableStatsRow>>(ReadTableStatsSql, ps => P.Add(ps, "schema", Schema),
-            async (r, c) => await r.ReadAllAsync(static r => new TableStatsRow(r.GetString(0), r.GetInt64(1), r.GetInt64(2)), c), ct);
+        QueryAsync(
+            ReadTableStatsSql,
+            Schema,
+            static (ps, schema) => P.Add(ps, "schema", schema),
+            static (r, _, c) => r.ReadListAsync(static r => new TableStatsRow(r.GetString(0), r.GetInt64(1), r.GetInt64(2)), c),
+            ct);
 
     /// <summary>Runs one stats_minutes retention batch and returns the number of deleted rows (Part 6 §4.2, step 2).</summary>
     internal Task<int> TrimStatsAsync(TimeSpan retention, int limit, CancellationToken ct)
     {
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(retention, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limit);
-        return NonQueryAsync(TrimStatsSql, ps =>
-        {
-            P.Add(ps, "retention", retention);
-            P.Add(ps, "limit", limit);
-        }, ct);
+        return NonQueryAsync(
+            TrimStatsSql,
+            (Retention: retention, Limit: limit),
+            static (ps, s) =>
+            {
+                P.Add(ps, "retention", s.Retention);
+                P.Add(ps, "limit", s.Limit);
+            },
+            ct);
     }
 }

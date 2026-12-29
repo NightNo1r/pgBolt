@@ -1,5 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
+    <PackageId>PgBolt.Server</PackageId>
     <RootNamespace>PgBolt.Server</RootNamespace>
     <Description>Hosted workers, queue scheduling and job execution for PgBolt.</Description>
     <IsAotCompatible>true</IsAotCompatible>
@@ -8,6 +9,8 @@
     <PackageReference Include="Microsoft.Extensions.Hosting" />
     <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" />
+    <PackageReference Include="Microsoft.Extensions.Diagnostics.HealthChecks.Abstractions" />
+    <PackageReference Include="Microsoft.Extensions.Diagnostics.HealthChecks" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\PgBolt.Postgres\PgBolt.Postgres.csproj" />

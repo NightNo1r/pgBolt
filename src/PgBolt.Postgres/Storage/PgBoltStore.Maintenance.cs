@@ -38,11 +38,16 @@ public sealed partial class PgBoltStore
     public Task<DateTime?> TryClaimMaintenanceAsync(string name, TimeSpan interval, CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrEmpty(name);
-        return QueryAsync<DateTime?>(TryClaimMaintenanceSql, ps =>
-        {
-            P.Add(ps, "name", name);
-            P.Add(ps, "interval", interval);
-        }, async (r, c) => await r.ReadAsync(c) ? r.GetDateTime(0) : null, ct);
+        return QuerySingleAsync(
+            TryClaimMaintenanceSql,
+            (Name: name, Interval: interval),
+            static (ps, s) =>
+            {
+                P.Add(ps, "name", s.Name);
+                P.Add(ps, "interval", s.Interval);
+            },
+            static async (r, _, c) => await r.ReadAsync(c) ? r.GetDateTime(0) : (DateTime?)null,
+            ct);
     }
 
     /// <summary>
@@ -52,19 +57,27 @@ public sealed partial class PgBoltStore
     public async Task<bool> CompleteMaintenanceAsync(string name, DateTime claimedAt, string? error, TimeSpan? retryDelay, CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrEmpty(name);
-        return await NonQueryAsync(CompleteMaintenanceSql, ps =>
-        {
-            P.Add(ps, "name", name);
-            P.Add(ps, "claimed_at", claimedAt, NpgsqlDbType.TimestampTz);
-            P.AddNullable(ps, "error", error, NpgsqlDbType.Text);
-            ps.Add(new NpgsqlParameter("retry_delay", NpgsqlDbType.Interval) { Value = retryDelay is { } d ? d : DBNull.Value });
-        }, ct) == 1;
+        return await NonQueryAsync(
+            CompleteMaintenanceSql,
+            (Name: name, ClaimedAt: claimedAt, Error: error, RetryDelay: retryDelay),
+            static (ps, s) =>
+            {
+                P.Add(ps, "name", s.Name);
+                P.Add(ps, "claimed_at", s.ClaimedAt, NpgsqlDbType.TimestampTz);
+                P.AddNullable(ps, "error", s.Error, NpgsqlDbType.Text);
+                P.AddValue(ps, "retry_delay", s.RetryDelay, NpgsqlDbType.Interval);
+            },
+            ct) == 1;
     }
 
     /// <summary>Removes stale server rows only when heartbeat_at &lt; now() − olderThan (§5.6).</summary>
     public Task<int> RemoveDeadServersAsync(TimeSpan olderThan, CancellationToken ct)
     {
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(olderThan, TimeSpan.Zero);
-        return NonQueryAsync(RemoveDeadServersSql, ps => P.Add(ps, "older_than", olderThan), ct);
+        return NonQueryAsync(
+            RemoveDeadServersSql,
+            olderThan,
+            static (ps, age) => P.Add(ps, "older_than", age),
+            ct);
     }
 }

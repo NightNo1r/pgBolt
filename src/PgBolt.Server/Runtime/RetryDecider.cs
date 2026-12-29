@@ -15,27 +15,59 @@ internal sealed partial class RetryDecider(RetryPolicy policy, ILogger logger)
     /// </param>
     /// <param name="error">Exception from the failed attempt, passed to the server retry policy.</param>
     /// <returns>Delay (≥ 0), or null to stop retrying.</returns>
-    public TimeSpan? GetDelay(int attempt, int[]? retryDelaysSeconds, Exception error)
+    public TimeSpan? GetDelay(int attempt, int[]? retryDelaysSeconds, Exception error) =>
+        GetDelay(new JobRetryContext(string.Empty, string.Empty, attempt, 0, error), retryDelaysSeconds);
+
+    /// <summary>Selects a retry delay accounting for permanent exceptions and full job context.</summary>
+    public TimeSpan? GetDelay(JobRetryContext context, int[]? retryDelaysSeconds)
     {
-        ArgumentOutOfRangeException.ThrowIfLessThan(attempt, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(context.Attempt, 1);
+
+        if (_policy.IsPermanentException is { } isPermanent)
+        {
+            try
+            {
+                if (isPermanent(context.Exception))
+                {
+                    return null;
+                }
+            }
+            catch (Exception e)
+            {
+                Log.RetryPolicyFailed(_logger, e, context.Attempt);
+                return null;
+            }
+        }
+
         if (retryDelaysSeconds is { Length: > 0 })
         {
-            var seconds = retryDelaysSeconds[Math.Min(attempt - 1, retryDelaysSeconds.Length - 1)];
+            if (_policy.RespectPermanentExceptionsOnJobDelays)
+            {
+                if (EvalPolicy(context) is null)
+                {
+                    return null;
+                }
+            }
+
+            var seconds = retryDelaysSeconds[Math.Min(context.Attempt - 1, retryDelaysSeconds.Length - 1)];
             return seconds <= 0 ? TimeSpan.Zero : TimeSpan.FromSeconds(seconds);
         }
 
-        TimeSpan? delay;
+        var delay = EvalPolicy(context);
+        return delay < TimeSpan.Zero ? TimeSpan.Zero : delay;
+    }
+
+    private TimeSpan? EvalPolicy(JobRetryContext context)
+    {
         try
         {
-            delay = _policy.GetDelay(attempt, error);
+            return _policy.GetDelay(context);
         }
         catch (Exception e)
         {
-            Log.RetryPolicyFailed(_logger, e, attempt);
+            Log.RetryPolicyFailed(_logger, e, context.Attempt);
             return null;
         }
-
-        return delay < TimeSpan.Zero ? TimeSpan.Zero : delay;
     }
 
     private static partial class Log

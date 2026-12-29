@@ -36,5 +36,11 @@ public class DelegatingJobClient(IJobClient inner) : IJobClient
 
     public ValueTask<BatchCancelResult> CancelBatchAsync(BatchId id, CancellationToken ct = default) => inner.CancelBatchAsync(id, ct);
 
+    public ValueTask<BatchCancelResult> CancelBatchAsync(BatchId id, string? reason, CancellationToken ct = default) =>
+        inner.CancelBatchAsync(id, reason, ct);
+
+    public virtual ValueTask<BulkRequeueResult> RequeueManyAsync(FailedJobFilter filter, CancellationToken ct = default) =>
+        inner.RequeueManyAsync(filter, ct);
+
     public ValueTask<BatchInfo?> GetBatchAsync(BatchId id, CancellationToken ct = default) => inner.GetBatchAsync(id, ct);
 }
